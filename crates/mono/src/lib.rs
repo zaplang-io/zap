@@ -5031,7 +5031,13 @@ impl Mono<'_> {
                 }
                 Some(Expr::Tuple(xs, span))
             }
-            Type::Func { .. } => None,
+            // A function element type (`deque[fn(int64)]()`, #2461) travels as
+            // the parser's `Expr::TypeArg` (#1488); its parameter and return
+            // types are rewritten so a nested generic is requested and mangled.
+            Type::Func { .. } => Some(Expr::TypeArg {
+                ty: Box::new(self.rewrite_type(t)),
+                span,
+            }),
         }
     }
 
@@ -5086,11 +5092,23 @@ impl Mono<'_> {
             Some((sg, sargs)) if sg == g => Some(sargs.clone()),
             _ => None,
         };
+        // For a generic **struct** the annotation the construction flows into is
+        // authoritative (#2467): `Box[float64] c = Box(1)` builds a
+        // `Box[float64]` (the argument then coerces to the field type, exactly
+        // as for the explicit `Box[float64](1)`), never a `Box[int64]` from the
+        // literal's default type stored into a `Box[float64]` slot. A generic
+        // enum variant keeps binding from its payload, so the locked
+        // `Optional` payload-identity rule (#1407/#1452) still rejects
+        // `Optional[int64] x = Optional.Some(<int32>)` rather than converting.
+        let expected_first = self.gstructs.contains_key(g);
         let mut out = Vec::with_capacity(ps.len());
         for (i, p) in ps.iter().enumerate() {
-            if let Some(t) = map.get(p) {
+            let ea = expected_args.as_ref().and_then(|a| a.get(i));
+            if let Some(ea) = ea.filter(|_| expected_first) {
+                out.push(ea.clone());
+            } else if let Some(t) = map.get(p) {
                 out.push(t.clone());
-            } else if let Some(ea) = expected_args.as_ref().and_then(|a| a.get(i)) {
+            } else if let Some(ea) = ea {
                 out.push(ea.clone());
             } else if let Some(sa) = self_args.as_ref().and_then(|a| a.get(i)) {
                 out.push(sa.clone());

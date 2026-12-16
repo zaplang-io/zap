@@ -17,10 +17,14 @@ def plain_options_and_positionals():
 
 
 def no_program_name():
-    # With no prog set, the synopsis omits the program name entirely.
     auto p = argparse.ArgumentParser()
     p.add_argument("--name")
-    print(p.format_usage())
+    auto argv = sys.argv()
+    auto prog = "zap"
+    if len(argv) > 0:
+        prog = os.path_basename(argv[0])
+    assert p.format_usage() == "usage: " + prog + " [-h] [--name NAME]"
+    print("default program")
 
 
 def only_help_flag():
@@ -58,7 +62,7 @@ def grouped_options():
 
 
 def subcommand_selector():
-    # The subcommands selector renders as `<dest> ...` at the end of the line.
+    # The subcommands selector lists available commands.
     auto g = argparse.ArgumentParser(prog="git")
     g.add_argument("--config")
     auto subs = g.add_subparsers(dest="command")
@@ -68,11 +72,29 @@ def subcommand_selector():
 
 
 def subcommand_custom_dest():
-    # A custom subparsers dest appears verbatim in the selector slot.
+    # The destination controls the namespace, not the selector label.
     auto g = argparse.ArgumentParser(prog="tool")
     auto subs = g.add_subparsers(dest="verb")
     subs.add_parser("run")
     print(g.format_usage())
+
+
+def exclusive_usage():
+    auto p = argparse.ArgumentParser(prog="p")
+    p.add_argument("-o", "--output-file")
+    auto required = p.add_mutually_exclusive_group(required=True)
+    required.add_argument("--json", action="store_true")
+    required.add_argument("--yaml", action="store_true")
+    auto optional = p.add_mutually_exclusive_group()
+    optional.add_argument("--quiet", action="store_true")
+    optional.add_argument("--verbose", "-v", action="store_true")
+    optional.add_argument("--secret", action="store_true", hidden=True)
+    assert p.format_usage() == "usage: p [-h] [-o OUTPUT_FILE] (--json | --yaml) [--quiet | --verbose]"
+    auto q = argparse.ArgumentParser(prog="q")
+    auto only = q.add_mutually_exclusive_group(required=True)
+    only.add_argument("--public", action="store_true")
+    only.add_argument("--private", action="store_true", hidden=True)
+    assert q.format_usage() == "usage: q [-h] --public"
 
 
 def matches_format_help_first_line():
@@ -130,3 +152,4 @@ def main():
     matches_format_help_first_line()
     no_trailing_newline()
     pure_no_side_effects()
+    exclusive_usage()

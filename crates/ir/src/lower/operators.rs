@@ -787,7 +787,15 @@ impl<'a> FnLower<'a> {
             self.exc_view_class(lt).is_some(),
             self.exc_view_class(rt).is_some(),
         );
-        if (l_exc || r_exc) && matches!(op, Add | Mul | Mod | Eq | Ne | Lt | Le | Gt | Ge | In) {
+        // `e in <collection>` (#2462) tests the exception value itself — a set
+        // or dict key by identity, a sequence element by `==` — so only a
+        // string right operand (`e in "text"`) treats a left exception value
+        // as its message.
+        let exc_member_of_collection = matches!(op, In) && l_exc && !r_exc && rt != Ty::Ptr;
+        if (l_exc || r_exc)
+            && !exc_member_of_collection
+            && matches!(op, Add | Mul | Mod | Eq | Ne | Lt | Le | Gt | Ge | In)
+        {
             if l_exc && r_exc && matches!(op, Eq | Ne) {
                 let d = self.new_value(Ty::I1);
                 self.emit(Inst::ICmp {

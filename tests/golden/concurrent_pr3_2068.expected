@@ -1,0 +1,36 @@
+== case: alias_seam_2466 ==
+7 True
+caught statistics.mean(): no data points
+42
+== case: deque_fn_elements_2461 ==
+twice 6
+show 3
+11
+show 5
+2 0 1
+== case: exception_keys_2462 ==
+2 3 2 True
+1 True False
+2 True
+True False
+True
+True 3
+== case: exception_repr_2463 ==
+ValueError('bad')
+bad
+[ValueError('bad'), KeyError('k')]
+C3DbError('db down')
+C3AppError('app')
+== case: generic_ctor_annotation_2467 ==
+1.0 0.5
+42
+== case: generic_generator_2460 ==
+1
+2
+a
+b
+[1.5]
+6
+[30, 40]
+p
+q

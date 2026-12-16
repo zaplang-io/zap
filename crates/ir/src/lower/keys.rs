@@ -112,13 +112,11 @@ impl<'a> FnLower<'a> {
             // structural `__hash__`/`__eq__` on demand (tag switch + per-variant
             // payload fold) and route it through the fn-key path, like a tuple.
             self.enum_key_fns(sid)?
-        } else if let Some(class) = self.exc_view_class(Ty::Struct(sid)) {
-            // An exception value (#2070) is not a dict key / set member yet: it
-            // would hash by identity, which needs a synthesized identity key
-            // function (tracked as a follow-up).
-            return Err(err(format!(
-                "an exception value ('{class}') cannot be a dict key or set member yet"
-            )));
+        } else if self.exc_view_class(Ty::Struct(sid)).is_some() {
+            // An exception value (#2462) hashes and compares by identity, as in
+            // Python (an exception defines no `__eq__`/`__hash__`): the same
+            // identity rule `==` on two exception values uses (#2070).
+            self.exc_key_fns()
         } else {
             let name = self.ctx.names[sid as usize].clone();
             let hashn = format!("{name}__{}", "__hash__");
@@ -505,6 +503,59 @@ impl<'a> FnLower<'a> {
     /// trampoline to the runtime (`zap_vartuple_hash`/`zap_vartuple_eq`) with the
     /// kind baked in, so it matches the fn-pointer key calling convention
     /// (`hash(ptr) -> i64`, `eq(ptr, ptr) -> i1`) the dict/set key path expects.
+    /// The identity `__hash__`/`__eq__` pair shared by every exception-value
+    /// key (#2462): the hash is the runtime's relocation-stable object identity
+    /// (`zap_object_id`, the one `id()` returns — never a raw address, since the
+    /// collector moves objects), and equality is reference identity. One pair
+    /// serves every exception class: the key is always the exception object.
+    fn exc_key_fns(&mut self) -> (String, String) {
+        let hashn = "$exc$hash".to_string();
+        let eqn = "$exc$eq".to_string();
+        if self.ctx.synth_exc_keyfns.replace(true) {
+            return (hashn, eqn);
+        }
+        {
+            let mut b = FnLower::new(
+                hashn.clone(),
+                vec![Ty::Ptr],
+                Ty::I64,
+                false,
+                true,
+                self.sigs,
+                self.ctx,
+            );
+            let d = b.new_value(Ty::I64);
+            b.emit(Inst::Call {
+                dest: Some(d),
+                func: "zap_object_id".to_string(),
+                args: vec![0],
+            });
+            b.set_term(Term::Ret(Some(d)));
+            self.ctx.generated.borrow_mut().push(b.func);
+        }
+        {
+            let mut b = FnLower::new(
+                eqn.clone(),
+                vec![Ty::Ptr, Ty::Ptr],
+                Ty::I1,
+                false,
+                true,
+                self.sigs,
+                self.ctx,
+            );
+            let d = b.new_value(Ty::I1);
+            b.emit(Inst::ICmp {
+                dest: d,
+                pred: CmpPred::Eq,
+                lhs: 0,
+                rhs: 1,
+            });
+            b.set_term(Term::Ret(Some(d)));
+            self.ctx.generated.borrow_mut().push(b.func);
+        }
+        (hashn, eqn)
+    }
+
     fn vartuple_key_fns(&mut self, tag: i64) -> Result<(String, String), LowerError> {
         if let Some(pair) = self.ctx.synth_vartuple_keyfns.borrow().get(&tag) {
             return Ok(pair.clone());

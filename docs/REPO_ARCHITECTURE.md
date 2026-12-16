@@ -233,6 +233,13 @@ mutex. The legacy argument parser resides in `logging_argparse.inc.c`.
 The native tests use
 `crates/codegen/tests/zaplogging_test.c`.
 
+The object `argparse.ArgumentParser` uses the constructor and constant seam
+facets and a Zap prelude implementation in `crates/syntax/src/parser.rs`.
+Parsing and completion share option-token matching and positional allocation.
+Argument-file expansion and print targets reuse the bundled `fs` and `sys`
+facets. The runtime registers `argparse.ArgumentError` under `ValueError`.
+[Object parser decisions](../decisions/stdlib/1907-argparse-parity.md)
+
 Verifier configuration failures use the runtime's existing `logging` threshold,
 stream, and format with fixed DEBUG text; no cryptographic inputs are logged.
 

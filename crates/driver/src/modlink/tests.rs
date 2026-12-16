@@ -1543,3 +1543,125 @@ fn a_local_named_concurrent_is_not_rewritten() {
     let body = main_body(&m);
     assert!(body.contains("\"futures\""), "{body}");
 }
+
+// --- #2466: a stdlib import alias reaches every module-qualified spelling ---
+
+/// Link `src` as the entry module and type-check the linked program.
+fn link_and_check(tag: &str, src: &str) -> (Module, Vec<String>) {
+    let p = Project::new(tag);
+    p.write("src/main.zap", src);
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let errs = zapc_sema::check(&m)
+        .into_iter()
+        .map(|e| format!("{}: {}", e.code, e.message))
+        .collect();
+    (m, errs)
+}
+
+#[test]
+fn stdlib_alias_reaches_seam_constructor_and_seam_type() {
+    let (m, errs) = link_and_check(
+        "alias-seam-ctor",
+        "import concurrent as c\n\n\
+         def main():\n\
+         \x20   c.Queue[int64] q = c.Queue()\n\
+         \x20   q.push(1)\n\
+         \x20   c.Queue[str] r = c.Queue[str]()\n\
+         \x20   r.push(\"x\")\n",
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+    let body = main_body(&m);
+    assert!(!body.contains("\"c\""), "alias survived: {body}");
+    assert!(body.contains("concurrent.Queue"), "{body}");
+}
+
+#[test]
+fn stdlib_alias_reaches_seam_type_in_a_signature() {
+    let (m, errs) = link_and_check(
+        "alias-seam-sig",
+        "import concurrent as c\n\n\
+         def fill(c.Queue[int64] q):\n\
+         \x20   q.push(2)\n\n\
+         def main():\n\
+         \x20   c.Queue[int64] q = c.Queue()\n\
+         \x20   fill(q)\n",
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+    let fill = m
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Item::Function(f) if f.name == "fill" => Some(format!("{f:?}")),
+            _ => None,
+        })
+        .expect("fill");
+    assert!(fill.contains("concurrent.Queue"), "{fill}");
+}
+
+#[test]
+fn stdlib_alias_reaches_a_qualified_exception_type() {
+    let (m, errs) = link_and_check(
+        "alias-except",
+        "import statistics as st\n\n\
+         def main():\n\
+         \x20   try:\n\
+         \x20       print(st.mean([]))\n\
+         \x20   except st.StatisticsError as e:\n\
+         \x20       print(\"err\", e)\n",
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+    let body = main_body(&m);
+    assert!(body.contains("statistics.StatisticsError"), "{body}");
+}
+
+#[test]
+fn stdlib_alias_reaches_collections_and_executor_surfaces() {
+    let (_, errs) = link_and_check(
+        "alias-surfaces",
+        "import collections as col\n\
+         import concurrent as c\n\
+         import math as m\n\n\
+         def main():\n\
+         \x20   auto ctr = col.Counter([1, 1, 2])\n\
+         \x20   print(ctr[1])\n\
+         \x20   print(m.pi > 3.0)\n\
+         \x20   auto ex = c.ThreadPoolExecutor()\n\
+         \x20   c.Future[int64] f = ex.submit(lambda: 7)\n\
+         \x20   print(f.result())\n\
+         \x20   ex.shutdown()\n",
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn a_local_named_like_a_stdlib_alias_is_not_rewritten() {
+    let (m, errs) = link_and_check(
+        "alias-shadow",
+        "import concurrent as c\n\n\
+         struct Box:\n\
+         \x20   int64 Queue\n\n\
+         def main():\n\
+         \x20   Box c = Box(3)\n\
+         \x20   print(c.Queue)\n",
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+    let body = main_body(&m);
+    assert!(!body.contains("concurrent"), "local was rewritten: {body}");
+}
+
+#[test]
+fn a_user_module_alias_is_not_treated_as_a_stdlib_alias() {
+    let p = Project::new("alias-user-mod");
+    p.write(
+        "src/util.zap",
+        "def twice(int64 x) -> int64:\n    return x * 2\n",
+    );
+    p.write(
+        "src/main.zap",
+        "import util as c\n\ndef main():\n    print(c.twice(2))\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let body = main_body(&m);
+    assert!(!body.contains("concurrent"), "{body}");
+    assert!(body.contains("twice"), "{body}");
+}

@@ -1238,8 +1238,57 @@ int64_t zap_logging_logger_has_handlers(void *logger_) {
     return found;
 }
 
+/* User `@exception` class display names (#2463), keyed by their name-hash type
+ * id and registered once at startup from `@__zap_init_globals` (beside the
+ * family edges, #1278). The names are copied to malloc'd C strings, so the
+ * table holds no GC references. Written only during single-threaded init. */
+typedef struct {
+    int64_t id;
+    char *name;
+} ZapExcName;
+static ZapExcName *g_exc_names;
+static size_t g_exc_name_count, g_exc_name_cap;
+
+void zap_exception_register_name(int64_t id, void *name) {
+    for (size_t i = 0; i < g_exc_name_count; i++) {
+        if (g_exc_names[i].id == id) return;
+    }
+    if (g_exc_name_count == g_exc_name_cap) {
+        size_t ncap = g_exc_name_cap ? g_exc_name_cap * 2 : 8;
+        ZapExcName *n = (ZapExcName *)realloc(g_exc_names, ncap * sizeof(ZapExcName));
+        if (!n) return; /* OOM: the class renders under its nearest built-in name */
+        g_exc_names = n;
+        g_exc_name_cap = ncap;
+    }
+    ZapLogText copy = zap_log_copy(zap_log_text((const ZapStr *)name));
+    g_exc_names[g_exc_name_count].id = id;
+    g_exc_names[g_exc_name_count].name = (char *)copy.data;
+    g_exc_name_count++;
+}
+
+static const char *zap_exception_user_name(int64_t type) {
+    for (size_t i = 0; i < g_exc_name_count; i++) {
+        if (g_exc_names[i].id == type) return g_exc_names[i].name;
+    }
+    return NULL;
+}
+
 /* The builtin exception IDs are stable across the runtime ABI. */
+static const char *zap_log_builtin_exception_name(int64_t type);
 static const char *zap_log_exception_name(int64_t type) {
+    const char *user = zap_exception_user_name(type);
+    return user ? user : zap_log_builtin_exception_name(type);
+}
+
+/* The dynamic class name of an exception object (#2463): what `repr(e)` of an
+ * exception value prints, whatever static class the value is held as. */
+void *zap_exception_type_name(void *exc) {
+    const char *name = exc ? zap_log_exception_name(((const ZapException *)exc)->type_id)
+                           : "Exception";
+    return zap_str_new(name, (int64_t)strlen(name));
+}
+
+static const char *zap_log_builtin_exception_name(int64_t type) {
     static const char *names[] = {
         [ZAP_EXC_BASE] = "BaseException", [ZAP_EXC_EXCEPTION] = "Exception",
         [ZAP_EXC_VALUE_ERROR] = "ValueError", [ZAP_EXC_TYPE_ERROR] = "TypeError",
@@ -1282,6 +1331,7 @@ static const char *zap_log_exception_name(int64_t type) {
         [ZAP_EXC_INVALID_STATE_ERROR] = "InvalidStateError",
         [ZAP_EXC_BROKEN_EXECUTOR] = "BrokenExecutor",
         [ZAP_EXC_BROKEN_THREAD_POOL] = "BrokenThreadPool",
+        [ZAP_EXC_ARGUMENT_ERROR] = "ArgumentError",
     };
     return type > 0 && (size_t)type < sizeof names / sizeof *names && names[type]
         ? names[type] : "Exception";

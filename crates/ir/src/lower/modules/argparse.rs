@@ -9,7 +9,7 @@
 use zapc_syntax::ast;
 
 use super::support::{call_ret, call_void, empty_str, lower_args};
-use super::ModuleLower;
+use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
@@ -18,17 +18,29 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     lower,
 };
 
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "argparse",
+    lower: |lowerer, name| {
+        let text = match name {
+            "SUPPRESS" => "==SUPPRESS==",
+            "BooleanOptionalAction" => "boolean_optional",
+            _ => return None,
+        };
+        Some((lowerer.strconst(text), Ty::Ptr))
+    },
+};
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    // `argparse.ArgumentParser(prog="", description="")` — the object-model
+    // `argparse.ArgumentParser(prog="", description="", usage="")` — the object-model
     // constructor (#997, D-0238). Like `concurrent.Counter`, it builds the
     // prelude `struct ArgumentParser` by delegating to the prelude free function
     // `__argparse_new` (crates/syntax/src/parser.rs); omitted trailing string
     // arguments are padded with an empty `str` so the fixed-arity call always
-    // gets both words. Everything else about a parser (methods, parsing) is pure
+    // gets all three words. The parser methods are implemented in the
     // prelude Zap, so there is no runtime symbol to declare.
     if method == "ArgumentParser" {
         let sid = lowerer
@@ -37,22 +49,18 @@ fn lower(
             .get("ArgumentParser")
             .copied()
             .ok_or_else(|| err("ArgumentParser unavailable (built-in prelude missing)"))?;
-        let prog = match args.first() {
-            Some(a) => {
+        let mut words = Vec::with_capacity(3);
+        for index in 0..3 {
+            let word = if let Some(a) = args.get(index) {
                 let (v, vt) = lowerer.expr(&a.value)?;
                 lowerer.coerce(v, vt, Ty::Ptr)
-            }
-            None => empty_str(lowerer),
-        };
-        let desc = match args.get(1) {
-            Some(a) => {
-                let (v, vt) = lowerer.expr(&a.value)?;
-                lowerer.coerce(v, vt, Ty::Ptr)
-            }
-            None => empty_str(lowerer),
-        };
+            } else {
+                empty_str(lowerer)
+            };
+            words.push(word);
+        }
         let dest = lowerer.new_value(Ty::Struct(sid));
-        lowerer.throwing_call(Some(dest), "__argparse_new", vec![prog, desc]);
+        lowerer.throwing_call(Some(dest), "__argparse_new", words);
         return Ok(Some((dest, Ty::Struct(sid))));
     }
     // `get_flag` returns a C int64 0/1, normalized to an `i1`; it is fallible

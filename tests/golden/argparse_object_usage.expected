@@ -1,6 +1,6 @@
-usage: demo [-h] [--jobs jobs] [--verbose] src
+usage: demo [-h] [--jobs JOBS] [--verbose] src
 ---
-usage: [-h] [--name name]
+default program
 ---
 usage: bare [-h]
 ---
@@ -8,11 +8,11 @@ usage: meta [-h] [--out FILE] PATH
 ---
 usage: demo [-h] [--visible] shown
 ---
-usage: git [-h] [--config config]
+usage: git [-h] [--config CONFIG]
 ---
-usage: git [-h] [--config config] command ...
+usage: git [-h] [--config CONFIG] {build,test} ...
 ---
-usage: tool [-h] verb ...
+usage: tool [-h] {run} ...
 ---
 True
 False

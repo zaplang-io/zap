@@ -4652,7 +4652,7 @@ struct HttpClient:
 # `proxy=\"http://host:port\"` uses that explicit proxy (ignoring the environment),
 # and an empty `proxy=\"\"` forces a direct connection (ignoring the environment) —
 # the set_tunnel equivalent. Both are applied to the pool once at construction.
-def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int64 max_response_bytes=0, Optional[bytes] tls_context=None, bool verify=True, Optional[tuple[str, int64]] source_address=None, Optional[str] proxy=None) -> HttpClient:
+def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int64 max_response_bytes=0, Optional[tls.Context] tls_context=None, bool verify=True, Optional[(str, int64)] source_address=None, Optional[str] proxy=None) -> HttpClient:
     auto pool = 0
     if tls_context.is_some():
         pool = http._pool_new_tls(8, tls_context.unwrap())
@@ -4779,11 +4779,9 @@ def __process_popen(list[str] cmd, dict[str, str] env={}, str cwd=\"\", bool mer
 # that keeps parsing composable and testable.
 
 # The parsed result: a frozen snapshot of values keyed by destination name (an
-# argument's name with leading dashes stripped and \"-\" turned into \"_\", e.g.
-# \"--max-count\" -> \"max_count\"). Every declared argument has an entry (its
-# default until seen), so a typed getter never faults on a declared name. Values
-# are stored as strings and converted by the typed getters; flags store
-# \"true\"/\"false\".
+# argument's name with leading prefixes stripped and \"-\" turned into \"_\").
+# Unspecified destinations use their defaults unless suppression leaves them
+# unset. Values are strings and typed getters convert them on read.
 struct Namespace:
     dict[str, str] _vals = {}
     dict[str, bool] _present = {}
@@ -4845,7 +4843,17 @@ struct Namespace:
 
     # A boolean flag's value (True once the flag was seen, else its default).
     def get_flag(self, str name) -> bool:
-        return self._vals[name] == \"true\"
+        return self._vals[name].lower() == \"true\"
+
+    # Read a boolean value or convert the elements of a boolean list.
+    def get_bool(self, str name) -> bool:
+        return __argparse_bool(self._vals[name]) == \"true\"
+
+    def get_bool_list(self, str name) -> list[bool]:
+        list[bool] out = []
+        for value in self.get_list(name):
+            out.append(__argparse_bool(value) == \"true\")
+        return out
 
     # The value as `bytes` — the raw argument string's UTF-8 encoding (#1655).
     def get_bytes(self, str name) -> bytes:
@@ -4961,21 +4969,58 @@ struct Argument:
     # Whether this argument accumulates into a list binding (nargs */+/N or the
     # append/extend actions) read back through `Namespace.get_list` (#1713 G2).
     bool is_list
+    int64 order
+    bool has_default
+    str metavar_override
+    bool deprecated = False
+    bool explicit_type = False
+    bool has_const = False
+    list[str] negated = []
+
+    def _spellings(self) -> list[str]:
+        list[str] names = []
+        for spelling in [self.name, self.alias]:
+            if spelling != \"\" and spelling not in names:
+                names.append(spelling)
+                if self.action == \"boolean_optional\" and spelling.startswith(\"--\"):
+                    auto negation = \"--no-\" + spelling[2:]
+                    if negation in self.negated and negation not in names:
+                        names.append(negation)
+        for spelling in self.negated:
+            if spelling not in names:
+                names.append(spelling)
+        return names
+
+    def _copy_at(self, int64 order, int64 group) -> Argument:
+        return Argument(name=self.name, alias=self.alias, dest=self.dest, metavar=self.metavar, optional=self.optional, is_flag=self.is_flag, store_val=self.store_val, kind=self.kind, default_raw=self.default_raw, required=self.required, has_choices=self.has_choices, choices=self.choices, help=self.help, hidden=self.hidden, mx_group=group, group_title=self.group_title, action=self.action, nargs=self.nargs, const_val=self.const_val, version=self.version, is_list=self.is_list, order=order, has_default=self.has_default, metavar_override=self.metavar_override, deprecated=self.deprecated, explicit_type=self.explicit_type, has_const=self.has_const, negated=self.negated[:])
 
 # The handle returned by `add_subparsers()`; `add_parser` registers a nested
 # parser on the owning parent and hands it back for independent configuration.
 struct SubParsers:
     ArgumentParser _p
 
-    def add_parser(self, str name, list[str] aliases=[], str help=\"\") -> ArgumentParser:
-        ArgumentParser child = __argparse_new(name, \"\")
+    def add_parser(self, str name, list[str] aliases=[], str help=\"\", str description=\"\", str epilog=\"\", str prog=\"\", str usage=\"\", bool add_help=True, list[ArgumentParser] parents=[]) -> ArgumentParser:
+        list[str] names = [name]
+        for alias in aliases:
+            if alias in names:
+                raise ValueError(\"conflicting subparser name: \" + repr(alias))
+            names.append(alias)
+        for spelling in names:
+            if spelling == \"\" or self._p._find_sub(spelling) >= 0:
+                raise ValueError(\"conflicting subparser name: \" + repr(spelling))
+        if prog == \"\":
+            prog = self._p._sub_program() + \" \" + name
+        ArgumentParser child = __argparse_new(prog, description, usage)
+        child.epilog = epilog
+        child.set_add_help(add_help)
+        for parent in parents:
+            child.inherit(parent)
         auto idx = len(self._p._sub_names)
         self._p._sub_names.append(name)
         self._p._sub_help.append(help)
         self._p._sub_parsers.append(child)
-        # Aliases (#1713 G11) select the same child during parse.
-        for al in aliases:
-            self._p._sub_alias_names.append(al)
+        for alias in aliases:
+            self._p._sub_alias_names.append(alias)
             self._p._sub_alias_idx.append(idx)
         return child
 
@@ -4987,17 +5032,28 @@ struct ArgumentGroup:
     str _title
     str _desc = \"\"
 
-    def add_argument(self, str name, str alias=\"\", str action=\"store\", str type=\"str\", str default=\"\", bool required=False, list[str] choices=[], str help=\"\", str metavar=\"\", bool hidden=False, str nargs=\"\", str const_value=\"\", str dest=\"\", str version=\"\") -> Argument:
-        return self._p._add(name, alias, action, type, default, required, choices, help, metavar, hidden, -1, self._title, nargs, const_value, dest, version)
+    def add_mutually_exclusive_group(self, bool required=False) -> MutuallyExclusiveGroup:
+        return self._p._add_exclusive_group(required, self._title)
+
+    def add_argument(self, str name, str alias=\"\", str action=\"store\", Optional[str] type=None, Optional[str] default=None, bool required=False, Optional[list[str]] choices=None, str help=\"\", Optional[str] metavar=None, bool hidden=False, str nargs=\"\", Optional[str] const_value=None, str dest=\"\", Optional[str] version=None, bool deprecated=False) -> Argument:
+        return self._p._add(name, alias, action, type, default, required, choices, help, metavar, hidden, -1, self._title, nargs, const_value, dest, version, deprecated)
 
 # A set of arguments at most one of which may appear; supplying two raises. When
 # the group is `required`, exactly one must appear.
 struct MutuallyExclusiveGroup:
     ArgumentParser _p
     int64 _idx
+    str _title = \"\"
 
-    def add_argument(self, str name, str alias=\"\", str action=\"store\", str type=\"str\", str default=\"\", bool required=False, list[str] choices=[], str help=\"\", str metavar=\"\", bool hidden=False, str nargs=\"\", str const_value=\"\", str dest=\"\", str version=\"\") -> Argument:
-        return self._p._add(name, alias, action, type, default, required, choices, help, metavar, hidden, self._idx, \"\", nargs, const_value, dest, version)
+    def add_argument(self, str name, str alias=\"\", str action=\"store\", Optional[str] type=None, Optional[str] default=None, bool required=False, Optional[list[str]] choices=None, str help=\"\", Optional[str] metavar=None, bool hidden=False, str nargs=\"\", Optional[str] const_value=None, str dest=\"\", Optional[str] version=None, bool deprecated=False) -> Argument:
+        return self._p._add(name, alias, action, type, default, required, choices, help, metavar, hidden, self._idx, self._title, nargs, const_value, dest, version, deprecated)
+
+# A resolved member of an option token, e.g. one member of a short cluster.
+struct ArgparseOptionToken:
+    int64 index
+    str spelling
+    str value = \"\"
+    bool attached = False
 
 # The result of `ArgumentParser.completion_context` (#1712): a read-only view of
 # what the cursor word is completing in a partial command line, with no parsing
@@ -5025,9 +5081,13 @@ struct ArgumentParser:
     str description
     # Text shown after the argument help (#1713 G15). Set with `set_epilog`.
     str epilog = \"\"
+    str _usage = \"\"
     list[Argument] _opts = []
     list[Argument] _pos = []
+    int64 _next_order = 0
     bool _has_sub = False
+    int64 _sub_index = 0
+    int64 _sub_order = 0
     str _sub_dest = \"command\"
     list[str] _sub_names = []
     list[str] _sub_help = []
@@ -5041,6 +5101,8 @@ struct ArgumentParser:
     str _sub_title = \"\"
     str _sub_desc = \"\"
     str _sub_metavar = \"\"
+    str _sub_prefix = \"\"
+    str _sub_summary = \"\"
     list[bool] _mx_required = []
     # Construction knobs (#1713 G14). Zap's module-facet constructor takes only
     # `(prog, description)`, so the rest are set with chainable methods
@@ -5053,6 +5115,8 @@ struct ArgumentParser:
     # argument expansion; `_exit_on_error` is accepted for parity and is inert
     # because the parser never exits.
     bool _add_help = True
+    bool _help_short_enabled = True
+    bool _help_long_enabled = True
     bool _allow_abbrev = True
     str _prefix_chars = \"-\"
     str _formatter = \"default\"
@@ -5082,15 +5146,15 @@ struct ArgumentParser:
     # registers the argument so it parses exactly as normal but omits it from
     # the generated usage line and help rows (Python argparse's suppression /
     # Click's `hidden` option visibility flag).
-    def add_argument(self, str name, str alias=\"\", str action=\"store\", str type=\"str\", str default=\"\", bool required=False, list[str] choices=[], str help=\"\", str metavar=\"\", bool hidden=False, str nargs=\"\", str const_value=\"\", str dest=\"\", str version=\"\") -> Argument:
-        return self._add(name, alias, action, type, default, required, choices, help, metavar, hidden, -1, \"\", nargs, const_value, dest, version)
+    def add_argument(self, str name, str alias=\"\", str action=\"store\", Optional[str] type=None, Optional[str] default=None, bool required=False, Optional[list[str]] choices=None, str help=\"\", Optional[str] metavar=None, bool hidden=False, str nargs=\"\", Optional[str] const_value=None, str dest=\"\", Optional[str] version=None, bool deprecated=False) -> Argument:
+        return self._add(name, alias, action, type, default, required, choices, help, metavar, hidden, -1, \"\", nargs, const_value, dest, version, deprecated)
 
     # Shared registration for `add_argument` and the group variants (`hidden`
     # suppresses the argument from usage/help only; `mx` is the
     # mutually-exclusive group index or -1; `group` is the help-section title).
     # `self` is always the owning parser, so parser-wide settings (#1713:
     # `_argument_default`, `_prefix_chars`) are read here.
-    def _add(self, str name, str alias, str action, str kind, str default, bool required, list[str] choices, str help, str metavar, bool hidden, int64 mx, str group, str nargs, str const_value, str dest_override, str version) -> Argument:
+    def _add(self, str name, str alias, str action, Optional[str] type, Optional[str] default, bool required, Optional[list[str]] choice_values, str help, Optional[str] metavar, bool hidden, int64 mx, str group, str nargs, Optional[str] const_value, str dest_override, Optional[str] version, bool deprecated) -> Argument:
         # A leading option-prefix character marks an optional (#1713 G14:
         # `_prefix_chars`, default \"-\"); anything else is a positional.
         auto optional = False
@@ -5100,16 +5164,21 @@ struct ArgumentParser:
         # the long spelling if there is one (CPython's rule), else from `name`.
         auto dest = dest_override
         if dest == \"\":
-            auto src = name
-            if name.startswith(\"--\") or not alias.startswith(\"--\"):
-                src = name
-            else:
-                src = alias
-            dest = __argparse_dest(src)
+            dest = name.replace(\"-\", \"_\")
+            if optional:
+                auto src = name
+                if len(alias) >= 2 and self._prefix_chars.find(alias[1:2]) >= 0 and self._prefix_chars.find(name[1:2]) < 0:
+                    src = alias
+                dest = __argparse_dest(src, self._prefix_chars)
         # B2 (#1713): `required` is only meaningful for optionals.
+        if mx >= 0 and (required or (not optional and nargs not in [\"?\", \"*\", \"...\"])):
+            raise ValueError(\"argument \" + name + \": mutually exclusive arguments must be optional\")
         if required and not optional:
             raise ValueError(\"argument \" + name + \": 'required' is only valid for optional arguments\")
-        auto is_flag = action == \"store_true\" or action == \"store_false\"
+        self._validate_declaration(name, alias, optional, action, type, choice_values, metavar, nargs, const_value, version)
+        auto kind = type.unwrap_or(\"str\")
+        list[str] choices = choice_values.unwrap_or([])
+        auto is_flag = action in [\"store_true\", \"store_false\", \"boolean_optional\"]
         auto storev = action == \"store_true\"
         # Does this argument accumulate into a list binding (#1713 G2)?
         auto islist = action == \"append\" or action == \"extend\" or action == \"append_const\"
@@ -5117,66 +5186,181 @@ struct ArgumentParser:
             islist = True
         elif len(nargs) > 0 and nargs != \"?\" and nargs.isdigit():
             islist = True
-        auto dflt = default
+        auto explicit_default = default.is_some()
+        auto dflt = default.unwrap_or(\"\")
         # A parser-wide `argument_default` (#1713 G9) seeds any argument that
         # declares no `default` of its own, except boolean flags (whose implied
-        # default is action-defined) and list actions (seeded with []).
-        if default == \"\" and self._has_argdefault and not is_flag and not islist:
+        # default is action-defined).
+        if not explicit_default and self._has_argdefault and not is_flag:
             dflt = self._argument_default
-        if is_flag:
+        if is_flag and dflt != argparse.SUPPRESS:
             # A zero-arity flag stores a boolean. With `default` omitted (the \"\"
             # sentinel) keep the action's implied default — False for store_true,
             # True for store_false. An explicitly supplied default must be a
             # canonical boolean string (\"true\"/\"false\", as `get_flag` reads it)
             # and seeds the absent value verbatim (#1692); anything else is a
             # declaration error raised as a catchable `ValueError`.
-            if default == \"\":
-                if action == \"store_true\":
+            if not explicit_default:
+                if action == \"store_true\" or action == \"boolean_optional\":
                     dflt = \"false\"
                 else:
                     dflt = \"true\"
-            elif default == \"true\" or default == \"false\":
-                dflt = default
-            else:
-                raise ValueError(\"argument \" + name + \": invalid boolean default: '\" + default + \"' (expected \\\"true\\\" or \\\"false\\\")\")
+            elif dflt != \"true\" and dflt != \"false\":
+                raise ValueError(\"argument \" + name + \": invalid boolean default: '\" + dflt + \"' (expected \\\"true\\\" or \\\"false\\\")\")
         elif action == \"count\":
             # A counter's default is its starting count (0 unless overridden).
-            if default == \"\":
+            if not explicit_default:
                 dflt = \"0\"
         # The display metavar (#1713 G17): an explicit metavar wins; a
         # choice-restricted argument shows `{a,b,c}`; otherwise the dest.
-        auto mv = metavar
+        auto metavar_override = metavar.unwrap_or(\"\")
+        auto mv = metavar_override
         if mv == \"\":
             if len(choices) > 0:
                 mv = __argparse_choice_str(choices)
+            elif optional:
+                mv = dest.upper()
             else:
                 mv = dest
-        Argument a = Argument(name=name, alias=alias, dest=dest, metavar=mv, optional=optional, is_flag=is_flag, store_val=storev, kind=kind, default_raw=dflt, required=required, has_choices=len(choices) > 0, choices=choices, help=help, hidden=hidden, mx_group=mx, group_title=group, action=action, nargs=nargs, const_val=const_value, version=version, is_list=islist)
+        Argument a = Argument(name=name, alias=alias, dest=dest, metavar=mv, optional=optional, is_flag=is_flag, store_val=storev, kind=kind, default_raw=dflt, required=required, has_choices=len(choices) > 0, choices=choices, help=help, hidden=hidden, mx_group=mx, group_title=group, action=action, nargs=nargs, const_val=const_value.unwrap_or(\"\"), version=version.unwrap_or(\"\"), is_list=islist, order=self._next_order, has_default=explicit_default or (self._has_argdefault and not is_flag), metavar_override=metavar_override, deprecated=deprecated, explicit_type=type.is_some(), has_const=const_value.is_some())
+        if help == argparse.SUPPRESS:
+            a.hidden = True
+        if action == \"boolean_optional\":
+            for spelling in a._spellings():
+                if spelling.startswith(\"--\"):
+                    auto negation = \"--no-\" + spelling[2:]
+                    if negation in a._spellings():
+                        raise ValueError(\"conflicting option string: \" + negation)
+                    a.negated.append(negation)
+        self._next_order = self._next_order + 1
         if optional:
-            self._opts.append(a)
+            self._register_option(a)
         else:
             self._pos.append(a)
         return a
+
+    def _validate_declaration(self, str name, str alias, bool optional, str action, Optional[str] type, Optional[list[str]] choices, Optional[str] metavar, str nargs, Optional[str] const_value, Optional[str] version):
+        auto kind = type.unwrap_or(\"str\")
+        auto label = \"argument \" + name + \": \"
+        if name == \"\" or (optional and (len(name) == 1 or name == \"--\")):
+            raise ValueError(label + \"invalid argument name\")
+        if alias != \"\" and (not optional or alias == name or len(alias) < 2 or alias == \"--\" or self._prefix_chars.find(alias[:1]) < 0):
+            raise ValueError(label + \"invalid option alias: \" + repr(alias))
+        if action not in [\"store\", \"store_true\", \"store_false\", \"store_const\", \"append\", \"append_const\", \"extend\", \"count\", \"help\", \"version\", \"boolean_optional\"]:
+            raise ValueError(label + \"unknown action \" + repr(action))
+        if __argparse_zero_action(action):
+            if not optional:
+                raise ValueError(label + \"zero-arity actions require an option\")
+            if nargs != \"\":
+                raise ValueError(label + \"this action does not accept nargs\")
+            if type.is_some():
+                raise TypeError(label + \"this action does not accept type\")
+            if choices.is_some():
+                raise TypeError(label + \"this action does not accept choices\")
+            if metavar.is_some() and action not in [\"store_const\", \"append_const\", \"boolean_optional\"]:
+                raise TypeError(label + \"this action does not accept metavar\")
+            if const_value.is_some() and action not in [\"store_const\", \"append_const\"]:
+                raise TypeError(label + \"this action does not accept const_value\")
+        elif nargs not in [\"\", \"?\", \"*\", \"+\", \"...\"]:
+            auto valid = False
+            if nargs.isdigit():
+                try:
+                    # Zap int() wraps on overflow. Check the arity before
+                    # the parser converts it to an int64 token count.
+                    auto width = bigint(nargs)
+                    valid = width > bigint(0) and width <= bigint(sys.maxsize)
+                except ValueError:
+                    pass
+            if not valid:
+                raise ValueError(label + \"invalid nargs value \" + repr(nargs))
+        if kind not in [\"str\", \"int\", \"float\", \"bigint\", \"complex\", \"bool\", \"char\", \"bytes\"]:
+            raise ValueError(label + \"unknown type \" + repr(kind))
+        if not __argparse_zero_action(action) and const_value.is_some() and nargs != \"?\":
+            raise ValueError(label + \"const_value requires nargs='?'\")
+        if action == \"version\" and version.is_none():
+            raise ValueError(label + \"version text is required\")
+        if action != \"version\" and version.is_some():
+            raise TypeError(label + \"this action does not accept version\")
+
+    # The automatic help spellings follow the configured prefix characters.
+    def _help_prefix(self) -> str:
+        if self._prefix_chars.find(\"-\") >= 0:
+            return \"-\"
+        return self._prefix_chars[:1]
+
+    def _help_spellings(self) -> list[str]:
+        list[str] names = []
+        if self._add_help:
+            auto lead = self._help_prefix()
+            if self._help_short_enabled:
+                names.append(lead + \"h\")
+            if self._help_long_enabled:
+                names.append(lead + lead + \"help\")
+        return names
+
+    def _check_option_conflict(self, str spelling):
+        if spelling != \"\" and self._find_opt(spelling) >= 0:
+            raise ValueError(\"conflicting option string: \" + spelling)
+
+    def _remove_option_spelling(self, str spelling):
+        if spelling == \"\":
+            return
+        auto index = self._find_opt(spelling)
+        if index < 0:
+            return
+        if index == len(self._opts):
+            auto lead = self._help_prefix()
+            if spelling == lead + \"h\":
+                self._help_short_enabled = False
+            else:
+                self._help_long_enabled = False
+            return
+        Argument old = self._opts[index]
+        if spelling in old.negated:
+            old.negated.remove(spelling)
+        if spelling == old.alias:
+            old.alias = \"\"
+        elif spelling == old.name:
+            if old.alias != \"\":
+                old.name = old.alias
+                old.alias = \"\"
+            elif len(old.negated) > 0:
+                old.name = old.negated[0]
+            else:
+                self._opts.pop(index)
+
+    def _register_option(self, Argument a):
+        for spelling in a._spellings():
+            if self._conflict == \"resolve\":
+                self._remove_option_spelling(spelling)
+            else:
+                self._check_option_conflict(spelling)
+        self._opts.append(a)
 
     # Enable git-style subcommands (#1713 G11). The chosen command name is stored
     # under `dest` in the Namespace; each child parser handles the remaining argv.
     # `required` makes an absent command a parse error; `title`/`description`/
     # `metavar` steer help rendering.
     def add_subparsers(self, str dest=\"command\", str title=\"\", str description=\"\", str metavar=\"\", str prog=\"\", str help=\"\", bool required=False) -> SubParsers:
+        if self._has_sub:
+            raise ValueError(\"cannot have multiple subparser arguments\")
         self._has_sub = True
+        self._sub_index = len(self._pos)
+        self._sub_order = self._next_order
         self._sub_dest = dest
         self._sub_title = title
         self._sub_desc = description
         self._sub_metavar = metavar
+        self._sub_prefix = prog
+        self._sub_summary = help
         self._sub_required = required
         return SubParsers(_p=self)
 
     # A titled help section; arguments added to it parse as normal top-level
     # arguments. `description` (#1713 B3) now renders under the heading.
     def add_argument_group(self, str title=\"\", str description=\"\") -> ArgumentGroup:
-        if description != \"\":
-            self._group_titles.append(title)
-            self._group_descs.append(description)
+        self._group_titles.append(title)
+        self._group_descs.append(description)
         return ArgumentGroup(_p=self, _title=title, _desc=description)
 
     # The registered description for help group `title`, or \"\".
@@ -5191,13 +5375,20 @@ struct ArgumentParser:
     # A mutually-exclusive set; supplying more than one member raises, and when
     # `required` is set, omitting all of them raises.
     def add_mutually_exclusive_group(self, bool required=False) -> MutuallyExclusiveGroup:
+        return self._add_exclusive_group(required, \"\")
+
+    def _add_exclusive_group(self, bool required, str title) -> MutuallyExclusiveGroup:
         auto idx = len(self._mx_required)
         self._mx_required.append(required)
-        return MutuallyExclusiveGroup(_p=self, _idx=idx)
+        return MutuallyExclusiveGroup(_p=self, _idx=idx, _title=title)
 
     # Construction knobs (#1713 G14), set after construction because Zap's
     # module-facet `argparse.ArgumentParser(...)` takes only `(prog,
     # description)`. Each returns `self` so calls chain.
+    def set_usage(self, str text) -> ArgumentParser:
+        self._usage = text
+        return self
+
     def set_epilog(self, str text) -> ArgumentParser:
         self.epilog = text
         return self
@@ -5211,15 +5402,25 @@ struct ArgumentParser:
         return self
 
     def set_prefix_chars(self, str chars) -> ArgumentParser:
+        if chars == \"\":
+            raise ValueError(\"prefix_chars must not be empty\")
         self._prefix_chars = chars
         return self
 
     def set_formatter(self, str kind) -> ArgumentParser:
-        # \"default\" (strip/collapse) or \"raw\" (verbatim description/epilog).
+        if kind not in [\"default\", \"raw\"]:
+            raise ValueError(\"unknown formatter \" + repr(kind))
         self._formatter = kind
         return self
 
+    def _format_text(self, str text) -> str:
+        if self._formatter == \"raw\":
+            return text
+        return \" \".join(text.split())
+
     def set_conflict_handler(self, str kind) -> ArgumentParser:
+        if kind not in [\"error\", \"resolve\"]:
+            raise ValueError(\"unknown conflict handler \" + repr(kind))
         self._conflict = kind
         return self
 
@@ -5240,15 +5441,83 @@ struct ArgumentParser:
         self._has_argdefault = True
         return self
 
-    # Inherit every argument (and the subparser configuration) of `parent`
-    # (#1713 G14, CPython's `parents=[...]`). Call before declaring this
-    # parser's own arguments, as CPython does.
+    # Copy declarations and their group indices. Child parsers can change
+    # their option spellings without modifying the parent's declarations.
     def inherit(self, ArgumentParser parent) -> ArgumentParser:
-        for a in parent._opts:
-            self._opts.append(a)
-        for a in parent._pos:
-            self._pos.append(a)
+        auto declarations = parent._ordered_args()
+        if self._has_sub and parent._has_sub:
+            raise ValueError(\"cannot inherit multiple subparser arguments\")
+        if self._conflict == \"error\":
+            for a in declarations:
+                if a.optional:
+                    for spelling in a._spellings():
+                        self._check_option_conflict(spelling)
+        auto group_offset = len(self._mx_required)
+        auto positional_offset = len(self._pos)
+        auto sub_order = self._next_order
+        for group in parent._mx_required[:]:
+            self._mx_required.append(group)
+        for a in declarations:
+            if a.order < parent._sub_order:
+                sub_order = sub_order + 1
+            auto group = a.mx_group
+            if group >= 0:
+                group = group + group_offset
+            Argument copy_arg = a._copy_at(self._next_order, group)
+            self._next_order = self._next_order + 1
+            if copy_arg.optional:
+                self._register_option(copy_arg)
+            else:
+                self._pos.append(copy_arg)
+        for name in parent._default_names[:]:
+            self.set_default(name, parent._defaults[name])
+        auto gi = 0
+        for title in parent._group_titles[:]:
+            self._group_titles.append(title)
+            self._group_descs.append(parent._group_descs[gi])
+            gi = gi + 1
+        if parent._has_sub:
+            self._has_sub = True
+            self._sub_index = positional_offset + parent._sub_index
+            self._sub_order = sub_order
+            self._sub_dest = parent._sub_dest
+            self._sub_names = parent._sub_names
+            self._sub_help = parent._sub_help
+            self._sub_parsers = parent._sub_parsers
+            self._sub_alias_names = parent._sub_alias_names
+            self._sub_alias_idx = parent._sub_alias_idx
+            self._sub_required = parent._sub_required
+            self._sub_title = parent._sub_title
+            self._sub_desc = parent._sub_desc
+            self._sub_metavar = parent._sub_metavar
+            self._sub_prefix = parent._sub_prefix
+            self._sub_summary = parent._sub_summary
         return self
+
+    # Argument files contain one argument per line, including blank lines.
+    # Nested paths use the process working directory, like top-level paths.
+    def _expand_argument_files(self, list[str] argv, list[str] active) -> list[str]:
+        if self._fromfile == \"\":
+            return argv
+        list[str] expanded = []
+        for token in argv:
+            if token == \"\" or self._fromfile.find(token[:1]) < 0:
+                expanded.append(token)
+            else:
+                auto path = token[1:]
+                auto canonical = os.path_realpath(path)
+                if canonical in active or len(active) >= 64:
+                    self.error(\"argument file recursion: \" + path)
+                auto data = \"\"
+                try:
+                    data = fs.read_file(path)
+                except Exception as err:
+                    self.error(\"argument file \" + repr(path) + \": \" + str(err))
+                active.append(canonical)
+                for word in self._expand_argument_files(data.splitlines(), active):
+                    expanded.append(word)
+                active.pop()
+        return expanded
 
     # Seed `name` with `value` up front (#1713 G12); argv still overrides it.
     # The subcommand-handler idiom (`func=`) is adapted as an ordinary stored
@@ -5264,44 +5533,61 @@ struct ArgumentParser:
     def get_default(self, str name) -> str:
         if name in self._defaults:
             return self._defaults[name]
-        for a in self._opts:
-            if a.dest == name:
-                return a.default_raw
-        for a in self._pos:
-            if a.dest == name:
+        for a in self._ordered_args():
+            if a.dest == name and a.default_raw != argparse.SUPPRESS:
                 return a.default_raw
         return \"\"
 
-    # Parse `argv` (WITHOUT the program name) and return the populated Namespace.
-    # Unknown tokens raise, as CPython's `parse_args`.
-    def parse_args(self, list[str] argv) -> Namespace:
-        Namespace ns = Namespace()
-        self._fill_defaults(ns)
-        list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, False, False)
-        if len(extras) > 0:
-            raise \"unrecognized arguments: \" + extras[0]
-        return ns
+    def _argument_default_value(self, Argument a) -> str:
+        if a.dest in self._defaults:
+            return self._defaults[a.dest]
+        return a.default_raw
 
-    # Parse `argv`, returning the Namespace and the list of unrecognized tokens
-    # instead of raising on them (#1713 G3; CPython's `parse_known_args`).
-    def parse_known_args(self, list[str] argv) -> (Namespace, list[str]):
+    # Omitted argv uses the process arguments after the program name.
+    def _argv_words(self, Optional[list[str]] argv) -> list[str]:
+        if argv.is_some():
+            return argv.unwrap()
+        auto raw = sys.argv()
+        if len(raw) == 0:
+            return []
+        return raw[1:]
+
+    # Parse argv without the program name. Unknown tokens raise in strict mode.
+    def parse_args(self, Optional[list[str]] argv=None) -> Namespace:
+        auto ns, extras = self.parse_known_args(argv)
+        return self._require_known(ns, extras)
+
+    def parse_known_args(self, Optional[list[str]] argv=None) -> (Namespace, list[str]):
         Namespace ns = Namespace()
         self._fill_defaults(ns)
         list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, True, False)
+        self._parse_into(ns, self._expand_argument_files(self._argv_words(argv), []), extras)
         return (ns, extras)
 
-    # Parse `argv` with positionals and optionals freely interleaved (#1713 G18;
-    # CPython's `parse_intermixed_args`). Unknown tokens raise.
-    def parse_intermixed_args(self, list[str] argv) -> Namespace:
+    # Intermixed parsing permits variable positionals to span option tokens.
+    def parse_intermixed_args(self, Optional[list[str]] argv=None) -> Namespace:
+        auto ns, extras = self.parse_known_intermixed_args(argv)
+        return self._require_known(ns, extras)
+
+    def parse_known_intermixed_args(self, Optional[list[str]] argv=None) -> (Namespace, list[str]):
+        if self._has_sub:
+            self.error(\"parse_intermixed_args: subparsers are unsupported\")
+        for a in self._pos:
+            if a.nargs == \"...\":
+                self.error(\"parse_intermixed_args: positional arg with nargs=...\")
         Namespace ns = Namespace()
         self._fill_defaults(ns)
-        list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, False, True)
-        if len(extras) > 0:
-            raise \"unrecognized arguments: \" + extras[0]
+        auto extras = self._parse_intermixed(ns, self._expand_argument_files(self._argv_words(argv), []))
+        return (ns, extras)
+
+    def _require_known(self, Namespace ns, list[str] extras) -> Namespace:
+        if len(extras) > 0 and not ns._help and not ns._version:
+            self.error(\"unrecognized arguments: \" + \" \".join(extras))
         return ns
+
+    # Raise a catchable parser error from application-side validation.
+    def error(self, str message):
+        raise argparse.ArgumentError(message)
 
     # Read-only completion query (#1712): given the already-decoded words BEFORE
     # the cursor and the incomplete `prefix` being typed (\"\" starts a new word),
@@ -5339,60 +5625,75 @@ struct ArgumentParser:
                 opts_allowed = False
                 i = i + 1
             elif opts_allowed and cur._looks_option(tok):
-                auto lead = tok[:1]
-                auto islong = len(tok) >= 2 and tok[1:2] == lead
-                if islong:
-                    auto name = tok
-                    auto eq = tok.find(\"=\")
-                    auto has_inline = eq >= 0
-                    if has_inline:
-                        name = tok[:eq]
-                    auto oi = cur._find_opt(name)
-                    if oi < 0:
-                        auto ab = cur._find_opt_abbrev(name)
-                        if ab >= 0:
-                            oi = ab
-                    if oi < 0:
-                        invalid = True
-                    else:
-                        Argument a = cur._opts[oi]
-                        if not cur._is_zero_arity(a) and not has_inline:
-                            pending_opt = a.name
-                    i = i + 1
-                else:
-                    auto k = 1
-                    while k < len(tok):
-                        auto cname = lead + tok[k:k + 1]
-                        auto coi = cur._find_opt(cname)
-                        if coi < 0:
-                            invalid = True
-                            k = len(tok)
-                        else:
-                            Argument a = cur._opts[coi]
-                            if cur._is_zero_arity(a):
-                                k = k + 1
-                            else:
-                                auto rest = tok[k + 1:]
-                                if len(rest) == 0:
-                                    pending_opt = a.name
-                                k = len(tok)
-                    i = i + 1
+                auto next_i, pending, bad = cur._completion_option(words, i)
+                i = next_i
+                pending_opt = pending
+                invalid = invalid or bad
             else:
-                if cur._has_sub and pos_i >= len(cur._pos):
-                    auto si = cur._find_sub(tok)
-                    if si < 0:
+                auto indices, end, literal = cur._positional_run(words, i, len(words), not opts_allowed)
+                auto available = len(indices)
+                if end == len(words) and (literal or prefix == \"\" or not cur._looks_option(prefix)):
+                    if not cur._completed_subcommand(words, indices, pos_i):
+                        available = available + 1
+                auto widths = cur._positional_widths(pos_i, available)
+                auto used = 0
+                auto entered_child = False
+                auto pending_positional = False
+                for width in widths:
+                    if cur._is_remainder_slot(pos_i):
+                        used = len(indices)
+                        end = n
+                        literal = True
+                        break
+                    if used + width > len(indices):
+                        pending_positional = True
+                        break
+                    if cur._is_sub_slot(pos_i):
+                        auto word_index = indices[used]
+                        auto command = words[word_index]
+                        auto child = cur._find_sub(command)
+                        if child < 0:
+                            invalid = True
+                            i = word_index + 1
+                            break
+                        path.append(command)
+                        ArgumentParser child_parser = cur._sub_parsers[child]
+                        auto child_start = word_index + 1
+                        auto parent_literal = not opts_allowed or \"--\" in words[i:word_index]
+                        auto child_end = cur._subparser_end(words, child_start, n, parent_literal)
+                        auto resume_parent = child_end < n
+                        if not resume_parent and pos_i + 1 < cur._slot_count():
+                            auto bare_prefix = len(prefix) == 1 and cur._prefix_chars.find(prefix) >= 0
+                            if parent_literal or (not bare_prefix and not cur._looks_option(prefix)):
+                                auto projected = words[:]
+                                projected.append(prefix)
+                                if cur._subparser_end(projected, child_start, n + 1, parent_literal) == n:
+                                    auto probe = child_parser.completion_context(words[child_start:n], prefix)
+                                    resume_parent = probe.kind != \"value\"
+                        if resume_parent:
+                            auto child_ctx = child_parser.completion_context(words[child_start:child_end], \"\")
+                            for step in child_ctx.command_path:
+                                path.append(step)
+                            invalid = invalid or child_ctx.invalid
+                            pos_i = pos_i + 1
+                            opts_allowed = not (parent_literal or \"--\" in words[child_start:child_end])
+                            i = child_end
+                        else:
+                            cur = child_parser
+                            pos_i = 0
+                            opts_allowed = True
+                            i = child_start
+                        entered_child = True
+                        break
+                    if width == 0 and used == len(indices):
+                        break
+                    used = used + width
+                    pos_i = pos_i + 1
+                if not entered_child:
+                    if used < len(indices) and not pending_positional:
                         invalid = True
-                    else:
-                        path.append(tok)
-                        cur = cur._sub_parsers[si]
-                        pos_i = 0
-                    i = i + 1
-                else:
-                    if pos_i >= len(cur._pos):
-                        invalid = True
-                    else:
-                        pos_i = pos_i + 1
-                    i = i + 1
+                    opts_allowed = not literal
+                    i = end
         CompletionContext ctx = CompletionContext()
         ctx.command_path = path
         ctx.options_allowed = opts_allowed
@@ -5406,50 +5707,48 @@ struct ArgumentParser:
             auto oi = cur._find_opt(pending_opt)
             # A hidden option (#1702/#1716) parses normally but offers no choice
             # suggestions, exactly like option-name completion.
-            if oi >= 0 and not cur._opts[oi].hidden:
-                for c in cur._opts[oi].choices:
+            if oi >= 0 and not cur._option_at(oi).hidden:
+                for c in cur._option_at(oi).choices:
                     if c.startswith(prefix):
                         cands.append(c)
             ctx.candidates = cands
             return ctx
         # An option-shaped cursor word (name completion, or `--opt=valuepart`).
-        if opts_allowed and len(prefix) >= 1 and cur._prefix_chars.find(prefix[:1]) >= 0:
+        auto bare_prefix = len(prefix) == 1 and cur._prefix_chars.find(prefix) >= 0
+        if opts_allowed and (bare_prefix or cur._looks_option(prefix)):
             auto eq = prefix.find(\"=\")
-            if eq >= 0 and prefix.startswith(\"--\"):
+            if eq >= 0:
                 auto nm = prefix[:eq]
                 auto vp = prefix[eq + 1:]
                 ctx.kind = \"value\"
                 ctx.active_option = nm
                 ctx.value_prefix = vp
-                auto oi = cur._find_opt(nm)
-                if oi < 0:
-                    auto ab = cur._find_opt_abbrev(nm)
-                    if ab >= 0:
-                        oi = ab
+                auto oi = cur._resolve_option(nm)
                 # Hidden options (#1716) get no choice suggestions, whether
                 # resolved by exact spelling or a unique abbreviation.
-                if oi >= 0 and not cur._opts[oi].hidden:
-                    for c in cur._opts[oi].choices:
+                if oi >= 0 and not cur._option_at(oi).hidden:
+                    for c in cur._option_at(oi).choices:
                         if c.startswith(vp):
                             cands.append(c)
                 ctx.candidates = cands
                 return ctx
             ctx.kind = \"option\"
-            if cur._add_help:
-                if \"-h\".startswith(prefix):
-                    cands.append(\"-h\")
-                if \"--help\".startswith(prefix):
-                    cands.append(\"--help\")
+            for spelling in cur._help_spellings():
+                if spelling.startswith(prefix):
+                    cands.append(spelling)
             for a in cur._opts:
                 if not a.hidden:
-                    if a.name.startswith(prefix):
-                        cands.append(a.name)
-                    if a.alias != \"\" and a.alias.startswith(prefix):
-                        cands.append(a.alias)
+                    for spelling in a._spellings():
+                        if spelling.startswith(prefix):
+                            cands.append(spelling)
             ctx.candidates = cands
             return ctx
-        # Otherwise the cursor word is a subcommand or the next positional.
-        if cur._has_sub and pos_i >= len(cur._pos):
+        # Allocate the cursor as one more positional word, without binding it.
+        for width in cur._positional_widths(pos_i, 1):
+            if width > 0:
+                break
+            pos_i = pos_i + 1
+        if cur._is_sub_slot(pos_i):
             ctx.kind = \"subcommand\"
             ctx.active_dest = cur._sub_dest
             for nm in cur._sub_names:
@@ -5461,8 +5760,8 @@ struct ArgumentParser:
             ctx.candidates = cands
             return ctx
         ctx.kind = \"positional\"
-        if pos_i < len(cur._pos):
-            Argument pa = cur._pos[pos_i]
+        if pos_i < cur._slot_count():
+            Argument pa = cur._positional_at(pos_i)
             ctx.active_dest = pa.dest
             # A hidden positional (#1702/#1716) is still the completion target but
             # offers no choice suggestions, like a hidden option.
@@ -5473,48 +5772,164 @@ struct ArgumentParser:
         ctx.candidates = cands
         return ctx
 
-    # Seed every declared destination with its default (and mark it not-present),
-    # so a getter never faults and `has` is accurate. List-valued destinations
-    # (#1713 G2) start empty; `set_default` seeds (#1713 G12) override.
+    # Merge options and positionals in declaration order.
+    def _ordered_args(self) -> list[Argument]:
+        list[Argument] out = []
+        auto oi = 0
+        auto pi = 0
+        while oi < len(self._opts) and pi < len(self._pos):
+            if self._opts[oi].order < self._pos[pi].order:
+                out.append(self._opts[oi])
+                oi = oi + 1
+            else:
+                out.append(self._pos[pi])
+                pi = pi + 1
+        while oi < len(self._opts):
+            out.append(self._opts[oi])
+            oi = oi + 1
+        while pi < len(self._pos):
+            out.append(self._pos[pi])
+            pi = pi + 1
+        return out
+
+    # The first declaration supplies the default. A scalar default on a list
+    # destination is a one-element seed.
     def _fill_defaults(self, Namespace ns):
-        for a in self._opts:
-            ns._vals[a.dest] = a.default_raw
-            ns._present[a.dest] = False
-            if a.is_list:
-                ns._lists[a.dest] = []
-        for a in self._pos:
-            ns._vals[a.dest] = a.default_raw
-            ns._present[a.dest] = False
-            if a.is_list:
-                ns._lists[a.dest] = []
+        dict[str, bool] seeded = {}
+        for a in self._ordered_args():
+            if a.dest not in seeded:
+                auto value = self._argument_default_value(a)
+                if value != argparse.SUPPRESS:
+                    seeded[a.dest] = True
+                    auto has_default = a.has_default or a.dest in self._defaults
+                    ns._vals[a.dest] = value
+                    ns._present[a.dest] = False
+                    if a.is_list:
+                        list[str] values = []
+                        if has_default:
+                            values.append(value)
+                        ns._lists[a.dest] = values
         for nm in self._default_names:
-            ns._vals[nm] = self._defaults[nm]
+            if self._defaults[nm] != argparse.SUPPRESS:
+                ns._vals[nm] = self._defaults[nm]
+        if self._has_sub and self._sub_dest not in ns._vals:
+            ns._vals[self._sub_dest] = \"\"
+
+    # A list-valued store replaces its previous occurrence, including when
+    # this occurrence supplies zero values. Append and extend retain the seed.
+    def _begin_values(self, Namespace ns, Argument a):
+        if a.is_list:
+            if a.action == \"store\" or a.dest not in ns._lists:
+                ns._lists[a.dest] = []
+            if a.action == \"store\" or a.dest not in ns._vals:
+                ns._vals[a.dest] = \"\"
+            ns._present[a.dest] = True
 
     # Index of the optional declared (or aliased, #1713 G1) as `name`, or -1.
     def _find_opt(self, str name) -> int64:
         auto i = 0
         for a in self._opts:
-            if a.name == name or a.alias == name:
+            if a.name == name or (a.alias != \"\" and a.alias == name) or name in a.negated:
                 return i
             i = i + 1
+        if name in self._help_spellings():
+            return len(self._opts)
         return -1
 
-    # Index of an optional whose long spelling `name` is an UNAMBIGUOUS prefix of
-    # (#1713 G13, `allow_abbrev`): -1 none, -2 ambiguous, else the single match.
-    def _find_opt_abbrev(self, str name) -> int64:
-        if not self._allow_abbrev:
-            return -1
-        if not name.startswith(\"--\") or len(name) < 3:
-            return -1
-        auto found = -1
-        auto i = 0
+    def _option_at(self, int64 index) -> Argument:
+        if index < len(self._opts):
+            return self._opts[index]
+        auto names = self._help_spellings()
+        auto alias = \"\"
+        if len(names) > 1:
+            alias = names[1]
+        return Argument(name=names[0], alias=alias, dest=\"help\", metavar=\"\", optional=True, is_flag=False, store_val=False, kind=\"str\", default_raw=\"\", required=False, has_choices=False, choices=[], help=\"show this help message and exit\", hidden=False, mx_group=-1, group_title=\"\", action=\"help\", nargs=\"\", const_val=\"\", version=\"\", is_list=False, order=-1, has_default=False, metavar_override=\"\")
+
+    def _abbrev_candidates(self, str name) -> list[str]:
+        list[str] matches = []
+        if not self._allow_abbrev or len(name) < 2:
+            return matches
+        auto double_prefix = self._prefix_chars.find(name[1:2]) >= 0
         for a in self._opts:
-            if a.name.startswith(name) or (a.alias != \"\" and a.alias.startswith(name)):
-                if found >= 0:
-                    return -2
-                found = i
-            i = i + 1
-        return found
+            for spelling in a._spellings():
+                if spelling.startswith(name) or (not double_prefix and spelling == name[:2]):
+                    matches.append(spelling)
+        for spelling in self._help_spellings():
+            if spelling.startswith(name) or (not double_prefix and spelling == name[:2]):
+                matches.append(spelling)
+        return matches
+
+    # Exact option spellings win over abbreviations and short clusters.
+    def _resolve_option(self, str name) -> int64:
+        auto exact = self._find_opt(name)
+        if exact >= 0:
+            return exact
+        auto matches = self._abbrev_candidates(name)
+        if len(matches) > 1:
+            return -2
+        if len(matches) == 1 and matches[0] != name[:2]:
+            return self._find_opt(matches[0])
+        return -1
+
+    def _option_parts(self, str token) -> list[ArgparseOptionToken]:
+        list[ArgparseOptionToken] parts = []
+        auto eq = token.find(\"=\")
+        auto spelling = token
+        if eq >= 0:
+            spelling = token[:eq]
+        auto index = self._resolve_option(spelling)
+        if index != -1:
+            auto part = ArgparseOptionToken(index=index, spelling=spelling)
+            if eq >= 0:
+                part.value = token[eq + 1:]
+                part.attached = True
+            parts.append(part)
+            return parts
+        auto lead = token[:1]
+        if self._prefix_chars.find(token[1:2]) >= 0:
+            parts.append(ArgparseOptionToken(index=-1, spelling=token))
+            return parts
+        auto offset = 1
+        while offset < len(token):
+            spelling = lead + token[offset:offset + 1]
+            index = self._find_opt(spelling)
+            if index < 0:
+                parts.append(ArgparseOptionToken(index=-1, spelling=lead + token[offset:]))
+                return parts
+            auto part = ArgparseOptionToken(index=index, spelling=spelling)
+            auto suffix = token[offset + 1:]
+            if suffix.startswith(\"=\"):
+                part.value = suffix[1:]
+                part.attached = True
+            elif suffix != \"\" and not self._is_zero_arity(self._option_at(index)):
+                part.value = suffix
+                part.attached = True
+            parts.append(part)
+            if part.attached:
+                return parts
+            offset = offset + 1
+        return parts
+
+    # Consume completed value words without validating their contents.
+    def _completion_option(self, list[str] words, int64 i) -> (int64, str, bool):
+        for part in self._option_parts(words[i]):
+            if part.index < 0:
+                return (i + 1, \"\", True)
+            Argument a = self._option_at(part.index)
+            if part.attached:
+                if self._is_zero_arity(a) or __argparse_min_arity(a.nargs) > 1:
+                    return (i + 1, \"\", True)
+            elif not self._is_zero_arity(a):
+                auto end = self._option_values_end(words, i + 1, a)
+                auto got = end - i - 1
+                if got < __argparse_min_arity(a.nargs):
+                    if end == len(words):
+                        return (end, a.name, False)
+                    return (end, \"\", True)
+                if end == len(words) and got == 0:
+                    return (end, a.name, False)
+                return (end, \"\", False)
+        return (i + 1, \"\", False)
 
     # Index of the subcommand selected by `name`, matching primary names and
     # aliases (#1713 G11), or -1.
@@ -5531,32 +5946,45 @@ struct ArgumentParser:
             j = j + 1
         return -1
 
-    # Does this option consume no value token (#1713 G4)?
     def _is_zero_arity(self, Argument a) -> bool:
-        if a.is_flag:
-            return True
-        return a.action == \"store_const\" or a.action == \"append_const\" or a.action == \"count\" or a.action == \"version\"
+        return __argparse_zero_action(a.action)
 
-    # Does `tok` look like an option (a prefix-led token that is not a bare
-    # prefix char and not a negative number, #1713 G5/G13/B1)?
+    # A single prefix is a value. Negative literals are values unless one
+    # negative-number spelling was registered as an option.
     def _looks_option(self, str tok) -> bool:
-        if len(tok) < 2:
-            return False
-        if self._prefix_chars.find(tok[:1]) < 0:
+        if len(tok) < 2 or self._prefix_chars.find(tok[:1]) < 0:
             return False
         if __argparse_is_negnum(tok):
+            for a in self._opts:
+                if __argparse_is_negnum(a.name) or __argparse_is_negnum(a.alias):
+                    return True
             return False
+        if tok.find(\" \") >= 0:
+            auto eq = tok.find(\"=\")
+            if eq >= 0:
+                return self._resolve_option(tok[:eq]) != -1 or self._find_opt(tok[:2]) >= 0
+            return self._find_opt(tok) >= 0 or self._find_opt(tok[:2]) >= 0
         return True
 
-    # Record a mutually-exclusive hit, raising on a second member.
-    def _mx_mark(self, Argument a, str name, list[bool] mx_seen):
+    # Reusing the same declaration, even under a different alias, is allowed.
+    def _mx_mark(self, Argument a, list[int64] mx_seen):
         if a.mx_group >= 0:
-            if mx_seen[a.mx_group]:
-                raise \"argument \" + name + \": not allowed with another argument in the same group\"
-            mx_seen[a.mx_group] = True
+            auto other = mx_seen[a.mx_group]
+            if other >= 0 and other != a.order:
+                for candidate in self._ordered_args():
+                    if candidate.order == other:
+                        self.error(\"argument \" + __argparse_label(a) + \": not allowed with argument \" + __argparse_label(candidate))
+            mx_seen[a.mx_group] = a.order
 
     # Fire a zero-arity action onto the namespace (#1713 G4).
-    def _bind_zero(self, Namespace ns, Argument a):
+    def _bind_zero(self, Namespace ns, Argument a, str name):
+        if a.action == \"boolean_optional\":
+            if self._matched_spelling(a, name) in a.negated:
+                ns._vals[a.dest] = \"false\"
+            else:
+                ns._vals[a.dest] = \"true\"
+            ns._present[a.dest] = True
+            return
         if a.action == \"store_true\":
             ns._vals[a.dest] = \"true\"
         elif a.action == \"store_false\":
@@ -5564,16 +5992,27 @@ struct ArgumentParser:
         elif a.action == \"store_const\":
             ns._vals[a.dest] = a.const_val
         elif a.action == \"append_const\":
-            list[str] cur = ns._lists[a.dest]
+            list[str] cur = []
+            if a.dest in ns._lists:
+                cur = ns._lists[a.dest]
             cur.append(a.const_val)
             ns._lists[a.dest] = cur
         elif a.action == \"count\":
-            ns._vals[a.dest] = str(int(ns._vals[a.dest]) + 1)
+            try:
+                auto current = 0
+                if a.dest in ns._vals:
+                    current = int(ns._vals[a.dest])
+                ns._vals[a.dest] = str(current + 1)
+            except ValueError:
+                self.error(\"argument \" + __argparse_label(a) + \": invalid count \" + repr(ns._vals[a.dest]))
         elif a.action == \"version\":
             ns._version = True
             # Make the version text readable as the destination's value so a
             # caller can `print(ns.get(...))` (no auto-print/exit, #1713 G19).
-            ns._vals[a.dest] = a.version
+            ns._vals[a.dest] = __argparse_interp(a.version, a.default_raw, self.prog)
+        elif a.action == \"help\":
+            ns._help = True
+            return
         ns._present[a.dest] = True
 
     # Validate and store one value (#1713 G2/G8/G10): list actions accumulate,
@@ -5581,311 +6020,522 @@ struct ArgumentParser:
     # `get`/`get_str` work even for a list binding.
     def _bind_value(self, Namespace ns, Argument a, str val):
         __argparse_check(a, val)
+        if a.kind == \"bool\":
+            val = __argparse_bool(val)
         if a.is_list:
-            list[str] cur = ns._lists[a.dest]
+            list[str] cur = []
+            if a.dest in ns._lists:
+                cur = ns._lists[a.dest]
             cur.append(val)
             ns._lists[a.dest] = cur
         ns._vals[a.dest] = val
         ns._present[a.dest] = True
 
-    # Collect the value(s) for a value-taking option starting at `j`, honoring
-    # `nargs` (#1713 G2); returns the index after the consumed values.
-    def _take_values(self, Namespace ns, list[str] argv, int64 j, Argument a, str name) -> int64:
-        auto n = len(argv)
-        if a.nargs == \"?\":
-            if j < n and not self._looks_option(argv[j]) and argv[j] != \"--\":
-                self._bind_value(ns, a, argv[j])
-                return j + 1
-            # No value supplied: fall back to `const`.
-            ns._vals[a.dest] = a.const_val
-            ns._present[a.dest] = True
-            return j
-        elif a.nargs == \"*\" or a.nargs == \"+\":
-            auto got = 0
-            while j < n and not self._looks_option(argv[j]) and argv[j] != \"--\":
-                self._bind_value(ns, a, argv[j])
-                got = got + 1
-                j = j + 1
-            if a.nargs == \"+\" and got == 0:
-                raise \"argument \" + name + \": expected at least one argument\"
-            return j
-        elif a.nargs == \"...\":
-            while j < n:
-                self._bind_value(ns, a, argv[j])
-                j = j + 1
-            return j
-        elif len(a.nargs) > 0 and a.nargs.isdigit():
-            auto need = int(a.nargs)
-            auto c = 0
-            while c < need:
-                if j >= n or self._looks_option(argv[j]) or argv[j] == \"--\":
-                    raise \"argument \" + name + \": expected \" + a.nargs + \" arguments\"
-                self._bind_value(ns, a, argv[j])
-                j = j + 1
-                c = c + 1
-            return j
-        else:
-            if j >= n:
-                raise \"argument \" + name + \": expected one argument\"
-            auto nxt = argv[j]
-            if self._looks_option(nxt) or nxt == \"--\":
-                # A following option-like token does not satisfy a value-taking
-                # option (#1508).
-                raise \"argument \" + name + \": expected one argument\"
-            self._bind_value(ns, a, nxt)
-            return j + 1
+    def _option_values_end(self, list[str] argv, int64 start, Argument a) -> int64:
+        auto limit = __argparse_max_arity(a.nargs)
+        auto end = start
+        while end < len(argv) and (limit < 0 or end - start < limit):
+            if argv[end] == \"--\" or (a.nargs != \"...\" and self._looks_option(argv[end])):
+                return end
+            end = end + 1
+        return end
 
-    # Consume a positional-argument declaration `a` at `i`, honoring `nargs`
-    # (#1713 G2); returns the index after the consumed tokens.
-    def _take_positional(self, Namespace ns, list[str] argv, int64 i, Argument a, bool end_of_opts) -> int64:
-        auto n = len(argv)
-        if a.nargs == \"*\" or a.nargs == \"+\" or a.nargs == \"...\":
-            auto got = 0
-            while i < n and (end_of_opts or (not self._looks_option(argv[i]) and argv[i] != \"--\")):
-                self._bind_value(ns, a, argv[i])
-                got = got + 1
-                i = i + 1
-            if a.nargs == \"+\" and got == 0:
-                raise \"the following arguments are required: \" + a.name
-            return i
-        elif a.nargs == \"?\":
-            self._bind_value(ns, a, argv[i])
-            return i + 1
-        elif len(a.nargs) > 0 and a.nargs.isdigit():
-            auto need = int(a.nargs)
-            auto c = 0
-            while c < need:
-                if i >= n or (not end_of_opts and (self._looks_option(argv[i]) or argv[i] == \"--\")):
-                    raise \"the following arguments are required: \" + a.name
-                self._bind_value(ns, a, argv[i])
-                i = i + 1
-                c = c + 1
-            return i
-        else:
-            self._bind_value(ns, a, argv[i])
-            return i + 1
-
-    # Consume one option token (long or short, #1713 G1/G4/G5/G13); returns the
-    # index after it. Unknown options go to `extras` when `known` is set.
-    def _consume_opt(self, Namespace ns, list[str] argv, int64 i, list[bool] mx_seen, list[str] extras, bool known) -> int64:
-        auto tok = argv[i]
-        auto lead = tok[:1]
-        auto islong = len(tok) >= 2 and tok[1:2] == lead
-        if islong:
-            auto name = tok
-            auto inlinev = \"\"
-            auto has_inline = False
-            auto eq = tok.find(\"=\")
-            if eq >= 0:
-                name = tok[:eq]
-                inlinev = tok[eq + 1:]
-                has_inline = True
-            auto oi = self._find_opt(name)
-            if oi < 0:
-                auto ab = self._find_opt_abbrev(name)
-                if ab == -2:
-                    raise \"ambiguous option: \" + name
-                oi = ab
-            if oi < 0:
-                if known:
-                    extras.append(tok)
-                    return i + 1
-                raise \"unrecognized arguments: \" + name
-            Argument a = self._opts[oi]
-            self._mx_mark(a, name, mx_seen)
-            if self._is_zero_arity(a):
-                if has_inline:
-                    raise \"argument \" + name + \": ignored explicit argument '\" + inlinev + \"'\"
-                self._bind_zero(ns, a)
-                return i + 1
-            if has_inline:
-                self._bind_value(ns, a, inlinev)
-                return i + 1
-            return self._take_values(ns, argv, i + 1, a, name)
-        # A short cluster: `-xvf` is `-x -v -f`; `-ovalue`/`-o=value` attaches a
-        # value to the first value-taking option (#1713 G5).
-        auto k = 1
-        while k < len(tok):
-            auto cname = lead + tok[k:k + 1]
-            auto coi = self._find_opt(cname)
-            if coi < 0:
-                if known:
-                    extras.append(cname)
-                    return i + 1
-                raise \"unrecognized arguments: \" + cname
-            Argument a = self._opts[coi]
-            self._mx_mark(a, cname, mx_seen)
-            if self._is_zero_arity(a):
-                self._bind_zero(ns, a)
-                k = k + 1
+    def _take_values(self, Namespace ns, list[str] argv, int64 start, Argument a) -> int64:
+        auto end = self._option_values_end(argv, start, a)
+        if end - start < __argparse_min_arity(a.nargs):
+            self.error(__argparse_arity_error(a.nargs, __argparse_label(a)))
+        self._begin_values(ns, a)
+        if start == end and a.nargs == \"?\":
+            if a.has_const:
+                self._bind_value(ns, a, a.const_val)
             else:
-                auto rest = tok[k + 1:]
-                if len(rest) > 0:
-                    if rest[:1] == \"=\":
-                        rest = rest[1:]
-                    self._bind_value(ns, a, rest)
+                ns._vals[a.dest] = \"\"
+                ns._present[a.dest] = True
+        for value in argv[start:end]:
+            self._bind_value(ns, a, value)
+        return end
+
+    def _slot_count(self) -> int64:
+        if self._has_sub:
+            return len(self._pos) + 1
+        return len(self._pos)
+
+    def _is_sub_slot(self, int64 slot) -> bool:
+        return self._has_sub and slot == self._sub_index
+
+    def _is_remainder_slot(self, int64 slot) -> bool:
+        return slot < self._slot_count() and not self._is_sub_slot(slot) and self._positional_at(slot).nargs == \"...\"
+
+    def _positional_at(self, int64 slot) -> Argument:
+        if self._has_sub and slot > self._sub_index:
+            return self._pos[slot - 1]
+        return self._pos[slot]
+
+    def _slot_min(self, int64 slot) -> int64:
+        if self._is_sub_slot(slot):
+            return 1
+        return __argparse_min_arity(self._positional_at(slot).nargs)
+
+    def _slot_max(self, int64 slot) -> int64:
+        if self._is_sub_slot(slot):
+            return 1
+        return __argparse_max_arity(self._positional_at(slot).nargs)
+
+    # First find the largest prefix of declarations that can match this run.
+    # Then distribute its surplus greedily, reserving every later minimum.
+    def _positional_widths(self, int64 start, int64 available) -> list[int64]:
+        list[int64] widths = []
+        auto end = start
+        auto surplus = available
+        while end < self._slot_count():
+            auto minimum = self._slot_min(end)
+            if minimum > surplus:
+                break
+            surplus = surplus - minimum
+            end = end + 1
+        for slot in range(start, end):
+            auto minimum = self._slot_min(slot)
+            auto maximum = self._slot_max(slot)
+            auto width = minimum + surplus
+            if maximum >= 0 and width > maximum:
+                width = maximum
+            widths.append(width)
+            surplus = surplus - (width - minimum)
+        return widths
+
+    # Keep an already-selected command stable while considering the next
+    # cursor word. The hypothetical word must not push a command into a
+    # preceding variable positional.
+    def _completed_subcommand(self, list[str] words, list[int64] indices, int64 slot) -> bool:
+        if not self._has_sub:
+            return False
+        auto used = 0
+        for width in self._positional_widths(slot, len(indices)):
+            if self._is_sub_slot(slot):
+                return self._find_sub(words[indices[used]]) >= 0
+            used = used + width
+            slot = slot + 1
+        return False
+
+    # The separator is omitted from the positional run but its raw index is
+    # preserved for forwarding the untouched tail to a selected child parser.
+    def _positional_run(self, list[str] argv, int64 start, int64 stop, bool literal) -> (list[int64], int64, bool):
+        list[int64] indices = []
+        auto end = start
+        while end < stop:
+            auto token = argv[end]
+            if not literal and token == \"--\":
+                literal = True
+            elif not literal and self._looks_option(token):
+                break
+            else:
+                indices.append(end)
+            end = end + 1
+        return (indices, end, literal)
+
+    # A subparser greedily takes the longest child argv that still leaves
+    # the longest matchable prefix of subsequent parent positionals. A
+    # matching run may end before an option, after which the parent resumes.
+    def _subparser_end(self, list[str] argv, int64 start, int64 stop, bool literal) -> int64:
+        auto first = self._sub_index + 1
+        if first == self._slot_count():
+            return stop
+        auto best = 0
+        auto boundary = stop
+        auto cursor = start
+        while cursor < stop:
+            auto indices, end, next_literal = self._positional_run(argv, cursor, stop, literal)
+            auto slots = len(self._positional_widths(first, len(indices)))
+            if slots >= best:
+                auto needed = 0
+                for slot in range(first, first + slots):
+                    needed = needed + self._slot_min(slot)
+                if needed > 0:
+                    boundary = indices[len(indices) - needed]
+                    best = slots
+            cursor = end + 1
+            literal = next_literal
+        return boundary
+
+    def _matched_spelling(self, Argument a, str name) -> str:
+        if name not in a._spellings():
+            auto matches = self._abbrev_candidates(name)
+            if len(matches) == 1:
+                return matches[0]
+        return name
+
+    def _warn_deprecated(self, Argument a, str name, list[str] warned):
+        if not a.deprecated:
+            return
+        auto spelling = name
+        if a.optional:
+            spelling = self._matched_spelling(a, name)
+        if spelling not in warned:
+            warned.append(spelling)
+            auto kind = \"argument\"
+            if a.optional:
+                kind = \"option\"
+            sys.write(sys.stderr(), self.prog + \": warning: \" + kind + \" \" + repr(spelling) + \" is deprecated\\n\")
+
+    # Parse and completion share the same decomposition of an option token.
+    def _consume_opt(self, Namespace ns, list[str] argv, int64 i, list[int64] mx_seen, list[str] extras, list[int64] seen_options, list[str] warned) -> int64:
+        for part in self._option_parts(argv[i]):
+            auto name = part.spelling
+            if part.index == -2:
+                self.error(\"ambiguous option: \" + argv[i] + \" could match \" + \", \".join(self._abbrev_candidates(name)))
+            if part.index < 0:
+                extras.append(name)
+                return i + 1
+            Argument a = self._option_at(part.index)
+            seen_options.append(a.order)
+            self._mx_mark(a, mx_seen)
+            self._warn_deprecated(a, name, warned)
+            if self._is_zero_arity(a):
+                if part.attached:
+                    self.error(\"argument \" + __argparse_label(a) + \": ignored explicit argument \" + repr(part.value))
+                self._bind_zero(ns, a, name)
+                if ns._help or ns._version:
                     return i + 1
-                return self._take_values(ns, argv, i + 1, a, cname)
+            elif part.attached:
+                if __argparse_min_arity(a.nargs) > 1:
+                    self.error(__argparse_arity_error(a.nargs, __argparse_label(a)))
+                self._begin_values(ns, a)
+                self._bind_value(ns, a, part.value)
+            else:
+                return self._take_values(ns, argv, i + 1, a)
         return i + 1
 
-    # The core scan: walk argv from `start`, binding optionals, positionals and
-    # (when enabled) a subcommand that consumes the remaining argv into a child
-    # parser. Unknown tokens go to `extras` when `known`; `intermixed` is a hint
-    # kept for API symmetry (the token-by-token walk already interleaves
-    # positionals and optionals). Runs the required checks at the end unless help
-    # or the version action fired.
-    def _parse_into(self, Namespace ns, list[str] argv, int64 start, list[str] extras, bool known, bool intermixed):
-        list[bool] mx_seen = []
-        for r in self._mx_required:
-            mx_seen.append(False)
-        auto pos_i = 0
-        auto i = start
-        auto n = len(argv)
-        auto end_of_opts = False
-        while i < n:
-            auto tok = argv[i]
-            if not end_of_opts and self._add_help and (tok == \"-h\" or tok == \"--help\"):
-                ns._help = True
-                i = i + 1
-            elif not end_of_opts and tok == \"--\":
-                # End-of-options sentinel (#1507): consume it and treat every
-                # remaining token as a literal positional, like Python argparse.
-                end_of_opts = True
-                i = i + 1
-            elif not end_of_opts and self._looks_option(tok):
-                i = self._consume_opt(ns, argv, i, mx_seen, extras, known)
-            else:
-                if self._has_sub and pos_i >= len(self._pos):
-                    auto si = self._find_sub(tok)
-                    if si < 0:
-                        raise \"argument \" + self._sub_dest + \": invalid choice: \" + tok
-                    ns._vals[self._sub_dest] = tok
-                    ns._present[self._sub_dest] = True
-                    ArgumentParser child = self._sub_parsers[si]
-                    child._fill_defaults(ns)
-                    child._parse_into(ns, argv, i + 1, extras, known, intermixed)
-                    i = n
-                else:
-                    if pos_i >= len(self._pos):
-                        if known:
-                            extras.append(tok)
-                            i = i + 1
-                        else:
-                            raise \"unrecognized arguments: \" + tok
-                    else:
-                        Argument a = self._pos[pos_i]
-                        i = self._take_positional(ns, argv, i, a, end_of_opts)
-                        pos_i = pos_i + 1
-        if not ns._help and not ns._version:
-            self._check_required(ns, pos_i, mx_seen)
+    def _exclusive_state(self) -> list[int64]:
+        list[int64] seen = []
+        for required in self._mx_required:
+            seen.append(-1)
+        return seen
 
-    # Enforce unmet positionals, required optionals, required mutually-exclusive
-    # groups, and a required subparser (all as catchable raises). A `*`/`?`/`...`
-    # positional is not required (#1713 G2/G11).
-    def _check_required(self, Namespace ns, int64 pos_consumed, list[bool] mx_seen):
-        auto k = pos_consumed
-        while k < len(self._pos):
-            Argument miss = self._pos[k]
-            if miss.nargs != \"*\" and miss.nargs != \"?\" and miss.nargs != \"...\":
-                raise \"the following arguments are required: \" + miss.name
-            k = k + 1
-        for a in self._opts:
-            if a.required and not ns._present[a.dest]:
-                raise \"the following arguments are required: \" + a.name
-        auto gi = 0
-        for req in self._mx_required:
-            if req and not mx_seen[gi]:
-                raise \"one of the arguments in mutually exclusive group is required\"
-            gi = gi + 1
-        if self._has_sub and self._sub_required and not ns.has(self._sub_dest):
-            raise \"the following arguments are required: \" + self._sub_dest
+    def _bind_positionals(self, Namespace ns, Argument a, list[str] argv, list[int64] indices, list[int64] mx_seen, list[str] warned):
+        if len(indices) > 0:
+            self._mx_mark(a, mx_seen)
+            self._warn_deprecated(a, a.name, warned)
+            self._begin_values(ns, a)
+            for index in indices:
+                self._bind_value(ns, a, argv[index])
+
+    # Bind a positional run at a time, interleaved with individual options.
+    def _parse_into(self, Namespace ns, list[str] argv, list[str] extras):
+        auto mx_seen = self._exclusive_state()
+        list[int64] seen_options = []
+        list[str] warned = []
+        auto pos_i = 0
+        auto i = 0
+        auto stop = len(argv)
+        auto literal = False
+        while i < stop and not ns._help and not ns._version:
+            auto token = argv[i]
+            if not literal and token == \"--\" and not self._is_remainder_slot(pos_i):
+                literal = True
+                i = i + 1
+            elif not literal and token != \"--\" and self._looks_option(token):
+                i = self._consume_opt(ns, argv, i, mx_seen, extras, seen_options, warned)
+            else:
+                auto indices, end, next_literal = self._positional_run(argv, i, stop, literal)
+                auto consumed = 0
+                auto selected = False
+                for width in self._positional_widths(pos_i, len(indices)):
+                    if self._is_remainder_slot(pos_i):
+                        Argument rest = self._positional_at(pos_i)
+                        auto from_index = i
+                        if consumed > 0:
+                            from_index = indices[consumed - 1] + 1
+                            if from_index < stop and not literal and argv[from_index] == \"--\":
+                                from_index = from_index + 1
+                        if from_index < stop:
+                            self._mx_mark(rest, mx_seen)
+                            self._warn_deprecated(rest, rest.name, warned)
+                            self._begin_values(ns, rest)
+                            for value in argv[from_index:]:
+                                self._bind_value(ns, rest, value)
+                        consumed = len(indices)
+                        end = stop
+                        pos_i = pos_i + 1
+                        break
+                    if width == 0 and consumed == len(indices) and end < stop:
+                        break
+                    if self._is_sub_slot(pos_i):
+                        auto command_index = indices[consumed]
+                        auto command = argv[command_index]
+                        auto child_index = self._find_sub(command)
+                        if child_index < 0:
+                            self.error(__argparse_choice_error(self._sub_dest, command, self._sub_choices()))
+                        ns._vals[self._sub_dest] = command
+                        ns._present[self._sub_dest] = True
+                        ArgumentParser child = self._sub_parsers[child_index]
+                        auto child_start = command_index + 1
+                        auto parent_literal = literal or \"--\" in argv[i:command_index]
+                        auto child_end = self._subparser_end(argv, child_start, stop, parent_literal)
+                        child._fill_defaults(ns)
+                        child._parse_into(ns, child._expand_argument_files(argv[child_start:child_end], []), extras)
+                        literal = parent_literal or \"--\" in argv[child_start:child_end]
+                        i = child_end
+                        pos_i = pos_i + 1
+                        selected = True
+                        break
+                    Argument a = self._positional_at(pos_i)
+                    self._bind_positionals(ns, a, argv, indices[consumed:consumed + width], mx_seen, warned)
+                    consumed = consumed + width
+                    pos_i = pos_i + 1
+                if not selected:
+                    for index in indices[consumed:]:
+                        extras.append(argv[index])
+                    i = end
+                    literal = next_literal
+        if not ns._help and not ns._version:
+            self._check_required(pos_i, mx_seen, seen_options)
+            self._validate_defaults(ns)
+
+    # Keep the original indices of unknown options and leftover positionals
+    # so parse_known_intermixed_args returns both in argv order.
+    def _parse_intermixed(self, Namespace ns, list[str] argv) -> list[str]:
+        auto mx_seen = self._exclusive_state()
+        list[int64] seen_options = []
+        list[str] warned = []
+        list[str] extras = []
+        list[int64] unknown = []
+        list[int64] indices = []
+        auto literal = False
+        auto i = 0
+        while i < len(argv) and not ns._help and not ns._version:
+            auto token = argv[i]
+            if not literal and token == \"--\":
+                literal = True
+                i = i + 1
+            elif not literal and self._looks_option(token):
+                auto extra_count = len(extras)
+                auto next_i = self._consume_opt(ns, argv, i, mx_seen, extras, seen_options, warned)
+                if len(extras) > extra_count:
+                    unknown.append(i)
+                i = next_i
+            else:
+                indices.append(i)
+                i = i + 1
+        if ns._help or ns._version:
+            return extras
+        auto slot = 0
+        auto consumed = 0
+        for width in self._positional_widths(0, len(indices)):
+            Argument a = self._positional_at(slot)
+            self._bind_positionals(ns, a, argv, indices[consumed:consumed + width], mx_seen, warned)
+            consumed = consumed + width
+            slot = slot + 1
+        self._check_required(slot, mx_seen, seen_options)
+        self._validate_defaults(ns)
+        list[str] merged = []
+        auto oi = 0
+        for index in indices[consumed:]:
+            while oi < len(unknown) and unknown[oi] < index:
+                merged.append(extras[oi])
+                oi = oi + 1
+            merged.append(argv[index])
+        for token in extras[oi:]:
+            merged.append(token)
+        return merged
+
+    def _validate_defaults(self, Namespace ns):
+        dict[str, bool] checked = {}
+        for a in self._ordered_args():
+            auto value = self._argument_default_value(a)
+            if a.dest not in checked and value != argparse.SUPPRESS:
+                checked[a.dest] = True
+                if (a.has_default or a.dest in self._defaults) and not ns.has(a.dest) and a.dest in ns._vals and ns._vals[a.dest] == value:
+                    if not a.optional and a.nargs in [\"?\", \"*\"]:
+                        __argparse_check(a, value)
+                    else:
+                        __argparse_checked_value(a, value)
+
+    # Report all required declarations in declaration order.
+    def _check_required(self, int64 pos_consumed, list[int64] mx_seen, list[int64] seen_options):
+        list[int64] missing_positionals = []
+        for slot in range(pos_consumed, self._slot_count()):
+            if not self._is_sub_slot(slot) and self._slot_min(slot) > 0:
+                missing_positionals.append(self._positional_at(slot).order)
+        list[str] missing = []
+        auto missing_sub = self._has_sub and self._sub_required and pos_consumed <= self._sub_index
+        auto sub_label = self._sub_dest
+        if self._sub_metavar != \"\":
+            sub_label = self._sub_metavar
+        for a in self._ordered_args():
+            if missing_sub and a.order >= self._sub_order:
+                missing.append(sub_label)
+                missing_sub = False
+            if a.order in missing_positionals or (a.required and a.order not in seen_options):
+                missing.append(__argparse_label(a))
+        if missing_sub:
+            missing.append(sub_label)
+        if len(missing) > 0:
+            self.error(\"the following arguments are required: \" + \", \".join(missing))
+        for gi in range(len(self._mx_required)):
+            if self._mx_required[gi] and mx_seen[gi] < 0:
+                list[str] members = []
+                for a in self._ordered_args():
+                    if a.mx_group == gi and not a.hidden:
+                        members.append(__argparse_label(a))
+                self.error(\"one of the arguments \" + \" \".join(members) + \" is required\")
 
     # Render just the usage synopsis (#1710), with no trailing newline. This is
     # the single `usage:` line that `format_help` leads with, exposed on its own
     # so tooling can reuse the synopsis without depending on the help layout.
     # Mirrors Python's `ArgumentParser.format_usage()`; neither parses nor prints.
     def format_usage(self) -> str:
+        if self._usage != \"\":
+            return \"usage: \" + __argparse_interp(self._usage, \"\", self.prog)
         auto u = \"usage:\"
         if self.prog != \"\":
             u = u + \" \" + self.prog
         # The implicit -h is omitted when `add_help=False` (#1713 G14).
-        if self._add_help:
-            u = u + \" [-h]\"
-        # Hidden arguments (#1702) parse normally but never appear in usage.
+        auto implicit_help = self._help_spellings()
+        if len(implicit_help) > 0:
+            u = u + \" [\" + implicit_help[0] + \"]\"
+        list[int64] rendered_groups = []
         for a in self._opts:
-            if not a.hidden:
-                u = u + \" \" + __argparse_usage_opt(a)
-        for a in self._pos:
-            if not a.hidden:
-                u = u + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
-        if self._has_sub:
-            # The subcommand slot shows the configured metavar, else the dest
-            # (kept as the default for golden stability, #1710/#1713 G11).
-            auto sel = self._sub_dest
-            if self._sub_metavar != \"\":
-                sel = self._sub_metavar
-            u = u + \" \" + sel + \" ...\"
+            u = u + self._usage_argument(a, rendered_groups)
+        for slot in range(self._slot_count()):
+            if self._is_sub_slot(slot):
+                u = u + \" \" + self._sub_selector() + \" ...\"
+            else:
+                u = u + self._usage_argument(self._positional_at(slot), rendered_groups)
         return u
+
+    def _usage_argument(self, Argument a, list[int64] rendered) -> str:
+        if a.hidden:
+            return \"\"
+        if a.mx_group < 0:
+            auto body = __argparse_usage_body(a, False)
+            if a.optional and not a.required:
+                return \" [\" + body + \"]\"
+            return \" \" + body
+        if a.mx_group in rendered:
+            return \"\"
+        rendered.append(a.mx_group)
+        list[str] members = []
+        for member in self._ordered_args():
+            if member.mx_group == a.mx_group and not member.hidden:
+                members.append(__argparse_usage_body(member, True))
+        auto body = \" | \".join(members)
+        if not self._mx_required[a.mx_group]:
+            return \" [\" + body + \"]\"
+        if len(members) > 1:
+            return \" (\" + body + \")\"
+        return \" \" + body
+
+    def _sub_program(self) -> str:
+        if self._sub_prefix != \"\":
+            return self._sub_prefix
+        auto prefix = self.prog
+        for index in range(self._sub_index):
+            Argument a = self._pos[index]
+            if not a.hidden:
+                prefix = prefix + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
+        return prefix
+
+    def _sub_selector(self) -> str:
+        if self._sub_metavar != \"\":
+            return self._sub_metavar
+        return __argparse_choice_str(self._sub_choices())
+
+    def _sub_aliases(self, int64 index) -> list[str]:
+        list[str] aliases = []
+        for offset in range(len(self._sub_alias_names)):
+            if self._sub_alias_idx[offset] == index:
+                aliases.append(self._sub_alias_names[offset])
+        return aliases
+
+    def _sub_choices(self) -> list[str]:
+        list[str] names = []
+        for index in range(len(self._sub_names)):
+            names.append(self._sub_names[index])
+            for alias in self._sub_aliases(index):
+                names.append(alias)
+        return names
+
+    def _append_sub_help(self, list[str] lines):
+        lines.append(__argparse_help_row(self._sub_selector(), self._format_text(self._sub_summary)))
+        for index in range(len(self._sub_names)):
+            auto help = self._sub_help[index]
+            if help != \"\":
+                auto label = self._sub_names[index]
+                auto aliases = self._sub_aliases(index)
+                if len(aliases) > 0:
+                    label = label + \" (\" + \", \".join(aliases) + \")\"
+                lines.append(\"  \" + __argparse_help_row(label, self._format_text(help)))
 
     # Render the usage + argument help (deterministic, for goldens/tooling).
     def format_help(self) -> str:
         list[str] lines = []
         auto prog = self.prog
+        auto declared = self._ordered_args()
         # Lead with the shared synopsis so `format_usage` and `format_help`
         # never drift (#1710).
         lines.append(self.format_usage())
-        if self.description != \"\":
+        auto description = self._format_text(__argparse_interp(self.description, \"\", prog))
+        if description != \"\":
             lines.append(\"\")
-            lines.append(__argparse_interp(self.description, \"\", prog))
+            lines.append(description)
         # Count the visible positionals so a positionals-only section made up
         # entirely of hidden arguments emits no heading (#1702).
         auto vis_pos = 0
         for a in self._pos:
-            if not a.hidden:
+            if not a.hidden and a.group_title == \"\":
                 vis_pos = vis_pos + 1
         if vis_pos > 0 or (self._has_sub and self._sub_title == \"\"):
             lines.append(\"\")
             lines.append(\"positional arguments:\")
-            for a in self._pos:
-                if not a.hidden:
-                    lines.append(__argparse_help_row(a.metavar, __argparse_interp(a.help, a.default_raw, prog)))
-            # A subparsers block without its own title stays under the
-            # positional section, as before (#1710 golden); a configured title
-            # (#1713 G11) promotes it to its own heading below.
-            if self._has_sub and self._sub_title == \"\":
-                lines.append(__argparse_help_row(self._sub_dest, __argparse_subnames(self)))
-        lines.append(\"\")
-        lines.append(\"options:\")
-        if self._add_help:
-            lines.append(\"  -h, --help  show this help message and exit\")
+            for slot in range(self._slot_count()):
+                if self._is_sub_slot(slot):
+                    if self._sub_title == \"\":
+                        self._append_sub_help(lines)
+                else:
+                    Argument a = self._positional_at(slot)
+                    if not a.hidden and a.group_title == \"\":
+                        self._append_argument_help(lines, a)
+        list[str] option_rows = []
+        if len(self._help_spellings()) > 0:
+            self._append_argument_help(option_rows, self._option_at(len(self._opts)))
         for a in self._opts:
             if a.group_title == \"\" and not a.hidden:
-                lines.append(__argparse_help_row(__argparse_opt_display(a), __argparse_interp(a.help, a.default_raw, prog)))
-        # A group heading is emitted once, at its first VISIBLE member, so a
-        # group with only hidden members contributes no heading and hidden
-        # members never shift the order of the visible rows (#1702). A group
-        # description (#1713 B3) is emitted right under its heading.
-        for a in self._opts:
-            if a.group_title != \"\" and not a.hidden and __argparse_first_in_group(self, a):
-                lines.append(\"\")
-                lines.append(a.group_title + \":\")
-                auto gd = self._group_description(a.group_title)
-                if gd != \"\":
-                    lines.append(\"  \" + gd)
-                for b in self._opts:
-                    if b.group_title == a.group_title and not b.hidden:
-                        lines.append(__argparse_help_row(__argparse_opt_display(b), __argparse_interp(b.help, b.default_raw, prog)))
+                self._append_argument_help(option_rows, a)
+        if len(option_rows) > 0:
+            lines.append(\"\")
+            lines.append(\"options:\")
+            for row in option_rows:
+                lines.append(row)
+
+        list[str] rendered = []
+        for title in self._group_titles:
+            if title != \"\" and title not in rendered:
+                rendered.append(title)
+                list[str] rows = []
+                for a in declared:
+                    if a.group_title == title and not a.hidden:
+                        self._append_argument_help(rows, a)
+                if len(rows) > 0:
+                    lines.append(\"\")
+                    lines.append(title + \":\")
+                    auto description = self._format_text(__argparse_interp(self._group_description(title), \"\", prog))
+                    if description != \"\":
+                        lines.append(\"  \" + description)
+                    for row in rows:
+                        lines.append(row)
         # A titled subparsers block (#1713 G11) is its own section.
         if self._has_sub and self._sub_title != \"\":
             lines.append(\"\")
             lines.append(self._sub_title + \":\")
-            if self._sub_desc != \"\":
-                lines.append(\"  \" + self._sub_desc)
-            lines.append(__argparse_help_row(self._sub_dest, __argparse_subnames(self)))
+            auto description = self._format_text(__argparse_interp(self._sub_desc, \"\", prog))
+            if description != \"\":
+                lines.append(\"  \" + description)
+            self._append_sub_help(lines)
         # The epilog closes the message (#1713 G15).
-        if self.epilog != \"\":
+        auto epilog = self._format_text(__argparse_interp(self.epilog, \"\", prog))
+        if epilog != \"\":
             lines.append(\"\")
-            lines.append(__argparse_interp(self.epilog, \"\", prog))
+            lines.append(epilog)
         auto out = \"\"
         auto first = True
         for ln in lines:
@@ -5896,10 +6546,39 @@ struct ArgumentParser:
                 out = out + \"\\n\" + ln
         return out
 
+    def _append_argument_help(self, list[str] lines, Argument a):
+        auto text = a.help
+        if text == \"\" and a.action == \"version\":
+            text = \"show program's version number and exit\"
+        auto defval = self._argument_default_value(a)
+        if defval == argparse.SUPPRESS:
+            defval = \"None\"
+        elif not a.has_default and a.dest not in self._defaults:
+            defval = \"None\"
+            if a.action == \"store_true\":
+                defval = \"False\"
+            elif a.action == \"store_false\":
+                defval = \"True\"
+        auto kind = a.kind
+        if not a.explicit_type:
+            kind = \"None\"
+        auto metavar = a.metavar_override
+        if metavar == \"\":
+            metavar = \"None\"
+        dict[str, str] fields = {
+            \"prog\": self.prog, \"default\": defval, \"dest\": a.dest,
+            \"type\": kind, \"metavar\": metavar, \"choices\": \", \".join(a.choices),
+        }
+        text = self._format_text(__argparse_interpolate(text, fields))
+        auto label = a.metavar
+        if a.optional:
+            label = __argparse_opt_display(a)
+        lines.append(__argparse_help_row(label, text))
+
     # Print `format_usage()` to stdout (#1713 G19 companion; mirrors CPython's
     # `print_usage`). No trailing synopsis state is changed.
-    def print_usage(self):
-        print(self.format_usage())
+    def print_usage(self, Optional[bytes] file=None):
+        self._print_text(self.format_usage(), file)
 
     # The configured version string for the `version` action (#1713 G19), or \"\".
     def _version_text(self) -> str:
@@ -5909,13 +6588,25 @@ struct ArgumentParser:
         return \"\"
 
     # Print `format_help()` to stdout.
-    def print_help(self):
-        print(self.format_help())
+    def print_help(self, Optional[bytes] file=None):
+        self._print_text(self.format_help(), file)
+
+    def _print_text(self, str text, Optional[bytes] file):
+        if file.is_some():
+            sys.write(file.unwrap(), text + \"\\n\")
+        else:
+            print(text)
 
 # The backing constructor for `argparse.ArgumentParser(prog, description)` (its
 # lowering emits a call to this; see crates/ir/src/lower/modules/argparse.rs).
-def __argparse_new(str prog, str description) -> ArgumentParser:
-    return ArgumentParser(prog=prog, description=description)
+def __argparse_new(str prog, str description, str usage) -> ArgumentParser:
+    if prog == \"\":
+        auto argv = sys.argv()
+        if len(argv) > 0:
+            prog = os.path_basename(argv[0])
+        else:
+            prog = \"zap\"
+    return ArgumentParser(prog=prog, description=description, _usage=usage)
 
 # zlib streaming constructors (#2104): build the prelude Compress / Decompress
 # around a fresh native handle. zlib.compressobj()/zlib.decompressobj() lower to
@@ -5933,10 +6624,35 @@ def __zlib_decompressobj(int64 wbits, bytes zdict) -> Decompress:
         eof=False,
     )
 
-# Compute a destination name: strip leading dashes, map \"-\" to \"_\".
-def __argparse_dest(str name) -> str:
+# Actions that take no following argv value.
+def __argparse_zero_action(str action) -> bool:
+    return action in [\"store_true\", \"store_false\", \"store_const\", \"append_const\", \"count\", \"help\", \"version\", \"boolean_optional\"]
+
+def __argparse_min_arity(str nargs) -> int64:
+    if nargs == \"?\" or nargs == \"*\" or nargs == \"...\":
+        return 0
+    if nargs == \"\" or nargs == \"+\":
+        return 1
+    return int(nargs)
+
+def __argparse_max_arity(str nargs) -> int64:
+    if nargs == \"?\" or nargs == \"\":
+        return 1
+    if nargs == \"+\" or nargs == \"*\" or nargs == \"...\":
+        return -1
+    return int(nargs)
+
+def __argparse_arity_error(str nargs, str name) -> str:
+    if nargs == \"+\":
+        return \"argument \" + name + \": expected at least one argument\"
+    if nargs == \"\":
+        return \"argument \" + name + \": expected one argument\"
+    return \"argument \" + name + \": expected \" + nargs + \" arguments\"
+
+# Compute a destination from the unprefixed spelling.
+def __argparse_dest(str name, str prefix_chars) -> str:
     auto s = name
-    while s.startswith(\"-\"):
+    while len(s) > 0 and prefix_chars.find(s[:1]) >= 0:
         s = s[1:]
     return s.replace(\"-\", \"_\")
 
@@ -5963,6 +6679,13 @@ def __argparse_is_negnum(str tok) -> bool:
         return True
     return ip.isdigit()
 
+# Zap boolean arguments accept explicit true/false spellings.
+def __argparse_bool(str value) -> str:
+    auto lowered = value.lower()
+    if lowered != \"true\" and lowered != \"false\":
+        raise ValueError(\"invalid bool value: \" + repr(value))
+    return lowered
+
 # Convert a value to the canonical form used for choice comparison (#1713 G10),
 # so e.g. an int choice \"1\" matches the supplied \"01\".
 def __argparse_canon(str kind, str v) -> str:
@@ -5972,32 +6695,40 @@ def __argparse_canon(str kind, str v) -> str:
         return str(float(v))
     elif kind == \"bigint\":
         return str(bigint(v))
+    elif kind == \"bool\":
+        return __argparse_bool(v)
     return v
 
-# Validate a value against an argument's declared type and choices (raises a
-# catchable error). Types (#1713 G8): str/bytes/bool accept any string; int,
-# float, bigint, complex parse-validate; char must be one codepoint. Choices
-# (#1713 G10) compare against the converted canonical value.
+def __argparse_label(Argument a) -> str:
+    if a.alias != \"\":
+        return a.name + \"/\" + a.alias
+    if not a.optional and a.metavar_override != \"\":
+        return a.metavar_override
+    return a.name
+
+def __argparse_choice_error(str label, str value, list[str] choices) -> str:
+    return \"argument \" + label + \": invalid choice: \" + repr(value) + \" (choose from \" + \", \".join(choices) + \")\"
+
+# Validate and coerce a value for normalized choice comparison.
+def __argparse_checked_value(Argument a, str value) -> str:
+    try:
+        if a.kind == \"complex\":
+            complex(value)
+        elif a.kind == \"char\" and len(value) != 1:
+            raise ValueError(\"expected one character\")
+        return __argparse_canon(a.kind, value)
+    except ValueError:
+        raise argparse.ArgumentError(\"argument \" + __argparse_label(a) + \": invalid \" + a.kind + \" value: \" + repr(value))
+    except OverflowError:
+        raise argparse.ArgumentError(\"argument \" + __argparse_label(a) + \": invalid \" + a.kind + \" value: \" + repr(value))
+
 def __argparse_check(Argument a, str val):
-    if a.kind == \"int\":
-        int(val)
-    elif a.kind == \"float\":
-        float(val)
-    elif a.kind == \"bigint\":
-        bigint(val)
-    elif a.kind == \"complex\":
-        complex(val)
-    elif a.kind == \"char\":
-        if len(val) != 1:
-            raise \"argument \" + a.name + \": invalid char value: '\" + val + \"'\"
+    auto converted = __argparse_checked_value(a, val)
     if a.has_choices:
-        auto cv = __argparse_canon(a.kind, val)
-        auto ok = False
-        for c in a.choices:
-            if __argparse_canon(a.kind, c) == cv:
-                ok = True
-        if not ok:
-            raise \"argument \" + a.name + \": invalid choice: \" + val
+        for choice in a.choices:
+            if __argparse_checked_value(a, choice) == converted:
+                return
+        raise argparse.ArgumentError(__argparse_choice_error(__argparse_label(a), converted, a.choices))
 
 # A `{a,b,c}` choices string (#1713 G17).
 def __argparse_choice_str(list[str] choices) -> str:
@@ -6033,31 +6764,24 @@ def __argparse_nargs_disp(str mv, str nargs) -> str:
         return s
     return mv
 
-# Does an argument consume no value when displayed (#1713 G4)?
-def __argparse_zero_disp(Argument a) -> bool:
-    if a.is_flag:
-        return True
-    return a.action == \"store_const\" or a.action == \"append_const\" or a.action == \"count\" or a.action == \"version\"
-
 # One option's token in the usage line. A required optional is shown without
 # brackets, as CPython does (#1713).
-def __argparse_usage_opt(Argument a) -> str:
-    auto body = a.name
-    if not __argparse_zero_disp(a):
-        body = a.name + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
-    if a.required:
-        return body
-    return \"[\" + body + \"]\"
+def __argparse_usage_body(Argument a, bool grouped) -> str:
+    if not a.optional:
+        if grouped and a.nargs == \"?\":
+            return a.metavar
+        return __argparse_nargs_disp(a.metavar, a.nargs)
+    if a.action == \"boolean_optional\":
+        return \" | \".join(a._spellings())
+    if __argparse_zero_action(a.action):
+        return a.name
+    return a.name + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
 
-# One option's left column in the help body. Both spellings are shown when the
-# argument has an alias (#1713 G1).
 def __argparse_opt_display(Argument a) -> str:
-    auto head = a.name
-    if a.alias != \"\":
-        head = a.alias + \", \" + a.name
-    if __argparse_zero_disp(a):
+    auto head = \", \".join(a._spellings())
+    if __argparse_zero_action(a.action):
         return head
-    return head + \" \" + a.metavar
+    return head + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
 
 # A two-column help row (\"  <head>  <help>\"), or just the head when no help.
 def __argparse_help_row(str head, str help) -> str:
@@ -6065,33 +6789,36 @@ def __argparse_help_row(str head, str help) -> str:
         return \"  \" + head
     return \"  \" + head + \"  \" + help
 
-# Is `a` the first-declared VISIBLE member of its (non-empty) help group? Used
-# to emit each group heading exactly once, in declaration order, anchored to the
-# first non-hidden member so a leading hidden member does not claim the heading
-# and an all-hidden group is skipped entirely (#1702).
-def __argparse_first_in_group(ArgumentParser p, Argument a) -> bool:
-    for b in p._opts:
-        if b.group_title == a.group_title and not b.hidden:
-            return b.name == a.name
-    return False
+# Interpolate known placeholders without interpreting inserted values.
+def __argparse_interpolate(str text, dict[str, str] fields) -> str:
+    auto out = \"\"
+    auto offset = 0
+    while offset < len(text):
+        auto percent = text[offset:].find(\"%\")
+        if percent < 0:
+            return out + text[offset:]
+        auto mark = offset + percent
+        out = out + text[offset:mark]
+        offset = mark + 1
+        if text[offset:offset + 1] == \"%\":
+            out = out + \"%\"
+            offset = offset + 1
+        elif text[offset:offset + 1] == \"(\":
+            auto end = text[offset + 1:].find(\")s\")
+            if end >= 0:
+                auto close = offset + 1 + end
+                auto field = text[offset + 1:close]
+                if field in fields:
+                    out = out + fields[field]
+                    offset = close + 2
+                    continue
+            out = out + \"%\"
+        else:
+            out = out + \"%\"
+    return out
 
-# The `{name,alias,...}` choice list for a parser's subcommands (#1713 G11):
-# primary names first, then every alias, in declaration order.
-def __argparse_subnames(ArgumentParser p) -> str:
-    list[str] all = []
-    for nm in p._sub_names:
-        all.append(nm)
-    for al in p._sub_alias_names:
-        all.append(al)
-    return __argparse_choice_str(all)
-
-# Interpolate the two help/description placeholders CPython supports (#1713
-# G16): `%(default)s` and `%(prog)s`. Done by plain substring replacement.
 def __argparse_interp(str text, str default, str prog) -> str:
-    auto s = text
-    s = s.replace(\"%(default)s\", default)
-    s = s.replace(\"%(prog)s\", prog)
-    return s
+    return __argparse_interpolate(text, {\"default\": default, \"prog\": prog})
 
 # collections (#972, epic #966) — Python-`collections` conveniences, each a
 # generic prelude struct over the built-in capability-typed `dict`/`list`
@@ -6930,6 +7657,22 @@ pub fn prelude_items() -> Vec<crate::ast::Item> {
     prelude_items_with_opts(true, true)
 }
 
+/// The type names the full prelude declares (computed once). A user type of one
+/// of these names shadows the prelude's and drops every prelude item that
+/// depends on it ([`with_prelude`], #689/#2473); the checker uses the set to
+/// name that collision when a stdlib surface built on a dropped item is used.
+pub fn prelude_type_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        prelude_items()
+            .iter()
+            .filter_map(item_type_name)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
 /// The pure-Zap `statistics` surface (#1824: NormalDist, LinearRegression, kde /
 /// kde_random, and the Fraction/Decimal + weighted/grouped/ranked `__stats_*`
 /// helpers). Kept in a separate un-escaped `.zap` source — like `gzip_file.zap`
@@ -7389,12 +8132,68 @@ fn references_implicit_optional(module: &Module) -> bool {
 /// the item's derived `Debug` with quoted needles, matching the style of
 /// [`references_prelude`]; an empty `names` set never matches, so a program with
 /// no such collision keeps the full prelude unchanged.
+///
+/// Only a *reference* counts (#2473): a bare name (`Expr::Name`, which is also
+/// how a call or constructor names its callee), a type annotation
+/// (`Type::Named`), or the head of a variant pattern (`Pattern::Variant`'s
+/// `path`). An attribute name after a module qualifier (`sync.Condition()`), a
+/// field or keyword name, and string-literal text are not references, so a user
+/// type named `Condition` no longer drops a prelude helper that merely calls
+/// `sync.Condition()`.
 fn item_mentions_any(item: &crate::ast::Item, names: &std::collections::HashSet<String>) -> bool {
     if names.is_empty() {
         return false;
     }
     let dbg = format!("{item:?}");
-    names.iter().any(|n| dbg.contains(&format!("\"{n}\"")))
+    names.iter().any(|n| {
+        dbg.contains(&format!("Name(\"{n}\""))
+            || dbg.contains(&format!("Named {{ name: \"{n}\", args:"))
+            || dbg.contains(&format!("path: [\"{n}\""))
+    })
+}
+
+/// The names of the prelude items to drop for a program declaring the type
+/// names `user_names` (#689/#2258/#2473): each prelude type the user shadows,
+/// then — to a fixpoint — every prelude type or function that mentions an
+/// already-dropped name. An empty seed (no collision) closes immediately.
+fn prelude_drop_closure(
+    prelude: &[crate::ast::Item],
+    user_names: &std::collections::HashSet<&str>,
+) -> std::collections::HashSet<String> {
+    let mut shadowed: std::collections::HashSet<String> = prelude
+        .iter()
+        .filter_map(item_type_name)
+        .filter(|n| user_names.contains(n))
+        .map(|n| n.to_string())
+        .collect();
+    if shadowed.is_empty() {
+        return shadowed;
+    }
+    loop {
+        let mut grew = false;
+        for it in prelude {
+            if let Some(n) = prelude_item_drop_name(it) {
+                if !shadowed.contains(n) && item_mentions_any(it, &shadowed) {
+                    shadowed.insert(n.to_string());
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            return shadowed;
+        }
+    }
+}
+
+/// The name a prelude item contributes to the shadow-drop closure (#2473): its
+/// type name, or a free function's name — so a prelude function that calls a
+/// dropped prelude function is dropped too, instead of surviving with a
+/// dangling `ZAP3001: unknown name '<helper>'`.
+fn prelude_item_drop_name(item: &crate::ast::Item) -> Option<&str> {
+    match item {
+        crate::ast::Item::Function(f) => Some(f.name.as_str()),
+        other => item_type_name(other),
+    }
 }
 
 /// The operator-capability interface names (#1199), kept in sync with
@@ -7583,28 +8382,7 @@ pub fn with_prelude(module: &Module) -> Module {
     // user's unrelated type (`no field '_vals'`) or calls a now-dropped function
     // (`call to unknown function 'ArgumentParser'`). An empty seed (no collision)
     // closes immediately, so every other program is byte-for-byte unchanged.
-    let mut shadowed: std::collections::HashSet<String> = prelude
-        .iter()
-        .filter_map(item_type_name)
-        .filter(|n| user_names.contains(n))
-        .map(|n| n.to_string())
-        .collect();
-    if !shadowed.is_empty() {
-        loop {
-            let mut grew = false;
-            for it in &prelude {
-                if let Some(n) = item_type_name(it) {
-                    if !shadowed.contains(n) && item_mentions_any(it, &shadowed) {
-                        shadowed.insert(n.to_string());
-                        grew = true;
-                    }
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-    }
+    let shadowed = prelude_drop_closure(&prelude, &user_names);
     // Append the needle-gated prelude after the always-on operator interfaces.
     items.extend(prelude.into_iter().filter(|it| {
         // In the `Optional`-only path, inject nothing but the `Optional[T]`
@@ -11691,6 +12469,110 @@ fn bind_target_to_expr(bt: BindTarget) -> Expr {
         // A `*rest` in expression position is not representable; fall back to the
         // inner expression (this only arises from malformed input).
         BindTarget::Rest(inner, _) => bind_target_to_expr(*inner),
+    }
+}
+
+#[cfg(test)]
+mod prelude_drop_tests_2473 {
+    //! #2473: the prelude shadow-drop closure propagates through function
+    //! names, and only a real reference (a name, a type annotation, a variant
+    //! pattern head) counts as a mention — not an attribute name after a module
+    //! qualifier, a field/keyword name, or string text.
+    use super::{item_mentions_any, parse_str, prelude_drop_closure};
+    use std::collections::HashSet;
+
+    fn items(src: &str) -> Vec<crate::ast::Item> {
+        let (m, perrs, lerrs) = parse_str(src);
+        assert!(perrs.is_empty() && lerrs.is_empty(), "{perrs:?} {lerrs:?}");
+        m.items
+    }
+
+    fn names(xs: &[&str]) -> HashSet<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    const FAKE_PRELUDE: &str = "\
+struct Cell:
+    int64 v
+
+def __make_cell() -> Cell:
+    return Cell(1)
+
+def __uses_maker() -> int64:
+    auto c = __make_cell()
+    return 1
+
+def __uses_user() -> int64:
+    return __uses_maker()
+
+def __unrelated() -> int64:
+    return 2
+
+struct Holder:
+    int64 n
+
+    def build(self) -> int64:
+        return __uses_user()
+";
+
+    #[test]
+    fn closure_propagates_through_function_names() {
+        let prelude = items(FAKE_PRELUDE);
+        let user: HashSet<&str> = ["Cell"].into_iter().collect();
+        let dropped = prelude_drop_closure(&prelude, &user);
+        // `Cell` is shadowed; `__make_cell` names it; `__uses_maker` calls the
+        // dropped `__make_cell`; `__uses_user` calls `__uses_maker`; `Holder`
+        // calls `__uses_user` from a method. Only `__unrelated` survives.
+        assert_eq!(
+            dropped,
+            names(&[
+                "Cell",
+                "__make_cell",
+                "__uses_maker",
+                "__uses_user",
+                "Holder"
+            ])
+        );
+    }
+
+    #[test]
+    fn no_collision_drops_nothing() {
+        let prelude = items(FAKE_PRELUDE);
+        let user: HashSet<&str> = ["Unrelated"].into_iter().collect();
+        assert!(prelude_drop_closure(&prelude, &user).is_empty());
+    }
+
+    #[test]
+    fn module_attribute_is_not_a_mention() {
+        let it = items("def f() -> int64:\n    auto c = sync.Condition()\n    return 1\n");
+        assert!(!item_mentions_any(&it[0], &names(&["Condition"])));
+    }
+
+    #[test]
+    fn field_keyword_and_string_text_are_not_mentions() {
+        let it = items(
+            "def f(int64 Condition) -> str:\n    auto p = Point(Condition=1)\n    return \"Condition\"\n",
+        );
+        // `Condition` as a parameter name / keyword name / string text: the
+        // parameter is a binding, so its uses are `Name`s — but this function
+        // never *uses* it, so nothing here references a type `Condition`.
+        assert!(!item_mentions_any(&it[0], &names(&["Condition"])));
+    }
+
+    #[test]
+    fn names_annotations_and_variant_patterns_are_mentions() {
+        let call = items("def f() -> int64:\n    auto c = Condition(1)\n    return 1\n");
+        assert!(item_mentions_any(&call[0], &names(&["Condition"])));
+        let ann = items("def f(Condition c) -> int64:\n    return 1\n");
+        assert!(item_mentions_any(&ann[0], &names(&["Condition"])));
+        let generic = items("def f(list[Condition] cs) -> int64:\n    return 1\n");
+        assert!(item_mentions_any(&generic[0], &names(&["Condition"])));
+        let pat = items(
+            "def f(int64 x) -> int64:\n    match x:\n        case Shape.Unit:\n            return 1\n    return 0\n",
+        );
+        assert!(item_mentions_any(&pat[0], &names(&["Shape"])));
+        let assoc = items("def f() -> int64:\n    return Holder.make()\n");
+        assert!(item_mentions_any(&assoc[0], &names(&["Holder"])));
     }
 }
 

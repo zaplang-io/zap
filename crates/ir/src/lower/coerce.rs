@@ -349,6 +349,19 @@ impl<'a> FnLower<'a> {
             });
             return d;
         }
+        // Nothing above converted the value, so it passes through unchanged. If
+        // that changes what its bits mean — a scalar into a pointer slot or the
+        // reverse, or a float read as an integer — record it (#2467): the
+        // enclosing statement reports it rather than miscompile.
+        let float_int = (from.is_float() && to.int_width().is_some())
+            || (from.int_width().is_some() && to.is_float());
+        if (float_int || self.representation_mismatch(from, to))
+            && from != Ty::Void
+            && to != Ty::Void
+            && self.repr_violation.is_none()
+        {
+            self.repr_violation = Some((from, to, self.last_expr_span));
+        }
         v
     }
 

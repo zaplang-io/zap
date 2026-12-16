@@ -135,15 +135,13 @@ fn exception_values_are_truthy_and_compare_by_identity() {
 }
 
 #[test]
-fn exception_value_as_a_dict_key_is_a_clean_error() {
-    let (ast, _, _) = parse_str(
-        "def main():\n    Exception e = ValueError(\"v\")\n    dict[Exception, int64] d = {}\n    d[e] = 1\n",
+fn exception_value_as_a_dict_key_lowers() {
+    // The #2070 boundary is lifted by #2462: an exception value is a dict key,
+    // hashed and compared by identity (see `exception_keys_2462.rs`).
+    let m = lower_ok(
+        "def main():\n    Exception e = ValueError(\"v\")\n    dict[Exception, int64] d = {}\n    d[e] = 1\n    print(d[e])\n",
     );
-    let (_m, errs) = lower_module(&ast);
-    assert!(
-        format!("{errs:?}").contains("cannot be a dict key or set member"),
-        "{errs:?}"
-    );
+    assert!(m.funcs.iter().any(|f| f.name == "$exc$hash"));
 }
 
 #[test]

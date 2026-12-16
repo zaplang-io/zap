@@ -448,6 +448,7 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "concurrent.InvalidStateError",
     "concurrent.BrokenExecutor",
     "concurrent.BrokenThreadPool",
+    "argparse.ArgumentError",
 ];
 
 /// The direct parent class of a built-in exception (by name), mirroring the
@@ -484,6 +485,7 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "linalg.LinAlgError"
         | "crypto.InvalidTag"
         | "StatisticsError"
+        | "argparse.ArgumentError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation" => "ValueError",
         "BrokenBarrierError" | "concurrent.BrokenExecutor" => "RuntimeError",
@@ -503,8 +505,15 @@ mod tests {
     /// the hierarchy table fails here.
     #[test]
     fn every_builtin_exception_id_is_in_the_hierarchy_table() {
-        for n in BUILTIN_EXCEPTION_NAMES {
-            assert!(exception_type_id_name(n).is_some(), "{n} has no id");
+        let mut names_by_id = std::collections::BTreeMap::new();
+        for &name in BUILTIN_EXCEPTION_NAMES {
+            let id = exception_type_id_name(name).unwrap_or_else(|| panic!("{name} has no id"));
+            let previous = names_by_id.insert(id, name);
+            assert!(
+                previous.is_none(),
+                "{name} and {} both use exception id {id}",
+                previous.unwrap_or_default()
+            );
         }
         let probe = [
             "UnicodeDecodeError",
@@ -520,10 +529,7 @@ mod tests {
             );
         }
         for id in 1..1024 {
-            let known = BUILTIN_EXCEPTION_NAMES
-                .iter()
-                .any(|n| exception_type_id_name(n) == Some(id));
-            if !known {
+            if !names_by_id.contains_key(&id) {
                 assert!(
                     builtin_exception_parent_id(id).is_none(),
                     "id {id} has a parent but no name"
@@ -551,6 +557,8 @@ mod tests {
             false
         };
         assert!(under("UnicodeDecodeError", "ValueError"));
+        assert!(under("argparse.ArgumentError", "ValueError"));
+        assert!(!under("ValueError", "argparse.ArgumentError"));
         assert!(under("io.UnsupportedOperation", "ValueError"));
         assert!(under("KeyError", "LookupError"));
         assert!(under("ConnectionResetError", "OSError"));

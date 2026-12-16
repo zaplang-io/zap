@@ -1,4 +1,4 @@
-usage: tool [-h] [--visible] [--name name] [--config config] src
+usage: tool [-h] [--visible] [--name NAME] [--config CONFIG] src
 
 A demo tool.
 
@@ -8,13 +8,13 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --visible  Public flag
-  --name name  your name
+  --name NAME  your name
 
 global options:
-  --config config  config path
+  --config CONFIG  config path
 ---
-usage: build [-h] [--target target]
+usage: git build [-h] [--target TARGET]
 
 options:
   -h, --help  show this help message and exit
-  --target target  target triple
+  --target TARGET  target triple
