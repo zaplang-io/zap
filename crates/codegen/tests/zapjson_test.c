@@ -130,6 +130,32 @@ _Noreturn static void zap_oom(const char *detail) {
     abort();
 }
 
+enum { ZAP_EXC_JSON_DECODE_ERROR = 58 };
+typedef struct {
+    int64_t type_id;
+    void *message;
+    void *payload;
+} TestException;
+
+static TestException *caught;
+void *zap_exception_new(int64_t type_id, void *message) {
+    TestException *e = calloc(1, sizeof *e);
+    e->type_id = type_id;
+    e->message = message;
+    return e;
+}
+void zap_exception_set_payload(void *exc, void *payload) {
+    ((TestException *)exc)->payload = payload;
+}
+void *zap_exception_payload(void *exc) { return ((TestException *)exc)->payload; }
+void zap_raise(void *exc) {
+    caught = exc;
+    zap_panic(exc);
+}
+static void *zap_utf8_decode_replace(const unsigned char *data, int64_t n) {
+    return zap_str_new((const char *)data, n);
+}
+
 #include "../src/runtime/json.inc.c"
 
 /* --- token kinds (mirror the enum in the fragment) --- */
@@ -245,6 +271,21 @@ static void expect_reject(const char *doc) {
     CHECK(!ok, msg);
 }
 
+static void expect_error(const char *doc, const char *msg, int64_t pos,
+                         int64_t line, int64_t col) {
+    int64_t kind = 0, ival = 0;
+    char num[32];
+    caught = NULL;
+    CHECK(!lex_first(doc, &kind, num, sizeof num, &ival), "invalid JSON rejected");
+    CHECK(caught && caught->type_id == ZAP_EXC_JSON_DECODE_ERROR, "typed decode error");
+    if (!caught) return;
+    CHECK(strcmp(((ZapStr *)zap_json_error_msg(caught))->data, msg) == 0, "error message");
+    CHECK(strcmp(((ZapStr *)zap_json_error_doc(caught))->data, doc) == 0, "error document");
+    CHECK(zap_json_error_pos(caught) == pos, "error character offset");
+    CHECK(zap_json_error_lineno(caught) == line, "error line");
+    CHECK(zap_json_error_colno(caught) == col, "error column");
+}
+
 int main(void) {
     /* Integers of every magnitude stay INT tokens with exact text. */
     expect_int("0");
@@ -292,6 +333,12 @@ int main(void) {
     expect_reject("01");
     expect_reject("1.");
     expect_reject("+1");
+
+    expect_error("[1 2]", "Expecting ',' delimiter", 3, 1, 4);
+    expect_error("[\n\"é😀\" 2]", "Expecting ',' delimiter", 7, 2, 6);
+    expect_error("\"\\q\"", "Invalid escape", 1, 1, 2);
+    expect_error("\"\\ud800\"", "Invalid Unicode surrogate", 1, 1, 2);
+    expect_error("null true", "Extra data", 5, 1, 6);
 
     if (failures == 0) {
         printf("zapjson_test: all number-token checks passed\n");

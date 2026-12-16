@@ -85,6 +85,24 @@ impl<'a> FnLower<'a> {
         type_id: i64,
         args: &[ast::Arg],
     ) -> Result<Value, LowerError> {
+        if type_id == 58 {
+            let [msg, doc, pos] = args else {
+                return Err(err(
+                    "JSONDecodeError() takes a message, document, and position",
+                ));
+            };
+            let (msg, _) = self.expr(&msg.value)?;
+            let (doc, _) = self.expr(&doc.value)?;
+            let (pos, pos_ty) = self.expr(&pos.value)?;
+            let pos = self.widen_int_to_i64(pos, &pos_ty);
+            let exc = self.new_value(Ty::Ptr);
+            self.emit(Inst::Call {
+                dest: Some(exc),
+                func: "zap_json_error_new".to_string(),
+                args: vec![msg, doc, pos],
+            });
+            return Ok(exc);
+        }
         let message = match args {
             [] => self.strconst(""),
             [a] if a.name.is_none() => {
@@ -288,6 +306,23 @@ impl<'a> FnLower<'a> {
                 }
             }
         }
+        if matches!(class, "JSONDecodeError" | "json.JSONDecodeError") {
+            let (getter, ty) = match name {
+                "msg" => ("zap_json_error_msg", Ty::Ptr),
+                "doc" => ("zap_json_error_doc", Ty::Ptr),
+                "pos" => ("zap_json_error_pos", Ty::I64),
+                "lineno" => ("zap_json_error_lineno", Ty::I64),
+                "colno" => ("zap_json_error_colno", Ty::I64),
+                _ => return Ok(None),
+            };
+            let d = self.new_value(ty);
+            self.emit(Inst::Call {
+                dest: Some(d),
+                func: getter.to_string(),
+                args: vec![obj],
+            });
+            return Ok(Some((d, ty)));
+        }
         let os_field = match name {
             "errno" => Some(("zap_exception_errno", Ty::I64, "Optional$int64")),
             "strerror" => Some(("zap_exception_strerror", Ty::Ptr, "Optional$str")),
@@ -449,6 +484,7 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "concurrent.BrokenExecutor",
     "concurrent.BrokenThreadPool",
     "argparse.ArgumentError",
+    "JSONDecodeError",
 ];
 
 /// The direct parent class of a built-in exception (by name), mirroring the
@@ -486,6 +522,8 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "crypto.InvalidTag"
         | "StatisticsError"
         | "argparse.ArgumentError"
+        | "JSONDecodeError"
+        | "json.JSONDecodeError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation" => "ValueError",
         "BrokenBarrierError" | "concurrent.BrokenExecutor" => "RuntimeError",

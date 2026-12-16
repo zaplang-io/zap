@@ -1213,6 +1213,8 @@ const BUILTINS: &[&str] = &[
     "StatisticsError",
     "statistics.StatisticsError",
     "argparse.ArgumentError",
+    "JSONDecodeError",
+    "json.JSONDecodeError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1398,6 +1400,7 @@ fn is_exception_type(name: &str) -> bool {
             | "StatisticsError"
             | "statistics.StatisticsError"
             | "argparse.ArgumentError"
+            | "JSONDecodeError" | "json.JSONDecodeError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -1470,6 +1473,7 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "StatisticsError"
         | "statistics.StatisticsError"
         | "argparse.ArgumentError"
+        | "JSONDecodeError" | "json.JSONDecodeError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation"
         | "io.UnsupportedOperation" => "ValueError",
@@ -9534,7 +9538,13 @@ impl Checker {
                     }
                     self.push_scope();
                     if let Some(b) = &ex.binding {
-                        self.declare(b, Ty::Unknown, ex.span);
+                        let bound_ty = match &ex.ty {
+                            Some(Type::Named { name, .. }) if !ex.is_star &&
+                                matches!(name.as_str(), "JSONDecodeError" | "json.JSONDecodeError") =>
+                                Ty::Named(name.clone()),
+                            _ => Ty::Unknown,
+                        };
+                        self.declare(b, bound_ty, ex.span);
                         if !ex.is_star
                             && matches!(&ex.ty,
                                 Some(Type::Named { name, args, .. }) if args.is_empty() && is_os_error_type(name)
@@ -11195,6 +11205,14 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
+                if matches!(&b, Ty::Named(class) if matches!(class.as_str(), "JSONDecodeError" | "json.JSONDecodeError")) {
+                    match name.as_str() {
+                        "msg" | "doc" => return Ty::Str,
+                        "pos" | "lineno" | "colno" => return Ty::Int64,
+                        _ => {}
+                    }
+                }
+
                 if modules::crypto::is_hash(&b) {
                     if let Some(ty) = modules::crypto::hash_attr(name) {
                         return ty;
@@ -13119,6 +13137,18 @@ impl Checker {
     }
 
     fn check_builtin_exception_constructor(&mut self, name: &str, args: &[Arg], span: Span) {
+        if matches!(name, "JSONDecodeError" | "json.JSONDecodeError") {
+            if args.len() != 3 || args.iter().any(|arg| arg.name.is_some()) {
+                self.error(ErrorCode::ZAP4025, format!("{name}() takes three positional arguments"), span);
+            }
+            for (arg, expected) in args.iter().zip([Ty::Str, Ty::Str, Ty::Int64]) {
+                let actual = self.infer(&arg.value);
+                if !assignable(&actual, &expected) {
+                    self.error(ErrorCode::ZAP4024, format!("{name}() expected {}, found {}", expected.display(), actual.display()), expr_span(&arg.value));
+                }
+            }
+            return;
+        }
         if args.len() != 1 || args[0].name.is_some() {
             self.error(
                 ErrorCode::ZAP4025,

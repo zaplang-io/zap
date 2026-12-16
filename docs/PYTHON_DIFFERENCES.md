@@ -699,6 +699,18 @@ records exact arithmetic, ordering, rounding, and the typed exception behavior.
   `ArithmeticError`. Migrate any existing `ValueError` handler that relied on
   catching a zero denominator or divisor. Malformed literals raise `ValueError`.
 
+### JSON decoding errors (#1804)
+
+`json.loads` and `json.scan` raise `json.JSONDecodeError` (also available as
+`JSONDecodeError`), a subclass of `ValueError`. Its `msg`, `doc`, `pos`,
+`lineno`, and `colno` report the reason, document, zero-based character
+offset, one-based line, and one-based column. Invalid UTF-8 byte input
+reports its first invalid sequence and represents malformed sequences in
+`doc` as replacement characters. Syntax, escaping, Unicode surrogates, and
+excess nesting have distinct messages. YAML syntax errors detected by the
+YAML parser still raise `Exception`. Validation of its generated JSON uses
+the JSON error type and reports positions in the generated document.
+
 ### `json` numbers (#1806, #1797)
 
 The default float parser converts the full mantissa and exponent, including

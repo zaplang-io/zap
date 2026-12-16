@@ -83,7 +83,14 @@ typedef struct {
     const unsigned char *data;
     int64_t len;
     int64_t pos;
+    const char *msg;
 } ZapJsonCheck;
+
+static int zap_json_invalid(ZapJsonCheck *s, const char *message, int64_t pos) {
+    s->msg = message;
+    s->pos = pos;
+    return 0;
+}
 
 static void zap_json_check_ws(ZapJsonCheck *s) {
     while (s->pos < s->len) {
@@ -110,40 +117,50 @@ static int zap_json_hex4(const unsigned char *d, int64_t n, unsigned *out) {
 }
 
 static int zap_json_check_string(ZapJsonCheck *s) {
-    if (s->pos >= s->len || s->data[s->pos++] != '"') return 0;
+    if (s->pos >= s->len || s->data[s->pos] != '"') {
+        return zap_json_invalid(s, "Expecting property name in double quotes", s->pos);
+    }
+    int64_t start = s->pos++;
     while (s->pos < s->len) {
         unsigned c = s->data[s->pos++];
         if (c == '"') return 1;
-        if (c < 0x20) return 0;
+        if (c < 0x20) return zap_json_invalid(s, "Invalid control character", s->pos - 1);
         if (c != '\\') continue;
-        if (s->pos == s->len) return 0;
+        int64_t escape = s->pos - 1;
+        if (s->pos == s->len) return zap_json_invalid(s, "Unterminated string", start);
         c = s->data[s->pos++];
         if (c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' ||
             c == 'n' || c == 'r' || c == 't') continue;
-        if (c != 'u') return 0;
+        if (c != 'u') return zap_json_invalid(s, "Invalid escape", escape);
         unsigned cp;
-        if (!zap_json_hex4(s->data + s->pos, s->len - s->pos, &cp)) return 0;
+        if (!zap_json_hex4(s->data + s->pos, s->len - s->pos, &cp)) {
+            return zap_json_invalid(s, "Invalid Unicode escape", escape);
+        }
         s->pos += 4;
-        if (cp >= 0xDC00 && cp <= 0xDFFF) return 0;
+        if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            return zap_json_invalid(s, "Invalid Unicode surrogate", escape);
+        }
         if (cp >= 0xD800 && cp <= 0xDBFF) {
-            if (s->len - s->pos < 6 || s->data[s->pos] != '\\' ||
-                s->data[s->pos + 1] != 'u') return 0;
             unsigned low;
-            if (!zap_json_hex4(s->data + s->pos + 2, s->len - s->pos - 2, &low) ||
-                low < 0xDC00 || low > 0xDFFF) return 0;
+            if (s->len - s->pos < 6 || s->data[s->pos] != '\\' ||
+                s->data[s->pos + 1] != 'u' ||
+                !zap_json_hex4(s->data + s->pos + 2, s->len - s->pos - 2, &low) ||
+                low < 0xDC00 || low > 0xDFFF) {
+                return zap_json_invalid(s, "Invalid Unicode surrogate", escape);
+            }
             s->pos += 6;
         }
     }
-    return 0;
+    return zap_json_invalid(s, "Unterminated string", start);
 }
 
 static int zap_json_check_value(ZapJsonCheck *s, int depth) {
     zap_json_check_ws(s);
-    if (s->pos == s->len) return 0;
+    if (s->pos == s->len) return zap_json_invalid(s, "Expecting value", s->pos);
     unsigned c = s->data[s->pos];
     if (c == '"') return zap_json_check_string(s);
     if (c == '{' || c == '[') {
-        if (depth == 128) return 0;
+        if (depth == 128) return zap_json_invalid(s, "JSON nesting exceeds 128", s->pos);
         int object = c == '{';
         unsigned close = object ? '}' : ']';
         s->pos++;
@@ -156,14 +173,21 @@ static int zap_json_check_value(ZapJsonCheck *s, int depth) {
             if (object) {
                 if (!zap_json_check_string(s)) return 0;
                 zap_json_check_ws(s);
-                if (s->pos == s->len || s->data[s->pos++] != ':') return 0;
+                if (s->pos == s->len || s->data[s->pos] != ':') {
+                    return zap_json_invalid(s, "Expecting ':' delimiter", s->pos);
+                }
+                s->pos++;
             }
             if (!zap_json_check_value(s, depth + 1)) return 0;
             zap_json_check_ws(s);
-            if (s->pos == s->len) return 0;
-            c = s->data[s->pos++];
-            if (c == close) return 1;
-            if (c != ',') return 0;
+            if (s->pos < s->len && s->data[s->pos] == close) {
+                s->pos++;
+                return 1;
+            }
+            if (s->pos == s->len || s->data[s->pos] != ',') {
+                return zap_json_invalid(s, "Expecting ',' delimiter", s->pos);
+            }
+            s->pos++;
             zap_json_check_ws(s);
             /* No empty slot or trailing comma: next iteration requires value/key. */
         }
@@ -175,17 +199,19 @@ static int zap_json_check_value(ZapJsonCheck *s, int depth) {
     if (c == 'f') { literal = "false"; length = 5; }
     if (literal) {
         if (s->len - s->pos < length ||
-            memcmp(s->data + s->pos, literal, (size_t)length) != 0) return 0;
+            memcmp(s->data + s->pos, literal, (size_t)length) != 0) {
+            return zap_json_invalid(s, "Expecting value", s->pos);
+        }
         s->pos += length;
         return 1;
     }
     /* number = -? (0 | [1-9][0-9]*) (.[0-9]+)? ([eE][+-]?[0-9]+)? */
     if (c == '-') s->pos++;
-    if (s->pos == s->len) return 0;
+    if (s->pos == s->len) return zap_json_invalid(s, "Expecting value", s->pos);
     c = s->data[s->pos];
     if (c == '0') s->pos++;
     else {
-        if (c < '1' || c > '9') return 0;
+        if (c < '1' || c > '9') return zap_json_invalid(s, "Expecting value", s->pos);
         do { s->pos++; }
         while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9');
     }
@@ -193,30 +219,101 @@ static int zap_json_check_value(ZapJsonCheck *s, int depth) {
         s->pos++;
         int64_t start = s->pos;
         while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9') s->pos++;
-        if (s->pos == start) return 0;
+        if (s->pos == start) return zap_json_invalid(s, "Expecting digit", s->pos);
     }
     if (s->pos < s->len && (s->data[s->pos] == 'e' || s->data[s->pos] == 'E')) {
         s->pos++;
         if (s->pos < s->len && (s->data[s->pos] == '+' || s->data[s->pos] == '-')) s->pos++;
         int64_t start = s->pos;
         while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9') s->pos++;
-        if (s->pos == start) return 0;
+        if (s->pos == start) return zap_json_invalid(s, "Expecting digit", s->pos);
     }
     return 1;
 }
 
-static int zap_json_document_valid(const unsigned char *d, int64_t n) {
-    ZapJsonCheck s = { d, n, 0 };
-    int64_t bad;
-    if (!zap_utf8_valid(d, n, &bad) || !zap_json_check_value(&s, 0)) return 0;
-    zap_json_check_ws(&s);
-    return s.pos == s.len;
+typedef struct {
+    void *msg;
+    void *doc;
+    int64_t pos;
+    int64_t lineno;
+    int64_t colno;
+} ZapJsonError;
+
+static const int32_t zap_json_error_offsets[] = {
+    (int32_t)offsetof(ZapJsonError, msg), (int32_t)offsetof(ZapJsonError, doc)
+};
+static const ZapTypeDesc zap_desc_json_error = {
+    (int64_t)sizeof(ZapJsonError), ZAP_TD_PRECISE, 2,
+    zap_json_error_offsets, 0, "JSONDecodeError"
+};
+
+static int zap_json_char_start(unsigned char c) { return (c & 0xc0) != 0x80; }
+
+void *zap_json_error_new(void *msg, void *doc, int64_t pos) {
+    ZapStr *text = (ZapStr *)doc;
+    int64_t line = 1, col = 1;
+    for (int64_t i = 0, count = 0; i < text->len && count < pos; i++) {
+        unsigned char c = (unsigned char)text->data[i];
+        if (!zap_json_char_start(c)) continue;
+        count++;
+        if (c == '\n') {
+            line++;
+            col = 1;
+        } else {
+            col++;
+        }
+    }
+    ZapStr *message = (ZapStr *)msg;
+    char suffix[128];
+    int len = snprintf(suffix, sizeof suffix, ": line %lld column %lld (char %lld)",
+                       (long long)line, (long long)col, (long long)pos);
+    int64_t total = message->len + len;
+    char *display = (char *)zap_buf(total);
+    memcpy(display, message->data, (size_t)message->len);
+    memcpy(display + message->len, suffix, (size_t)len);
+    void *exc = zap_exception_new(ZAP_EXC_JSON_DECODE_ERROR, zap_str_new(display, total));
+    ZapJsonError *payload = (ZapJsonError *)zap_obj(&zap_desc_json_error);
+    payload->msg = msg;
+    payload->doc = doc;
+    payload->pos = pos;
+    payload->lineno = line;
+    payload->colno = col;
+    zap_exception_set_payload(exc, payload);
+    return exc;
+}
+
+void *zap_json_error_msg(void *exc) { return ((ZapJsonError *)zap_exception_payload(exc))->msg; }
+void *zap_json_error_doc(void *exc) { return ((ZapJsonError *)zap_exception_payload(exc))->doc; }
+int64_t zap_json_error_pos(void *exc) { return ((ZapJsonError *)zap_exception_payload(exc))->pos; }
+int64_t zap_json_error_lineno(void *exc) { return ((ZapJsonError *)zap_exception_payload(exc))->lineno; }
+int64_t zap_json_error_colno(void *exc) { return ((ZapJsonError *)zap_exception_payload(exc))->colno; }
+
+static int64_t zap_json_char_pos(const unsigned char *data, int64_t offset) {
+    int64_t pos = 0;
+    for (int64_t i = 0; i < offset; i++) pos += zap_json_char_start(data[i]);
+    return pos;
+}
+
+static void zap_json_raise_error(void *src, const ZapJsonCheck *s, int bad_utf8) {
+    int64_t pos = zap_json_char_pos(s->data, s->pos);
+    void *doc = bad_utf8 ? zap_utf8_decode_replace(s->data, s->len) : src;
+    void *msg = zap_str_new(s->msg, (int64_t)strlen(s->msg));
+    zap_raise(zap_json_error_new(msg, doc, pos));
 }
 
 void *zap_json_lex_new(void *s) {
     ZapStr *z = (ZapStr *)s;
-    if (!zap_json_document_valid((const unsigned char *)z->data, z->len)) {
-        zap_panic(zap_str_new("invalid JSON document or nesting exceeds 128", 44));
+    ZapJsonCheck check = { (const unsigned char *)z->data, z->len, 0, NULL };
+    int64_t bad;
+    if (!zap_utf8_valid(check.data, check.len, &bad)) {
+        zap_json_invalid(&check, "Invalid UTF-8", bad);
+        zap_json_raise_error(s, &check, 1);
+    }
+    if (!zap_json_check_value(&check, 0)) zap_json_raise_error(s, &check, 0);
+    zap_json_check_ws(&check);
+    if (check.pos != check.len) {
+        zap_json_invalid(&check, "Extra data", check.pos);
+        zap_json_raise_error(s, &check, 0);
     }
     /* zap_obj (unlike the old zap_buf leaf) gives the cursor a traced `src`
      * slot. No safepoint runs inside this C call, so `s` is still the valid

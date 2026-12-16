@@ -13,6 +13,21 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let f = cg.ctx.f64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
+    cg.declare_rt(
+        "zap_json_error_new",
+        &[p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    for name in ["zap_json_error_msg", "zap_json_error_doc"] {
+        cg.declare_rt(name, &[p.into()], Some(p.into()));
+    }
+    for name in [
+        "zap_json_error_pos",
+        "zap_json_error_lineno",
+        "zap_json_error_colno",
+    ] {
+        cg.declare_rt(name, &[p.into()], Some(i.into()));
+    }
     // Cursor: open over a str/bytes source, advance, read the current scalar.
     cg.declare_rt("zap_json_lex_new", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_json_lex_next", &[p.into()], Some(i.into()));

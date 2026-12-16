@@ -873,8 +873,8 @@ def reject(str source):
     auto caught = False
     try:
         json.loads(source)
-    except Exception as e:
-        caught = e.startswith("invalid JSON document")
+    except json.JSONDecodeError as e:
+        caught = e.msg != "" and e.doc == source
     assert caught
 
 def c15_main():
@@ -908,6 +908,50 @@ def c15_main():
     except Exception:
         scanner_rejected = True
     assert scanner_rejected
+    str multi = "[\n  \"é😀\" 2]"
+    try:
+        json.loads(multi)
+        assert False
+    except json.JSONDecodeError as e:
+        assert e.msg == "Expecting ',' delimiter"
+        assert e.doc == multi
+        assert e.pos == 9
+        assert e.lineno == 2
+        assert e.colno == 8
+    for source in ["\"\\q\"", "\"\\ud800\""]:
+        try:
+            json.scan(source)
+            assert False
+        except json.JSONDecodeError as e:
+            assert e.msg.startswith("Invalid")
+            assert e.pos == 1
+    try:
+        json.loads(too_deep)
+        assert False
+    except json.JSONDecodeError as e:
+        assert e.msg == "JSON nesting exceeds 128"
+        assert e.pos == 128
+    try:
+        json.loads(bytes([34, 255, 34]))
+        assert False
+    except json.JSONDecodeError as e:
+        assert e.msg == "Invalid UTF-8"
+        assert e.pos == 1
+        assert e.doc == "\"�\""
+    try:
+        json.loads("[")
+        assert False
+    except ValueError:
+        pass
+    try:
+        json.scan("{")
+        assert False
+    except Exception:
+        pass
+    auto built = json.JSONDecodeError("example", "a\nb", 2)
+    assert built.msg == "example" and built.pos == 2
+    assert built.lineno == 2 and built.colno == 1
+    assert str(built) == "example: line 2 column 1 (char 2)"
     print("strict JSON: PASS")
 
 # === case: json_value_dom ===
