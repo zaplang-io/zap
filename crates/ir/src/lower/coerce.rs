@@ -66,12 +66,9 @@ impl<'a> FnLower<'a> {
             return d;
         }
         if from == Ty::Bigint && to.is_float() {
+            // Raises OverflowError beyond the binary64 range (#2503).
             let f64v = self.new_value(Ty::F64);
-            self.emit(Inst::Call {
-                dest: Some(f64v),
-                func: "zap_bigint_to_f64".to_string(),
-                args: vec![v],
-            });
+            self.throwing_call(Some(f64v), "zap_bigint_to_f64", vec![v]);
             return if to == Ty::F64 {
                 f64v
             } else {

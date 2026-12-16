@@ -1,0 +1,21 @@
+zero ok
+2**53 ok
+2**53+1 ties to even ok
+2**53+3 ties up ok
+-(2**53+1) ok
+uint64 max ok
+2**64+2**11 ties to even ok
+2**64+2**11+1 rounds up ok
+2**95+2**42+1 sticky ok
+-(2**95+2**42+1) ok
+2**95+2**42 ties to even ok
+2**95+2**43+2**42 ties up ok
+2**200+1 ok
+10**300 ok
+largest finite ok
+True
+2**1024 OverflowError: int too large to convert to float
+rounds to 2**1024 OverflowError: int too large to convert to float
+-10**400 OverflowError: int too large to convert to float
+True
+True

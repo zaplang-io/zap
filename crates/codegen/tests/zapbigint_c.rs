@@ -68,6 +68,8 @@ fn bigint_unsigned_runtime_c_unit_test() {
     args.push(src.to_str().unwrap());
     args.push("-o");
     args.push(bin.to_str().unwrap());
+    // `zap_bigint_to_f64` uses `ldexp`, which glibc keeps in libm.
+    args.push("-lm");
 
     let compile = Command::new(&cc)
         .args(&args)

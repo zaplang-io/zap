@@ -16,6 +16,7 @@
  *   cc crates/codegen/tests/zapbigint_test.c -o t && ./t
  */
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,6 +120,51 @@ uint64_t zap_bigint_to_u64(void *p) {
     uint64_t mag = a->n ? a->limb[0] : 0;
     if (a->n > 1) mag |= (uint64_t)a->limb[1] << 32;
     return mag;
+}
+/* bigint -> float64, rounded once to nearest with ties to even (#2503), like
+ * CPython's float(int). The top 64 significant bits are converted by the C
+ * u64 -> double conversion; any nonzero bit below them is folded into the
+ * lowest kept bit as a sticky bit, which preserves the rounding decision
+ * because 64 bits leave 11 bits below the binary64 guard bit. A magnitude
+ * that rounds to 2**1024 or beyond raises OverflowError. */
+double zap_bigint_to_f64(void *p) {
+    const ZapBigInt *a = (const ZapBigInt *)p;
+    if (a->n == 0) return 0.0;
+    uint32_t top = a->limb[a->n - 1];
+    int top_bits = 0;
+    while (top_bits < 32 && (top >> top_bits) != 0) top_bits++;
+    int64_t bits = (int64_t)(a->n - 1) * 32 + top_bits;
+    uint64_t mantissa = 0;
+    int64_t shift = bits > 64 ? bits - 64 : 0;
+    for (int64_t b = 63; b >= 0; b--) {
+        int64_t pos = shift + b;
+        if (pos >= bits) continue;
+        uint64_t bit = (a->limb[pos / 32] >> (pos % 32)) & 1u;
+        mantissa |= bit << b;
+    }
+    if (shift > 0) {
+        int sticky = 0;
+        int64_t whole = shift / 32;
+        for (int64_t i = 0; i < whole && !sticky; i++) sticky = a->limb[i] != 0;
+        if (!sticky && shift % 32) {
+            sticky = (a->limb[whole] & ((1u << (shift % 32)) - 1u)) != 0;
+        }
+        mantissa |= (uint64_t)sticky;
+    }
+    double x = (double)mantissa;
+    if (shift > 0) {
+        if (shift > 2000) {
+            x = HUGE_VAL;
+        } else {
+            x = ldexp(x, (int)shift);
+        }
+    }
+    if (isinf(x)) {
+        const char message[] = "int too large to convert to float";
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR,
+                        zap_str_new(message, sizeof message - 1));
+    }
+    return a->sign < 0 ? -x : x;
 }
 static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
     int sign = 1;
@@ -355,6 +401,74 @@ static void check_parse_raises(const char *s) {
     }
 }
 
+/* float64(bigint) rounds once, to nearest with ties to even (#2503). The
+ * expected values are CPython's float(int), written as hex floats. */
+static const char *const zb_f64_cases[][2] = {
+    {"0x0", "0x0.0p+0"},
+    {"0x1", "0x1.0000000000000p+0"},
+    {"-0x1", "-0x1.0000000000000p+0"},
+    {"0x20000000000000", "0x1.0000000000000p+53"},
+    {"0x20000000000001", "0x1.0000000000000p+53"},
+    {"0x20000000000003", "0x1.0000000000002p+53"},
+    {"-0x20000000000001", "-0x1.0000000000000p+53"},
+    {"0x7fffffffffffffff", "0x1.0000000000000p+63"},
+    {"0xffffffffffffffff", "0x1.0000000000000p+64"},
+    {"0x10000000000000000", "0x1.0000000000000p+64"},
+    {"0x10000000000000800", "0x1.0000000000000p+64"},
+    {"0x10000000000000801", "0x1.0000000000001p+64"},
+    {"0x800000000000040000000001", "0x1.0000000000001p+95"},
+    {"-0x800000000000040000000001", "-0x1.0000000000001p+95"},
+    {"0x800000000000040000000000", "0x1.0000000000000p+95"},
+    {"0x8000000000000c0000000000", "0x1.0000000000002p+95"},
+    {"0x1fffffffffffff80000000000000000000000000000000000000000000000000", "0x1.0000000000000p+253"},
+    {"0x1fffffffffffff80000000000000000000000000000000000000000000000001", "0x1.0000000000000p+253"},
+    {"0x100000000000000000000000000000000000000000000000001", "0x1.0000000000000p+200"},
+    {"0x17e43c8800759ba59c08e14c7cd7aad86a4a458109f91c21c571dbe84d52d936f44abe8a3d5b48c100959d9d0b6cc856b3adc93b67aea8f8e067d2c8d04bc177f7b4287a6e3fcda36fa3b3342eaeb442e15d450952f4dd1000000000000000000000000000000000000000000000000000000000000000000000000000", "0x1.7e43c8800759cp+996"},
+    {"-0x17e43c8800759ba59c08e14c7cd7aad86a4a458109f91c21c571dbe84d52d936f44abe8a3d5b48c100959d9d0b6cc856b3adc93b67aea8f8e067d2c8d04bc177f7b4287a6e3fcda36fa3b3342eaeb442e15d450952f4dd1000000000000000000000000000000000000000000000000000000000000000000000000000", "-0x1.7e43c8800759cp+996"},
+    {"0x1655d2ce0563f7604e438536ea8bd18717a8d41ba44b36007fc71bfeedf8ddaa6168bcc52f6106c8206c1293f75602875a28bd71067dec768f857b788769fe7d07580e5e29afcfd919fb9a70357d9830e106a8c5a03ca5239747c67cf0f71db37d9dd11", "0x1.655d2ce0563f7p+792"},
+    {"0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "0x1.0000000000000p+1023"},
+    {"0xfffffffffffffbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x1.fffffffffffffp+1023"},
+    {"0xfffffffffffff800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "0x1.fffffffffffffp+1023"},
+};
+static const char *const zb_f64_overflow[] = {
+    "0x10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "0xfffffffffffffc00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "-0xfffffffffffffc00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "0x1b4ec7f91973ff3cb1ccf26fbc177c38db6e54582de258ff5190b8bc150afadb38030e5d0b7bf50120e5c0e6ad18e629853ce9946a0b2eccf6cfde0af8634bf8dc5a427fe4236ce5959baa0e776cdb47c4813e1e0c75ca271e1d059e08e4996aa4193a48ad3a24633ebdb32e9f0b824377e2fa9c10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+};
+
+static void check_to_f64(void) {
+    for (size_t i = 0; i < sizeof zb_f64_cases / sizeof *zb_f64_cases; i++) {
+        const char *text = zb_f64_cases[i][0];
+        void *value = zap_big_parse_chars(text, (int64_t)strlen(text));
+        double expected = strtod(zb_f64_cases[i][1], NULL);
+        zb_in_try = 1;
+        if (setjmp(zb_jmp) == 0) {
+            double got = zap_bigint_to_f64(value);
+            zb_in_try = 0;
+            CHECK(got == expected, "to_f64(%s) = %a, expected %a", text, got, expected);
+        } else {
+            zb_in_try = 0;
+            CHECK(0, "to_f64(%s) unexpectedly raised %lld", text, (long long)zb_code);
+        }
+    }
+    for (size_t i = 0; i < sizeof zb_f64_overflow / sizeof *zb_f64_overflow; i++) {
+        const char *text = zb_f64_overflow[i];
+        void *value = zap_big_parse_chars(text, (int64_t)strlen(text));
+        zb_code = -1;
+        zb_in_try = 1;
+        if (setjmp(zb_jmp) == 0) {
+            double got = zap_bigint_to_f64(value);
+            zb_in_try = 0;
+            CHECK(0, "to_f64(%.20s...) = %a but expected OverflowError", text, got);
+        } else {
+            zb_in_try = 0;
+            CHECK(zb_code == ZAP_EXC_OVERFLOW_ERROR, "to_f64 overflow raised %lld",
+                  (long long)zb_code);
+        }
+    }
+}
+
 int main(void) {
     CHECK(zap_bigint_to_i64(zap_bigint_pow(zap_bigint_from_i64(10), zap_bigint_from_i64(1))) == 10,
           "a one-bit exponent should not square its base past the result");
@@ -452,6 +566,8 @@ int main(void) {
     const uint32_t wide[] = {0, 0, 1};
     check_to_i64_raises(zap_big_make(1, wide, 3), "2^64");
     check_to_i64_raises(zap_big_make(-1, wide, 3), "-2^64");
+
+    check_to_f64();
 
     printf("zapbigint_test: %d passed, %d failed\n", zb_pass, zb_fail);
     return zb_fail == 0 ? 0 : 1;
