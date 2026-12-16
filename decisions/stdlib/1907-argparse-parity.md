@@ -79,3 +79,14 @@ including option-shaped tokens. `parse_intermixed_args` and
 before allocating their arities. The known form returns unknown tokens in
 their input order. Both intermixed forms reject subparsers and positional
 remainders.
+
+## Parser configuration and inheritance (#1914)
+
+`inherit(parent)` copies declarations, remaps exclusive-group indices, and
+inherits defaults, help sections, and subparser configuration. The child
+still configures automatic help and formatter settings independently.
+Conflict handler `"resolve"` removes only the conflicting option spelling,
+leaving any other alias active. With `"error"`, a conflict raises at
+registration. Argument-file expansion reads one argument per line,
+supports nested files, and raises on unreadable files or recursion. Formatter
+`"default"` collapses whitespace and `"raw"` preserves it.

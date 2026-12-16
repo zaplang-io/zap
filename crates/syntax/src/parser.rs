@@ -4890,6 +4890,9 @@ struct Argument:
     int64 order
     bool has_default
 
+    def _copy_at(self, int64 order, int64 group) -> Argument:
+        return Argument(name=self.name, alias=self.alias, dest=self.dest, metavar=self.metavar, optional=self.optional, is_flag=self.is_flag, store_val=self.store_val, kind=self.kind, default_raw=self.default_raw, required=self.required, has_choices=self.has_choices, choices=self.choices, help=self.help, hidden=self.hidden, mx_group=group, group_title=self.group_title, action=self.action, nargs=self.nargs, const_val=self.const_val, version=self.version, is_list=self.is_list, order=order, has_default=self.has_default)
+
 # The handle returned by `add_subparsers()`; `add_parser` registers a nested
 # parser on the owning parent and hands it back for independent configuration.
 struct SubParsers:
@@ -5100,7 +5103,7 @@ struct ArgumentParser:
         Argument a = Argument(name=name, alias=alias, dest=dest, metavar=mv, optional=optional, is_flag=is_flag, store_val=storev, kind=kind, default_raw=dflt, required=required, has_choices=len(choices) > 0, choices=choices, help=help, hidden=hidden, mx_group=mx, group_title=group, action=action, nargs=nargs, const_val=const_value, version=version, is_list=islist, order=self._next_order, has_default=default != \"\" or (self._has_argdefault and not is_flag))
         self._next_order = self._next_order + 1
         if optional:
-            self._opts.append(a)
+            self._register_option(a)
         else:
             self._pos.append(a)
         return a
@@ -5131,11 +5134,6 @@ struct ArgumentParser:
                 raise ValueError(label + \"invalid nargs value \" + repr(nargs))
         if action == \"version\" and version == \"\":
             raise ValueError(label + \"version text is required\")
-        if optional:
-            self._check_option_conflict(name)
-            if alias != \"\":
-                self._check_option_conflict(alias)
-
     # The automatic help spellings follow the configured prefix characters.
     def _help_prefix(self) -> str:
         if self._prefix_chars.find(\"-\") >= 0:
@@ -5153,8 +5151,39 @@ struct ArgumentParser:
         return names
 
     def _check_option_conflict(self, str spelling):
-        if self._find_opt(spelling) >= 0:
+        if spelling != \"\" and self._find_opt(spelling) >= 0:
             raise ValueError(\"conflicting option string: \" + spelling)
+
+    def _remove_option_spelling(self, str spelling):
+        if spelling == \"\":
+            return
+        auto index = self._find_opt(spelling)
+        if index < 0:
+            return
+        if index == len(self._opts):
+            auto lead = self._help_prefix()
+            if spelling == lead + \"h\":
+                self._help_short_enabled = False
+            else:
+                self._help_long_enabled = False
+            return
+        Argument old = self._opts[index]
+        if spelling == old.alias:
+            old.alias = \"\"
+        elif old.alias != \"\":
+            old.name = old.alias
+            old.alias = \"\"
+        else:
+            self._opts.pop(index)
+
+    def _register_option(self, Argument a):
+        if self._conflict == \"resolve\":
+            self._remove_option_spelling(a.name)
+            self._remove_option_spelling(a.alias)
+        else:
+            self._check_option_conflict(a.name)
+            self._check_option_conflict(a.alias)
+        self._opts.append(a)
 
     # Enable git-style subcommands (#1713 G11). The chosen command name is stored
     # under `dest` in the Namespace; each child parser handles the remaining argv.
@@ -5215,15 +5244,25 @@ struct ArgumentParser:
         return self
 
     def set_prefix_chars(self, str chars) -> ArgumentParser:
+        if chars == \"\":
+            raise ValueError(\"prefix_chars must not be empty\")
         self._prefix_chars = chars
         return self
 
     def set_formatter(self, str kind) -> ArgumentParser:
-        # \"default\" (strip/collapse) or \"raw\" (verbatim description/epilog).
+        if kind not in [\"default\", \"raw\"]:
+            raise ValueError(\"unknown formatter \" + repr(kind))
         self._formatter = kind
         return self
 
+    def _format_text(self, str text) -> str:
+        if self._formatter == \"raw\":
+            return text
+        return \" \".join(text.split())
+
     def set_conflict_handler(self, str kind) -> ArgumentParser:
+        if kind not in [\"error\", \"resolve\"]:
+            raise ValueError(\"unknown conflict handler \" + repr(kind))
         self._conflict = kind
         return self
 
@@ -5244,15 +5283,77 @@ struct ArgumentParser:
         self._has_argdefault = True
         return self
 
-    # Inherit every argument (and the subparser configuration) of `parent`
-    # (#1713 G14, CPython's `parents=[...]`). Call before declaring this
-    # parser's own arguments, as CPython does.
+    # Copy declarations and their group indices. Child parsers can change
+    # their option spellings without modifying the parent's declarations.
     def inherit(self, ArgumentParser parent) -> ArgumentParser:
-        for a in parent._opts:
-            self._opts.append(a)
-        for a in parent._pos:
-            self._pos.append(a)
+        auto declarations = parent._ordered_args()
+        if self._has_sub and parent._has_sub:
+            raise ValueError(\"cannot inherit multiple subparser arguments\")
+        if self._conflict == \"error\":
+            for a in declarations:
+                if a.optional:
+                    self._check_option_conflict(a.name)
+                    self._check_option_conflict(a.alias)
+        auto group_offset = len(self._mx_required)
+        auto positional_offset = len(self._pos)
+        for group in parent._mx_required[:]:
+            self._mx_required.append(group)
+        for a in declarations:
+            auto group = a.mx_group
+            if group >= 0:
+                group = group + group_offset
+            Argument copy_arg = a._copy_at(self._next_order, group)
+            self._next_order = self._next_order + 1
+            if copy_arg.optional:
+                self._register_option(copy_arg)
+            else:
+                self._pos.append(copy_arg)
+        for name in parent._default_names[:]:
+            self.set_default(name, parent._defaults[name])
+        auto gi = 0
+        for title in parent._group_titles[:]:
+            self._group_titles.append(title)
+            self._group_descs.append(parent._group_descs[gi])
+            gi = gi + 1
+        if parent._has_sub:
+            self._has_sub = True
+            self._sub_index = positional_offset + parent._sub_index
+            self._sub_dest = parent._sub_dest
+            self._sub_names = parent._sub_names[:]
+            self._sub_help = parent._sub_help[:]
+            self._sub_parsers = parent._sub_parsers[:]
+            self._sub_alias_names = parent._sub_alias_names[:]
+            self._sub_alias_idx = parent._sub_alias_idx[:]
+            self._sub_required = parent._sub_required
+            self._sub_title = parent._sub_title
+            self._sub_desc = parent._sub_desc
+            self._sub_metavar = parent._sub_metavar
         return self
+
+    # Argument files contain one argument per line, including blank lines.
+    # Nested paths use the process working directory, like top-level paths.
+    def _expand_argument_files(self, list[str] argv, list[str] active) -> list[str]:
+        if self._fromfile == \"\":
+            return argv
+        list[str] expanded = []
+        for token in argv:
+            if token == \"\" or self._fromfile.find(token[:1]) < 0:
+                expanded.append(token)
+            else:
+                auto path = token[1:]
+                auto canonical = os.path_realpath(path)
+                if canonical in active or len(active) >= 64:
+                    raise \"argument file recursion: \" + path
+                auto data = \"\"
+                try:
+                    data = fs.read_file(path)
+                except Exception as err:
+                    raise \"argument file \" + repr(path) + \": \" + str(err)
+                active.append(canonical)
+                for word in self._expand_argument_files(data.splitlines(), active):
+                    expanded.append(word)
+                active.pop()
+        return expanded
 
     # Seed `name` with `value` up front (#1713 G12); argv still overrides it.
     # The subcommand-handler idiom (`func=`) is adapted as an ordinary stored
@@ -5282,7 +5383,7 @@ struct ArgumentParser:
         Namespace ns = Namespace()
         self._fill_defaults(ns)
         list[str] extras = []
-        self._parse_into(ns, argv, extras)
+        self._parse_into(ns, self._expand_argument_files(argv, []), extras)
         return (ns, extras)
 
     # Intermixed parsing permits variable positionals to span option tokens.
@@ -5298,7 +5399,7 @@ struct ArgumentParser:
                 raise ValueError(\"parse_intermixed_args: positional arg with nargs=...\")
         Namespace ns = Namespace()
         self._fill_defaults(ns)
-        auto extras = self._parse_intermixed(ns, argv)
+        auto extras = self._parse_intermixed(ns, self._expand_argument_files(argv, []))
         return (ns, extras)
 
     def _require_known(self, Namespace ns, list[str] extras) -> Namespace:
@@ -5520,7 +5621,7 @@ struct ArgumentParser:
     def _find_opt(self, str name) -> int64:
         auto i = 0
         for a in self._opts:
-            if a.name == name or a.alias == name:
+            if a.name == name or (a.alias != \"\" and a.alias == name):
                 return i
             i = i + 1
         if name in self._help_spellings():
@@ -5900,7 +6001,7 @@ struct ArgumentParser:
                         ArgumentParser child = self._sub_parsers[child_index]
                         auto child_end = self._subparser_end(argv, command_index + 1, stop)
                         child._fill_defaults(ns)
-                        child._parse_into(ns, argv[command_index + 1:child_end], extras)
+                        child._parse_into(ns, child._expand_argument_files(argv[command_index + 1:child_end], []), extras)
                         i = child_end
                         pos_i = pos_i + 1
                         selected = True
@@ -6030,7 +6131,7 @@ struct ArgumentParser:
         lines.append(self.format_usage())
         if self.description != \"\":
             lines.append(\"\")
-            lines.append(__argparse_interp(self.description, \"\", prog))
+            lines.append(self._format_text(__argparse_interp(self.description, \"\", prog)))
         # Count the visible positionals so a positionals-only section made up
         # entirely of hidden arguments emits no heading (#1702).
         auto vis_pos = 0
@@ -6083,7 +6184,7 @@ struct ArgumentParser:
         # The epilog closes the message (#1713 G15).
         if self.epilog != \"\":
             lines.append(\"\")
-            lines.append(__argparse_interp(self.epilog, \"\", prog))
+            lines.append(self._format_text(__argparse_interp(self.epilog, \"\", prog)))
         auto out = \"\"
         auto first = True
         for ln in lines:
