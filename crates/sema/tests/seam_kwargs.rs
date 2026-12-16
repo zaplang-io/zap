@@ -7760,3 +7760,22 @@ fn json_dump_format_options_are_keyword_only_and_type_checked() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn json_stream_and_prefix_keywords() {
+    assert_ok(&prog("    auto fp = open(\"data.json\")\n    auto dom = json.load(parse_float=\"decimal\", fp=fp)\n    json.dump(fp=fp, sort_keys=True, v=dom)\n    auto (value, end) = json.raw_decode(idx=2, s=\"  1\")\n"));
+    assert_ok(&prog(
+        "    auto (value, end) = json.raw_decode(\"1.23\", parse_float=\"decimal\")\n",
+    ));
+    assert_code(&prog("    json.load(path=\"data.json\")\n"), "ZAP4023");
+    assert_code(&prog("    json.load(fp=1)\n"), "ZAP4024");
+    assert_code(
+        &prog("    json.dump(JsonValue.Null, fp=\"path\")\n"),
+        "ZAP4024",
+    );
+    assert_code(&prog("    json.raw_decode(b\"123\")\n"), "ZAP4024");
+    assert_code(
+        &prog("    json.raw_decode(\"123\", idx=\"0\")\n"),
+        "ZAP4024",
+    );
+}

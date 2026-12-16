@@ -3110,6 +3110,41 @@ def __json_loads_pf(str s, str parse_float) -> JsonValue:
     auto k = json._lex_next(c)
     return __json_value(c, k, parse_float == \"decimal\")
 
+def __json_raw_decode(str s, int64 idx, str parse_float) -> (JsonValue, int64):
+    if parse_float != \"float\" and parse_float != \"decimal\":
+        raise ValueError(\"json.raw_decode: parse_float must be \\\"float\\\" or \\\"decimal\\\"\")
+    auto c = json._lex_prefix(s, idx)
+    auto value = __json_value(c, json._lex_next(c), parse_float == \"decimal\")
+    return (value, json._lex_end(c))
+
+def __json_load_file(File fp, str parse_float) -> JsonValue:
+    if \"b\" in fp.mode:
+        return json.loads(fp.read_bytes(), parse_float=parse_float)
+    return json.loads(fp.read(), parse_float=parse_float)
+
+def __json_load_temp(TempFile fp, str parse_float) -> JsonValue:
+    str text = \"\"
+    try:
+        text = fp.read()
+    except io.UnsupportedOperation:
+        return json.loads(fp.read_bytes(), parse_float=parse_float)
+    return json.loads(text, parse_float=parse_float)
+
+def __json_load_lines(LineReader fp, str parse_float) -> JsonValue:
+    return __json_load_reader(fp._h, parse_float)
+
+def __json_load_reader(bytes fp, str parse_float) -> JsonValue:
+    return json.loads(io.readall(fp), parse_float=parse_float)
+
+def __json_write_file(File fp, str text):
+    fp.write(text)
+
+def __json_write_temp(TempFile fp, str text):
+    fp.write(text)
+
+def __json_write_buffer(Writer fp, str text):
+    fp.write(text)
+
 def __json_push_container(list[int64] path, int64 container):
     if container in path:
         raise ValueError(\"json.dumps: circular reference\")

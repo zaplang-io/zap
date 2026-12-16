@@ -50,6 +50,7 @@ typedef struct {
                         * zap_desc_jsonlex): keeps the source reachable and is
                         * rewritten by a moving collection. MUST stay first. */
     int64_t pos;
+    int64_t end;       /* exclusive limit of the validated document or prefix */
     int64_t kind;      /* current token kind (ZAP_JTOK_*) */
     int64_t ival;      /* ZAP_JTOK_INT value */
     int64_t soff;      /* ZAP_JTOK_STR: offset of raw content (inside the quotes)
@@ -84,6 +85,7 @@ typedef struct {
     int64_t len;
     int64_t pos;
     const char *msg;
+    int prefix;
 } ZapJsonCheck;
 
 static int zap_json_invalid(ZapJsonCheck *s, const char *message, int64_t pos) {
@@ -216,14 +218,21 @@ static int zap_json_check_value(ZapJsonCheck *s, int depth) {
         while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9');
     }
     if (s->pos < s->len && s->data[s->pos] == '.') {
+        if (s->prefix && depth == 0 && (s->pos + 1 == s->len ||
+            s->data[s->pos + 1] < '0' || s->data[s->pos + 1] > '9')) return 1;
         s->pos++;
         int64_t start = s->pos;
         while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9') s->pos++;
         if (s->pos == start) return zap_json_invalid(s, "Expecting digit", s->pos);
     }
     if (s->pos < s->len && (s->data[s->pos] == 'e' || s->data[s->pos] == 'E')) {
-        s->pos++;
+        int64_t exp = s->pos++;
         if (s->pos < s->len && (s->data[s->pos] == '+' || s->data[s->pos] == '-')) s->pos++;
+        if (s->prefix && depth == 0 && (s->pos == s->len ||
+            s->data[s->pos] < '0' || s->data[s->pos] > '9')) {
+            s->pos = exp;
+            return 1;
+        }
         int64_t start = s->pos;
         while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9') s->pos++;
         if (s->pos == start) return zap_json_invalid(s, "Expecting digit", s->pos);
@@ -301,19 +310,49 @@ static void zap_json_raise_error(void *src, const ZapJsonCheck *s, int bad_utf8)
     zap_raise(zap_json_error_new(msg, doc, pos));
 }
 
-void *zap_json_lex_new(void *s) {
+static int zap_json_is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+void *zap_json_byte_input(void *src) {
+    const ZapStr *z = (const ZapStr *)src;
+    return z->len >= 3 && memcmp(z->data, "\xef\xbb\xbf", 3) == 0
+        ? zap_str_new(z->data + 3, z->len - 3) : src;
+}
+
+static void *zap_json_open(void *s, int prefix, int64_t idx) {
     ZapStr *z = (ZapStr *)s;
-    ZapJsonCheck check = { (const unsigned char *)z->data, z->len, 0, NULL };
+    ZapJsonCheck check = { (const unsigned char *)z->data, z->len, 0, NULL, prefix };
     int64_t bad;
     if (!zap_utf8_valid(check.data, check.len, &bad)) {
         zap_json_invalid(&check, "Invalid UTF-8", bad);
         zap_json_raise_error(s, &check, 1);
     }
+    int64_t start = 0;
+    if (prefix) {
+        if (idx < 0) {
+            const char *msg = "json.raw_decode: idx must be non-negative";
+            zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+        }
+        int64_t chars = 0;
+        while (start < check.len && chars < idx) {
+            start += zap_utf8_width(check.data[start]);
+            chars++;
+        }
+        if (chars < idx) zap_raise(zap_json_error_new(zap_str_new("Expecting value", 15), s, idx));
+        check.pos = start;
+        if (start < check.len && zap_json_is_ws(z->data[start])) {
+            zap_json_invalid(&check, "Expecting value", start);
+            zap_json_raise_error(s, &check, 0);
+        }
+    }
     if (!zap_json_check_value(&check, 0)) zap_json_raise_error(s, &check, 0);
-    zap_json_check_ws(&check);
-    if (check.pos != check.len) {
-        zap_json_invalid(&check, "Extra data", check.pos);
-        zap_json_raise_error(s, &check, 0);
+    if (!prefix) {
+        zap_json_check_ws(&check);
+        if (check.pos != check.len) {
+            zap_json_invalid(&check, "Extra data", check.pos);
+            zap_json_raise_error(s, &check, 0);
+        }
     }
     /* zap_obj (unlike the old zap_buf leaf) gives the cursor a traced `src`
      * slot. No safepoint runs inside this C call, so `s` is still the valid
@@ -321,7 +360,8 @@ void *zap_json_lex_new(void *s) {
      * over keeping it live / relocating it from here on. */
     ZapJsonLex *lx = (ZapJsonLex *)zap_obj(&zap_desc_jsonlex);
     lx->src = s;
-    lx->pos = 0;
+    lx->pos = start;
+    lx->end = check.pos;
     lx->kind = ZAP_JTOK_END;
     lx->ival = 0;
     lx->soff = 0;
@@ -332,8 +372,14 @@ void *zap_json_lex_new(void *s) {
     return lx;
 }
 
-static int zap_json_is_ws(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+void *zap_json_lex_new(void *s) { return zap_json_open(s, 0, 0); }
+
+void *zap_json_lex_prefix(void *s, int64_t idx) { return zap_json_open(s, 1, idx); }
+
+int64_t zap_json_lex_end(void *h) {
+    const ZapJsonLex *lx = (const ZapJsonLex *)h;
+    const ZapStr *src = (const ZapStr *)lx->src;
+    return zap_json_char_pos((const unsigned char *)src->data, lx->end);
 }
 
 /* Advance to and classify the next token; returns (and stores) its kind. */
@@ -344,7 +390,7 @@ int64_t zap_json_lex_next(void *h) {
      * (never a stale raw pointer cached in the cursor) — #1799. */
     ZapStr *z = (ZapStr *)lx->src;
     const char *d = z->data;
-    int64_t n = z->len;
+    int64_t n = lx->end;
     int64_t i = lx->pos;
     while (i < n && zap_json_is_ws(d[i])) {
         i++;

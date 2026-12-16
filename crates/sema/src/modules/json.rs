@@ -24,11 +24,11 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 /// regardless so it is still type-checked.
 fn expect_strbytes(checker: &mut Checker, func: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
-    if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
+    if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) && !assignable(&t, &Ty::ByteArray) {
         checker.error(
             ErrorCode::ZAP4024,
             format!(
-                "{func}() expects a str or bytes argument, found {}",
+                "{func}() expects a str, bytes, or bytearray argument, found {}",
                 t.display()
             ),
             expr_span(&arg.value),
@@ -136,6 +136,86 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Named("JsonScanner".to_string(), vec![]))
         }
+        "load" => {
+            if (1..=2).contains(&args.len()) {
+                check_type(
+                    checker,
+                    &args[0],
+                    "load stream",
+                    &[
+                        Ty::Bytes,
+                        Ty::Named("File".to_string()),
+                        Ty::Named("TempFile".to_string()),
+                        Ty::Named("LineReader".to_string()),
+                    ],
+                );
+                if let Some(pf) = args.get(1) {
+                    check_type(checker, pf, "parse_float", &[Ty::Str]);
+                }
+            } else {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "json.load() requires a stream".to_string(),
+                    span,
+                );
+            }
+            Some(Ty::Named("JsonValue".to_string()))
+        }
+        "dump" => {
+            if (2..=6).contains(&args.len()) {
+                check_type(
+                    checker,
+                    &args[0],
+                    "value",
+                    &[Ty::Named("JsonValue".to_string())],
+                );
+                check_type(
+                    checker,
+                    &args[1],
+                    "dump stream",
+                    &[
+                        Ty::Named("File".to_string()),
+                        Ty::Named("TempFile".to_string()),
+                        Ty::Named("Writer".to_string()),
+                    ],
+                );
+                check_format(checker, &args[2..]);
+            } else {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "json.dump() requires a value and a stream".to_string(),
+                    span,
+                );
+            }
+            Some(Ty::Unit)
+        }
+        "raw_decode" => {
+            if (1..=3).contains(&args.len()) {
+                for (arg, (name, ty)) in args.iter().zip([
+                    ("source", Ty::Str),
+                    ("idx", Ty::Int64),
+                    ("parse_float", Ty::Str),
+                ]) {
+                    check_type(checker, arg, name, &[ty]);
+                }
+            } else {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "json.raw_decode() requires a string".to_string(),
+                    span,
+                );
+            }
+            Some(Ty::Tuple(vec![
+                Ty::Named("JsonValue".to_string()),
+                Ty::Int64,
+            ]))
+        }
+        "_lex_prefix" => {
+            for arg in args {
+                checker.infer(&arg.value);
+            }
+            Some(Ty::Bytes)
+        }
         "dumps" => {
             if args.is_empty() || args.len() > 5 {
                 checker.error(
@@ -198,7 +278,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(Ty::Bytes)
         }
         // json._lex_next(h) -> int64 token kind; json._lex_int(h) -> int64.
-        "_lex_next" | "_lex_int" => {
+        "_lex_next" | "_lex_int" | "_lex_end" => {
             if args.len() != 1 {
                 checker.error(
                     ErrorCode::ZAP4025,

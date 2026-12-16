@@ -130,7 +130,7 @@ _Noreturn static void zap_oom(const char *detail) {
     abort();
 }
 
-enum { ZAP_EXC_JSON_DECODE_ERROR = 58 };
+enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_JSON_DECODE_ERROR = 58 };
 typedef struct {
     int64_t type_id;
     void *message;
@@ -360,6 +360,22 @@ int main(void) {
     ZapStr *utf8 = zap_json_escape_fmt(source, 0);
     CHECK(strcmp(utf8->data, "\"é😀\177\\u0001\\n\\\"\\\\\"") == 0,
           "default string escaping preserves Unicode and DEL");
+
+    const char *prefix = "é [1] [2]";
+    void *h = zap_json_lex_prefix(zap_str_new(prefix, (int64_t)strlen(prefix)), 2);
+    CHECK(zap_json_lex_end(h) == 5, "prefix end is measured in Unicode characters");
+    CHECK(zap_json_lex_next(h) == ZAP_JTOK_LBRACKET, "prefix starts at the requested character");
+    CHECK(zap_json_lex_next(h) == ZAP_JTOK_INT, "prefix integer");
+    CHECK(zap_json_lex_next(h) == ZAP_JTOK_RBRACKET, "prefix array end");
+    CHECK(zap_json_lex_next(h) == ZAP_JTOK_END, "trailing document ignored");
+    h = zap_json_lex_prefix(zap_str_new("1. tail", 7), 0);
+    CHECK(zap_json_lex_end(h) == 1 && zap_json_lex_next(h) == ZAP_JTOK_INT,
+          "invalid fraction suffix is outside the numeric prefix");
+    ZapStr *with_bom = zap_str_new("\xef\xbb\xbf{}", 5);
+    ZapStr *bom_removed = zap_json_byte_input(with_bom);
+    CHECK(bom_removed->len == 2 && strcmp(bom_removed->data, "{}") == 0, "byte BOM stripped");
+    CHECK(zap_json_byte_input(bom_removed) == bom_removed, "plain byte input preserved");
+    expect_error("\xef\xbb\xbf{}", "Expecting value", 0, 1, 1);
 
     if (failures == 0) {
         printf("zapjson_test: all number-token checks passed\n");

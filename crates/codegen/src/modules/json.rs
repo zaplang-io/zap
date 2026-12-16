@@ -30,6 +30,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     }
     // Cursor: open over a str/bytes source, advance, read the current scalar.
     cg.declare_rt("zap_json_lex_new", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_json_lex_prefix", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_json_lex_end", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_json_byte_input", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_json_lex_next", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_json_lex_int", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_json_lex_float", &[p.into()], Some(f.into()));

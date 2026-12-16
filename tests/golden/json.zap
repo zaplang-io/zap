@@ -1046,7 +1046,70 @@ def check_json_formatting():
     assert json.dumps(JsonValue.Str(str(chr(127)) + str(chr(1))), ensure_ascii=True) == "\"\\u007f\\u0001\""
     assert json.dumps(json.loads("{\"😀\":1,\"é\":2,\"雪\":3}"), sort_keys=True) == "{\"é\":2,\"雪\":3,\"😀\":1}"
 
+def check_json_streams():
+    auto (v, end) = json.raw_decode("\"é😀\" trailing")
+    assert json.dumps(v) == "\"é😀\"" and end == 4
+    auto (a, a_end) = json.raw_decode(s="é😀 {\"a\": 1}\n[2]", idx=3)
+    assert json.dumps(a) == "{\"a\":1}" and a_end == 11
+    auto (b, b_end) = json.raw_decode("1e+ tail")
+    assert json.dumps(b) == "1" and b_end == 1
+    auto (d, d_end) = json.raw_decode("1.20tail", parse_float="decimal")
+    assert json.dumps(d) == "1.20" and d_end == 4
+    for invalid in ["", " null", "[1,]", "é1"]:
+        try:
+            json.raw_decode(invalid)
+            assert False
+        except json.JSONDecodeError:
+            pass
+    try:
+        json.raw_decode("1", idx=-1)
+        assert False
+    except ValueError:
+        pass
+    bytes bom = bytes([239, 187, 191])
+    assert json.dumps(json.loads(bom + b"[1]")) == "[1]"
+    assert json.dumps(json.loads(bytearray(bom + b"1.6"), parse_float="decimal")) == "1.6"
+    auto tokens = json.scan(bytearray(bom + b"1"))
+    auto (token, more) = tokens.__next__()
+    assert more
+    match token:
+        case JsonToken.Int(i):
+            assert i == bigint(1)
+        case _:
+            assert False
+    try:
+        json.loads(str(chr(65279)) + "{}")
+        assert False
+    except json.JSONDecodeError:
+        pass
+
+    with fs.temp_file() as fp:
+        try:
+            json.load(fp)
+            assert False
+        except json.JSONDecodeError:
+            pass
+        str large = "é" * 20000
+        json.dump(JsonValue.Object({"payload": JsonValue.Str(large)}), fp, indent=2, ensure_ascii=True)
+        fp.seek(0)
+        assert json.dumps(json.load(fp)) == "{\"payload\":\"" + large + "\"}"
+        with open(fp.name, "r") as f:
+            assert json.dumps(json.load(f)) == "{\"payload\":\"" + large + "\"}"
+            try:
+                json.dump(JsonValue.Null, f)
+                assert False
+            except io.UnsupportedOperation:
+                pass
+        auto reader = fs.open_reader(fp.name)
+        assert json.dumps(json.load(reader)) == "{\"payload\":\"" + large + "\"}"
+        reader.close_()
+    with fs.temp_file(binary=True) as raw:
+        raw.write_bytes(bom + b"1.20")
+        raw.seek(0)
+        assert json.dumps(json.load(raw, parse_float="decimal")) == "1.20"
+
 def main():
+    check_json_streams()
     check_json_formatting()
     check_json_dump_guards()
     print("== case: json_aws_blob ==")

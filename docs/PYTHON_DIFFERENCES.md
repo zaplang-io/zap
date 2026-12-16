@@ -699,6 +699,19 @@ records exact arithmetic, ordering, rounding, and the typed exception behavior.
   `ArithmeticError`. Migrate any existing `ValueError` handler that relied on
   catching a zero denominator or divisor. Malformed literals raise `ValueError`.
 
+### JSON streams and input encoding (#1813)
+
+`json.load(fp, *, parse_float="float")` reads from the current position to
+EOF. `json.dump(v, fp, ...)` writes to a text stream and leaves its
+lifetime to the caller. Zap exposes prefix decoding as
+`json.raw_decode(s, idx=0, *, parse_float="float")`, returning the DOM and
+exclusive character offset without consuming trailing whitespace.
+
+String input rejects an initial BOM. Bytes and bytearray input accept an
+optional UTF-8 BOM. UTF-16 and UTF-32 data require explicit conversion
+before passing it to JSON. See the
+[stream and input decision](../decisions/stdlib/1813-json-streams.md).
+
 ### JSON formatting (#1808)
 
 Zap defaults to compact UTF-8. Set `ensure_ascii=True` for ASCII output and

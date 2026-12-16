@@ -378,6 +378,20 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // float64) or `"decimal"` (exact Decimal). The binder fills it when omitted,
     // so `json.loads(s)` stays a one-argument call.
     ("json", "loads", &["s", "parse_float"]),
+    ("json", "load", &["fp", "parse_float"]),
+    (
+        "json",
+        "dump",
+        &[
+            "v",
+            "fp",
+            "indent",
+            "separators",
+            "sort_keys",
+            "ensure_ascii",
+        ],
+    ),
+    ("json", "raw_decode", &["s", "idx", "parse_float"]),
     ("json", "scan", &["s"]),
     (
         "json",
@@ -1659,6 +1673,10 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    ("json", "dump", "indent", SeamDefault::None),
+    ("json", "dump", "separators", SeamDefault::None),
+    ("json", "dump", "sort_keys", SeamDefault::Bool(false)),
+    ("json", "raw_decode", "idx", SeamDefault::Int("0")),
     ("json", "dumps", "indent", SeamDefault::None),
     ("json", "dumps", "separators", SeamDefault::None),
     ("json", "dumps", "sort_keys", SeamDefault::Bool(false)),
@@ -2250,7 +2268,8 @@ pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<Sea
 /// Index where a method's keyword-only tail begins, if any.
 pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
-        ("json", "dumps") => Some(1),
+        ("json", "dumps" | "load") => Some(1),
+        ("json", "dump" | "raw_decode") => Some(2),
         ("base64", "a85encode" | "a85decode") => Some(1),
         ("gzip", "open") => Some(3),
         ("random", "sample" | "choices") | ("gzip", "compress") => Some(2),

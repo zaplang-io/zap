@@ -10,7 +10,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_ret, lower_args};
+use super::support::{call_ret, call_void, lower_args};
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -34,7 +34,7 @@ fn lower(
             .get("JsonValue")
             .copied()
             .ok_or_else(|| err("JsonValue unavailable (built-in prelude missing)"))?;
-        let (s, _) = lowerer.expr(&args[0].value)?;
+        let s = lower_json_input(lowerer, &args[0].value)?;
         let d = lowerer.new_value(Ty::Struct(sid));
         // `json.loads(s)` → the default builder (fractions become lossy
         // `Float`); `json.loads(s, parse_float="decimal")` → the parse-hook
@@ -52,7 +52,7 @@ fn lower(
     // json.scan(s) -> JsonScanner: a prelude struct holding the tokenizer cursor;
     // its __iter__/__next__ (D-0048) pull tokens. Construct it here.
     if method == "scan" {
-        let (s, _) = lowerer.expr(&args[0].value)?;
+        let s = lower_json_input(lowerer, &args[0].value)?;
         let sid = lowerer
             .ctx
             .ids
@@ -72,6 +72,57 @@ fn lower(
         });
         return Ok(Some((d, Ty::Struct(sid))));
     }
+    if method == "raw_decode" {
+        let (s, _) = lowerer.expr(&args[0].value)?;
+        let idx = if let Some(arg) = args.get(1) {
+            let (v, ty) = lowerer.expr(&arg.value)?;
+            lowerer.widen_int_to_i64(v, &ty)
+        } else {
+            lowerer.iconst(Ty::I64, 0)
+        };
+        let parse_float = lower_parse_float(lowerer, args.get(2))?;
+        let sid = lowerer.sigs["__json_raw_decode"].1;
+        return Ok(Some(call_ret(
+            lowerer,
+            "__json_raw_decode",
+            vec![s, idx, parse_float],
+            sid,
+            true,
+        )));
+    }
+    if method == "load" {
+        let (fp, ty) = lowerer.expr(&args[0].value)?;
+        let func = match ty {
+            Ty::Bytes => "__json_load_reader",
+            Ty::Struct(sid) if lowerer.ctx.ids.get("File") == Some(&sid) => "__json_load_file",
+            Ty::Struct(sid) if lowerer.ctx.ids.get("TempFile") == Some(&sid) => "__json_load_temp",
+            Ty::Struct(sid) if lowerer.ctx.ids.get("LineReader") == Some(&sid) => {
+                "__json_load_lines"
+            }
+            _ => return Err(err("invalid json.load stream")),
+        };
+        let ret = lowerer.sigs[func].1;
+        let parse_float = lower_parse_float(lowerer, args.get(1))?;
+        return Ok(Some(call_ret(
+            lowerer,
+            func,
+            vec![fp, parse_float],
+            ret,
+            true,
+        )));
+    }
+    if method == "dump" {
+        let (value, _) = lowerer.expr(&args[0].value)?;
+        let (fp, ty) = lowerer.expr(&args[1].value)?;
+        let func = match ty {
+            Ty::Struct(sid) if lowerer.ctx.ids.get("File") == Some(&sid) => "__json_write_file",
+            Ty::Struct(sid) if lowerer.ctx.ids.get("TempFile") == Some(&sid) => "__json_write_temp",
+            Ty::Struct(sid) if lowerer.ctx.ids.get("Writer") == Some(&sid) => "__json_write_buffer",
+            _ => return Err(err("invalid json.dump stream")),
+        };
+        let (text, _) = lower_dump(lowerer, value, &args[2..])?;
+        return Ok(Some(call_void(lowerer, func, vec![fp, text], true)));
+    }
     if method == "dumps" {
         let (value, _) = lowerer.expr(&args[0].value)?;
         let result = lower_dump(lowerer, value, &args[1..])?;
@@ -84,6 +135,8 @@ fn lower(
         // the IR agrees (`Ty::Bytes`) for sema/IR type consistency now that
         // `bytes`/`str` are distinct `Elem` kinds (#1074, D-0241).
         "_lex_new" => call_ret(lowerer, "zap_json_lex_new", a, Ty::Bytes, true),
+        "_lex_prefix" => call_ret(lowerer, "zap_json_lex_prefix", a, Ty::Bytes, true),
+        "_lex_end" => call_ret(lowerer, "zap_json_lex_end", a, Ty::I64, false),
         "_lex_next" => call_ret(lowerer, "zap_json_lex_next", a, Ty::I64, false),
         "_lex_int" => call_ret(lowerer, "zap_json_lex_int", a, Ty::I64, false),
         "_lex_float" => call_ret(lowerer, "zap_json_lex_float", a, Ty::F64, false),
@@ -178,4 +231,29 @@ fn lower_dump(
         Ty::Ptr,
         true,
     ))
+}
+
+fn lower_parse_float(lowerer: &mut FnLower, arg: Option<&ast::Arg>) -> Result<Value, LowerError> {
+    match arg {
+        Some(arg) => Ok(lowerer.expr(&arg.value)?.0),
+        None => Ok(lowerer.strconst("float")),
+    }
+}
+
+fn lower_json_input(lowerer: &mut FnLower, expr: &ast::Expr) -> Result<Value, LowerError> {
+    let (mut data, ty) = lowerer.expr(expr)?;
+    if ty == Ty::ByteArray {
+        data = call_ret(
+            lowerer,
+            "zap_bytearray_to_bytes",
+            vec![data],
+            Ty::Bytes,
+            false,
+        )
+        .0;
+    }
+    if matches!(ty, Ty::Bytes | Ty::ByteArray) {
+        data = call_ret(lowerer, "zap_json_byte_input", vec![data], Ty::Bytes, false).0;
+    }
+    Ok(data)
 }
