@@ -131,6 +131,17 @@ pub fn seam_generic_bare_type(dotted: &str) -> Option<&'static str> {
         .map(|(_, _, _, bare)| *bare)
 }
 
+/// The source spelling `module.Type` of a seam prelude type whose bare prelude
+/// name differs from the type's own name (`FuturesFuture` → `concurrent.Future`),
+/// for diagnostics that name a type the user wrote module-qualified (#2467).
+/// `None` for a type whose bare name is already its surface name.
+pub fn seam_source_type_name(bare: &str) -> Option<String> {
+    SEAM_GENERIC_CTORS
+        .iter()
+        .find(|(_, t, _, b)| *b == bare && *t != bare)
+        .map(|(m, t, _, _)| format!("{m}.{t}"))
+}
+
 /// The Python spelling `concurrent.futures.<rest>` of the `concurrent` futures
 /// surface (#2072): `Some("concurrent.<rest>")` for a dotted type or attribute
 /// path under `concurrent.futures`, else `None`. The module linker rewrites the

@@ -4568,7 +4568,7 @@ struct HttpClient:
 # `proxy=\"http://host:port\"` uses that explicit proxy (ignoring the environment),
 # and an empty `proxy=\"\"` forces a direct connection (ignoring the environment) —
 # the set_tunnel equivalent. Both are applied to the pool once at construction.
-def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int64 max_response_bytes=0, Optional[bytes] tls_context=None, bool verify=True, Optional[tuple[str, int64]] source_address=None, Optional[str] proxy=None) -> HttpClient:
+def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int64 max_response_bytes=0, Optional[tls.Context] tls_context=None, bool verify=True, Optional[(str, int64)] source_address=None, Optional[str] proxy=None) -> HttpClient:
     auto pool = 0
     if tls_context.is_some():
         pool = http._pool_new_tls(8, tls_context.unwrap())
@@ -6846,6 +6846,22 @@ pub fn prelude_items() -> Vec<crate::ast::Item> {
     prelude_items_with_opts(true, true)
 }
 
+/// The type names the full prelude declares (computed once). A user type of one
+/// of these names shadows the prelude's and drops every prelude item that
+/// depends on it ([`with_prelude`], #689/#2473); the checker uses the set to
+/// name that collision when a stdlib surface built on a dropped item is used.
+pub fn prelude_type_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        prelude_items()
+            .iter()
+            .filter_map(item_type_name)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
 /// The pure-Zap `statistics` surface (#1824: NormalDist, LinearRegression, kde /
 /// kde_random, and the Fraction/Decimal + weighted/grouped/ranked `__stats_*`
 /// helpers). Kept in a separate un-escaped `.zap` source — like `gzip_file.zap`
@@ -7305,12 +7321,68 @@ fn references_implicit_optional(module: &Module) -> bool {
 /// the item's derived `Debug` with quoted needles, matching the style of
 /// [`references_prelude`]; an empty `names` set never matches, so a program with
 /// no such collision keeps the full prelude unchanged.
+///
+/// Only a *reference* counts (#2473): a bare name (`Expr::Name`, which is also
+/// how a call or constructor names its callee), a type annotation
+/// (`Type::Named`), or the head of a variant pattern (`Pattern::Variant`'s
+/// `path`). An attribute name after a module qualifier (`sync.Condition()`), a
+/// field or keyword name, and string-literal text are not references, so a user
+/// type named `Condition` no longer drops a prelude helper that merely calls
+/// `sync.Condition()`.
 fn item_mentions_any(item: &crate::ast::Item, names: &std::collections::HashSet<String>) -> bool {
     if names.is_empty() {
         return false;
     }
     let dbg = format!("{item:?}");
-    names.iter().any(|n| dbg.contains(&format!("\"{n}\"")))
+    names.iter().any(|n| {
+        dbg.contains(&format!("Name(\"{n}\""))
+            || dbg.contains(&format!("Named {{ name: \"{n}\", args:"))
+            || dbg.contains(&format!("path: [\"{n}\""))
+    })
+}
+
+/// The names of the prelude items to drop for a program declaring the type
+/// names `user_names` (#689/#2258/#2473): each prelude type the user shadows,
+/// then — to a fixpoint — every prelude type or function that mentions an
+/// already-dropped name. An empty seed (no collision) closes immediately.
+fn prelude_drop_closure(
+    prelude: &[crate::ast::Item],
+    user_names: &std::collections::HashSet<&str>,
+) -> std::collections::HashSet<String> {
+    let mut shadowed: std::collections::HashSet<String> = prelude
+        .iter()
+        .filter_map(item_type_name)
+        .filter(|n| user_names.contains(n))
+        .map(|n| n.to_string())
+        .collect();
+    if shadowed.is_empty() {
+        return shadowed;
+    }
+    loop {
+        let mut grew = false;
+        for it in prelude {
+            if let Some(n) = prelude_item_drop_name(it) {
+                if !shadowed.contains(n) && item_mentions_any(it, &shadowed) {
+                    shadowed.insert(n.to_string());
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            return shadowed;
+        }
+    }
+}
+
+/// The name a prelude item contributes to the shadow-drop closure (#2473): its
+/// type name, or a free function's name — so a prelude function that calls a
+/// dropped prelude function is dropped too, instead of surviving with a
+/// dangling `ZAP3001: unknown name '<helper>'`.
+fn prelude_item_drop_name(item: &crate::ast::Item) -> Option<&str> {
+    match item {
+        crate::ast::Item::Function(f) => Some(f.name.as_str()),
+        other => item_type_name(other),
+    }
 }
 
 /// The operator-capability interface names (#1199), kept in sync with
@@ -7499,28 +7571,7 @@ pub fn with_prelude(module: &Module) -> Module {
     // user's unrelated type (`no field '_vals'`) or calls a now-dropped function
     // (`call to unknown function 'ArgumentParser'`). An empty seed (no collision)
     // closes immediately, so every other program is byte-for-byte unchanged.
-    let mut shadowed: std::collections::HashSet<String> = prelude
-        .iter()
-        .filter_map(item_type_name)
-        .filter(|n| user_names.contains(n))
-        .map(|n| n.to_string())
-        .collect();
-    if !shadowed.is_empty() {
-        loop {
-            let mut grew = false;
-            for it in &prelude {
-                if let Some(n) = item_type_name(it) {
-                    if !shadowed.contains(n) && item_mentions_any(it, &shadowed) {
-                        shadowed.insert(n.to_string());
-                        grew = true;
-                    }
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-    }
+    let shadowed = prelude_drop_closure(&prelude, &user_names);
     // Append the needle-gated prelude after the always-on operator interfaces.
     items.extend(prelude.into_iter().filter(|it| {
         // In the `Optional`-only path, inject nothing but the `Optional[T]`
@@ -11607,6 +11658,110 @@ fn bind_target_to_expr(bt: BindTarget) -> Expr {
         // A `*rest` in expression position is not representable; fall back to the
         // inner expression (this only arises from malformed input).
         BindTarget::Rest(inner, _) => bind_target_to_expr(*inner),
+    }
+}
+
+#[cfg(test)]
+mod prelude_drop_tests_2473 {
+    //! #2473: the prelude shadow-drop closure propagates through function
+    //! names, and only a real reference (a name, a type annotation, a variant
+    //! pattern head) counts as a mention — not an attribute name after a module
+    //! qualifier, a field/keyword name, or string text.
+    use super::{item_mentions_any, parse_str, prelude_drop_closure};
+    use std::collections::HashSet;
+
+    fn items(src: &str) -> Vec<crate::ast::Item> {
+        let (m, perrs, lerrs) = parse_str(src);
+        assert!(perrs.is_empty() && lerrs.is_empty(), "{perrs:?} {lerrs:?}");
+        m.items
+    }
+
+    fn names(xs: &[&str]) -> HashSet<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    const FAKE_PRELUDE: &str = "\
+struct Cell:
+    int64 v
+
+def __make_cell() -> Cell:
+    return Cell(1)
+
+def __uses_maker() -> int64:
+    auto c = __make_cell()
+    return 1
+
+def __uses_user() -> int64:
+    return __uses_maker()
+
+def __unrelated() -> int64:
+    return 2
+
+struct Holder:
+    int64 n
+
+    def build(self) -> int64:
+        return __uses_user()
+";
+
+    #[test]
+    fn closure_propagates_through_function_names() {
+        let prelude = items(FAKE_PRELUDE);
+        let user: HashSet<&str> = ["Cell"].into_iter().collect();
+        let dropped = prelude_drop_closure(&prelude, &user);
+        // `Cell` is shadowed; `__make_cell` names it; `__uses_maker` calls the
+        // dropped `__make_cell`; `__uses_user` calls `__uses_maker`; `Holder`
+        // calls `__uses_user` from a method. Only `__unrelated` survives.
+        assert_eq!(
+            dropped,
+            names(&[
+                "Cell",
+                "__make_cell",
+                "__uses_maker",
+                "__uses_user",
+                "Holder"
+            ])
+        );
+    }
+
+    #[test]
+    fn no_collision_drops_nothing() {
+        let prelude = items(FAKE_PRELUDE);
+        let user: HashSet<&str> = ["Unrelated"].into_iter().collect();
+        assert!(prelude_drop_closure(&prelude, &user).is_empty());
+    }
+
+    #[test]
+    fn module_attribute_is_not_a_mention() {
+        let it = items("def f() -> int64:\n    auto c = sync.Condition()\n    return 1\n");
+        assert!(!item_mentions_any(&it[0], &names(&["Condition"])));
+    }
+
+    #[test]
+    fn field_keyword_and_string_text_are_not_mentions() {
+        let it = items(
+            "def f(int64 Condition) -> str:\n    auto p = Point(Condition=1)\n    return \"Condition\"\n",
+        );
+        // `Condition` as a parameter name / keyword name / string text: the
+        // parameter is a binding, so its uses are `Name`s — but this function
+        // never *uses* it, so nothing here references a type `Condition`.
+        assert!(!item_mentions_any(&it[0], &names(&["Condition"])));
+    }
+
+    #[test]
+    fn names_annotations_and_variant_patterns_are_mentions() {
+        let call = items("def f() -> int64:\n    auto c = Condition(1)\n    return 1\n");
+        assert!(item_mentions_any(&call[0], &names(&["Condition"])));
+        let ann = items("def f(Condition c) -> int64:\n    return 1\n");
+        assert!(item_mentions_any(&ann[0], &names(&["Condition"])));
+        let generic = items("def f(list[Condition] cs) -> int64:\n    return 1\n");
+        assert!(item_mentions_any(&generic[0], &names(&["Condition"])));
+        let pat = items(
+            "def f(int64 x) -> int64:\n    match x:\n        case Shape.Unit:\n            return 1\n    return 0\n",
+        );
+        assert!(item_mentions_any(&pat[0], &names(&["Shape"])));
+        let assoc = items("def f() -> int64:\n    return Holder.make()\n");
+        assert!(item_mentions_any(&assoc[0], &names(&["Holder"])));
     }
 }
 

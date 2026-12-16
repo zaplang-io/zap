@@ -46,7 +46,9 @@ payloads and generic type arguments.
   OS-error (`errno`, `strerror`, `filename`, `filename2`) and TLS-error
   (`verify_code`, `verify_message`, `reason`) metadata on those classes.
 - Rendering: `str(e)`, `print(e)` and f-strings give the message (Python's
-  `str(exc)`); `repr(e)` gives `Class('message')` using the **static** class.
+  `str(exc)`); `repr(e)` gives `Class('message')` naming the **dynamic**
+  class (amended by #2463, see
+  [2462-2463-exception-identity-keys-and-dynamic-repr](2462-2463-exception-identity-keys-and-dynamic-repr.md)).
 - Equality between two exception values is identity; `is` is identity; an
   exception value is always truthy.
 
@@ -78,10 +80,10 @@ lost on re-raise).
 
 ## Consequences
 
-- `repr` of an exception held as a base class names the static class, not the
-  dynamic one, because the runtime exposes no type-name accessor yet.
-- An exception value is not yet usable as a dict key or set member (Python
-  hashes exceptions by identity); lowering reports a clean error.
+- ~~`repr` of an exception held as a base class names the static class~~ —
+  resolved by #2463: `repr` names the dynamic class.
+- ~~An exception value is not yet usable as a dict key or set member~~ —
+  resolved by #2462: identity hash and identity equality, as in Python.
 - Field reads through a base-class `@exception` value use the base's field
   layout positionally, the boundary already documented in
   [1432](1432-exception-fields.md).

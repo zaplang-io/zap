@@ -7,7 +7,7 @@
 //! truthiness) happen here, so the ZIR -> LLVM step is mechanical. Unsupported
 //! constructs produce a [`LowerError`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use zapc_syntax::ast::{
@@ -585,6 +585,9 @@ struct StructCtx {
     /// the element-kind tag (0 word / 1 f64 / 2 str) so one pair is emitted per
     /// hashable element kind across the module (#1474).
     synth_vartuple_keyfns: RefCell<HashMap<i64, (String, String)>>,
+    /// Whether the shared exception-value identity key pair (`$exc$hash` /
+    /// `$exc$eq`, #2462) has been synthesized.
+    synth_exc_keyfns: Cell<bool>,
     /// Synthesized `Hashable`-key `(hashfn, eqfn)` itable-dispatch trampoline
     /// pair, memoized by the key interface's `iid` (#2300). A `set[I]` /
     /// `dict[I, _]` whose key `I` is `Hashable` (or refines it) routes through
@@ -2277,6 +2280,7 @@ pub fn lower_module_opts_with_types_located(
         synth_reprfns: RefCell::new(HashMap::new()),
         synth_container_reprfns: RefCell::new(HashMap::new()),
         synth_vartuple_keyfns: RefCell::new(HashMap::new()),
+        synth_exc_keyfns: Cell::new(false),
         synth_ifacekeyfns: RefCell::new(HashMap::new()),
         iface_renderers: RefCell::new(HashMap::new()),
         packed_layouts,
@@ -3671,6 +3675,10 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
 /// arrives as an `Expr::Name` and keeps flowing through the name branch.
 fn expr_to_type(e: &Expr) -> Result<ast::Type, LowerError> {
     match e {
+        // A function type written as a constructor's element/key/value type,
+        // `deque[fn(int64)]()` / `dict[str, fn() -> int64]()` (#2461): the
+        // parser carries it as an `Expr::TypeArg` (#1488), already a type.
+        Expr::TypeArg { ty, .. } => Ok((**ty).clone()),
         Expr::Name(name, span) => Ok(ast::Type::Named {
             name: name.clone(),
             args: Vec::new(),
@@ -7917,6 +7925,23 @@ fn lower_init_globals(
             args: vec![m, p],
         });
     }
+    // Register each `@exception` class's display name (#2463), so `repr(e)` of
+    // an exception value held under a base class names its dynamic class, and
+    // the runtime's other renderers (logging) do too. Sorted for a stable
+    // init sequence.
+    let mut exc_names: Vec<&String> = b.ctx.exception_structs.iter().collect();
+    exc_names.sort();
+    for class in exc_names {
+        let id = custom_exception_type_id(class);
+        let short = class.rsplit('.').next().unwrap_or(class).to_string();
+        let idv = b.iconst(Ty::I64, id);
+        let namev = b.strconst(&short);
+        b.emit(Inst::Call {
+            dest: None,
+            func: "zap_exception_register_name".to_string(),
+            args: vec![idv, namev],
+        });
+    }
     for item in &module.items {
         let ast::Item::Stmt(Stmt::Let {
             is_const,
@@ -8223,6 +8248,15 @@ struct FnLower<'a> {
     scopes: Vec<HashMap<String, (Value, Ty)>>,
     /// Results whose concrete types were erased before monomorphization.
     specialized_results: HashSet<Value>,
+    /// The span of the expression most recently entered by [`Self::expr`],
+    /// so a coercion recorded below can be located.
+    last_expr_span: Option<Span>,
+    /// The first coercion `coerce` could only pass through unchanged although
+    /// it changes what the bits mean (#2467): `(from, to, span)`. `coerce` is
+    /// infallible, so it records the violation and the enclosing statement
+    /// reports it ([`Self::stmt`]) — the last-resort backstop behind the typed
+    /// coercion sites, so no value is ever silently reinterpreted.
+    repr_violation: Option<(Ty, Ty, Option<Span>)>,
     loops: Vec<LoopFrame>,
     term_set: HashSet<BlockId>, // blocks with a real terminator
     /// Stack of pending cleanups (innermost last), one per active `with`
@@ -8418,6 +8452,8 @@ impl<'a> FnLower<'a> {
             cur: 0,
             scopes: vec![HashMap::new()],
             specialized_results: HashSet::new(),
+            last_expr_span: None,
+            repr_violation: None,
             loops: Vec::new(),
             cleanups: Vec::new(),
             active_exc: Vec::new(),
@@ -9793,7 +9829,11 @@ impl<'a> FnLower<'a> {
     /// instead of a bare `actual != want`, so a heterogeneous conforming key is
     /// admitted into lowering rather than refused.
     fn key_member_ok(&self, vt: Ty, want: Elem, actual: Elem) -> bool {
-        actual == want || self.conforms_to_iface_elem(vt, want, actual)
+        // An exception value of a subclass is a key / member of a collection of
+        // its base class (#2462): the same runtime object, retyped by `coerce`.
+        actual == want
+            || self.conforms_to_iface_elem(vt, want, actual)
+            || self.exc_elem_compatible(vt, want)
     }
 
     /// Coerce a key/member value `v` (type `vt`) to a collection's key element
@@ -10884,6 +10924,7 @@ impl<'a> FnLower<'a> {
     }
 
     fn expr(&mut self, e: &Expr) -> Result<(Value, Ty), LowerError> {
+        self.last_expr_span = Some(expr_span(e));
         match e {
             Expr::Int(s, _) => {
                 if let Some(v) = parse_int_lit_opt(s) {
@@ -11716,6 +11757,18 @@ impl<'a> FnLower<'a> {
                     sid,
                     idx,
                 });
+                // A field of a generic struct instance (`Box$str`) has its type
+                // parameters substituted only here — sema typed the read through
+                // the erased `T` (#2467) — so its result is checked like a
+                // specialized method result wherever it is coerced: a `Box[str]`
+                // field read into a `list[int64]` slot is a located error, not a
+                // reinterpretation of the pointer.
+                if self.ctx.names[sid as usize]
+                    .split_once('$')
+                    .is_some_and(|(base, _)| !base.is_empty())
+                {
+                    self.specialized_results.insert(d);
+                }
                 Ok((d, fty))
             }
             Expr::IfElse {
@@ -15481,21 +15534,28 @@ impl<'a> FnLower<'a> {
         if let Ty::Func(t_idx) = target {
             self.check_fn_coercion(&vt, t_idx, mismatch_code)?;
         }
-        if (specialized || self.specialized_results.contains(&v))
-            && !self.specialized_arg_compatible(vt, target)
+        if ((specialized || self.specialized_results.contains(&v))
+            && !self.specialized_arg_compatible(vt, target))
+            || self.representation_mismatch(vt, target)
         {
             // Name both sides in source spelling and point at the expression
             // (#1753): the receiver's type arguments were substituted by
             // monomorphization, so this is where the mismatch first becomes
             // visible, and the user must see which argument/result is wrong.
             let span = expr_span(e);
-            let found = self
-                .ctx
-                .types
-                .type_at(span)
-                .filter(|t| !matches!(t, crate::mono::SemaTy::Unknown))
-                .map(|t| t.display())
-                .unwrap_or_else(|| self.source_ty_name(&vt));
+            // A generic struct instance names its type arguments from the
+            // lowered type (sema erases them, #2467); anything else prefers
+            // sema's source spelling.
+            let found = if matches!(vt, Ty::Struct(_)) || self.representation_mismatch(vt, target) {
+                self.source_ty_name(&vt)
+            } else {
+                self.ctx
+                    .types
+                    .type_at(span)
+                    .filter(|t| !matches!(t, crate::mono::SemaTy::Unknown))
+                    .map(|t| t.display())
+                    .unwrap_or_else(|| self.source_ty_name(&vt))
+            };
             return Err(LowerError {
                 code: mismatch_code,
                 message: format!(
@@ -15534,10 +15594,20 @@ impl<'a> FnLower<'a> {
             Ty::OSet(e) => format!("oset[{}]", elem(self, e)),
             Ty::Dict(k, v) => format!("dict[{}, {}]", elem(self, k), elem(self, v)),
             Ty::Struct(sid) => match self.ctx.names.get(sid as usize) {
-                Some(name) => match name.split_once('$') {
-                    Some((base, args)) => format!("{base}[{}]", args.replace('$', ", ")),
-                    None => name.clone(),
-                },
+                Some(name) => {
+                    let (base, args) = match name.split_once('$') {
+                        Some((base, args)) => (base, Some(args)),
+                        None => (name.as_str(), None),
+                    };
+                    // A seam prelude type the user spells module-qualified
+                    // (`concurrent.Future`, not the internal `FuturesFuture`).
+                    let base = zapc_syntax::seam::seam_source_type_name(base)
+                        .unwrap_or_else(|| base.to_string());
+                    match args {
+                        Some(args) => format!("{base}[{}]", args.replace('$', ", ")),
+                        None => base,
+                    }
+                }
                 None => self.render_ty(t),
             },
             _ => self.render_ty(t),
@@ -16600,7 +16670,9 @@ impl<'a> FnLower<'a> {
                             let ka = elem_kind(kt, &self.ctx.nested)?;
                             let va = value_elem_kind(vt, &self.ctx.nested)?;
                             if !self.key_member_ok(kt, kk, ka)
-                                || (va != vk && !self.conforms_to_iface_elem(vt, vk, va))
+                                || (va != vk
+                                    && !self.conforms_to_iface_elem(vt, vk, va)
+                                    && !self.exc_elem_compatible(vt, vk))
                             {
                                 return Err(err(
                                     "dict keys/values must all have the same representation",
@@ -19477,7 +19549,9 @@ impl<'a> FnLower<'a> {
                     return Err(err("add() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem {
+                if value_elem_kind(vt, &self.ctx.nested)? != elem
+                    && !self.exc_elem_compatible(vt, elem)
+                {
                     return Err(err("add() value has the wrong element type"));
                 }
                 let v = self.coerce(v, vt, elem.ty());
@@ -19493,7 +19567,9 @@ impl<'a> FnLower<'a> {
                     return Err(err("contains() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem {
+                if value_elem_kind(vt, &self.ctx.nested)? != elem
+                    && !self.exc_elem_compatible(vt, elem)
+                {
                     return Err(err("contains() value has the wrong element type"));
                 }
                 let v = self.coerce(v, vt, elem.ty());
@@ -22496,7 +22572,10 @@ impl<'a> FnLower<'a> {
                 // A concrete conformer appended to a `list[Iface]` is boxed into
                 // the interface fat pointer (#829); any other representation
                 // mismatch is rejected.
-                if actual != elem && !self.conforms_to_iface_elem(vt, elem, actual) {
+                if actual != elem
+                    && !self.conforms_to_iface_elem(vt, elem, actual)
+                    && !self.exc_elem_compatible(vt, elem)
+                {
                     return Err(err("append() value has the wrong element type"));
                 }
                 let v = self.coerce(v, vt, elem.ty());

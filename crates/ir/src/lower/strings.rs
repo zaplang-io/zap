@@ -128,14 +128,27 @@ impl<'a> FnLower<'a> {
                 // An exception value (#2070): `str(e)` / `print(e)` / an f-string
                 // render its message (Python's `str(exc)`); `repr(e)` renders
                 // `Class('message')`.
-                if let Some(class) = self.exc_view_class(Ty::Struct(sid)) {
+                if self.exc_view_class(Ty::Struct(sid)).is_some() {
                     let msg = self.exc_message(v);
                     if !matches!(mode, RenderMode::Repr) {
                         return Ok(msg);
                     }
                     let quoted = self.render_value(msg, Ty::Ptr, RenderMode::Repr)?;
-                    let short = class.rsplit('.').next().unwrap_or(&class).to_string();
-                    let open = self.strconst(&format!("{short}("));
+                    // The *dynamic* class (#2463): a `ValueError` held as
+                    // `Exception` renders `ValueError('bad')`, as in Python.
+                    let class = self.new_value(Ty::Ptr);
+                    self.emit(Inst::Call {
+                        dest: Some(class),
+                        func: "zap_exception_type_name".to_string(),
+                        args: vec![v],
+                    });
+                    let lparen = self.strconst("(");
+                    let open = self.new_value(Ty::Ptr);
+                    self.emit(Inst::Call {
+                        dest: Some(open),
+                        func: "zap_str_concat".to_string(),
+                        args: vec![class, lparen],
+                    });
                     let close = self.strconst(")");
                     let a = self.new_value(Ty::Ptr);
                     self.emit(Inst::Call {
