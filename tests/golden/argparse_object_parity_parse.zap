@@ -84,6 +84,39 @@ def intermixed():
     print(ns.get_flag("flag"))
 
 
+def option_spellings_and_token_boundaries():
+    auto p = argparse.ArgumentParser(prog="p")
+    p.set_prefix_chars("-+")
+    p.add_argument("-foo")
+    p.add_argument("-a", action="store_true")
+    p.add_argument("++bar")
+    p.add_argument("--pair", "-p", nargs="2")
+    p.add_argument("msg", nargs="?")
+    auto known = p.parse_known_args(["-foo=1", "++ba", "v", "-za", "-azb", "-a b"])
+    assert known[0].get("foo") == "1"
+    assert known[0].get("bar") == "v"
+    assert known[0].get("msg") == "-a b"
+    assert known[0].get_flag("a")
+    assert known[1] == ["-za", "-zb"]
+    assert p.parse_args(["-foo", "1", "-p", "x", "y"]).get_list("pair") == ["x", "y"]
+    assert p.completion_context(["-foo"], "").active_option == "-foo"
+    assert p.completion_context([], "++ba=v").kind == "value"
+    assert p.completion_context(["--pair", "one"], "").active_option == "--pair"
+    for argv in [["--pair=1"], ["-p1", "2"], ["-a=x"], ["-aa="]]:
+        auto caught = False
+        try:
+            p.parse_known_args(argv)
+        except Exception:
+            caught = True
+        assert caught
+    auto q = argparse.ArgumentParser(prog="q")
+    q.add_argument("-1", action="store_true")
+    q.add_argument("value", nargs="?")
+    assert q.parse_args(["-1", "--", "-2"]).get("value") == "-2"
+    assert q.parse_known_args(["-2"])[1] == ["-2"]
+    assert q.completion_context(["-2"], "").invalid
+
+
 def main():
     known_args()
     print("---")
@@ -100,3 +133,4 @@ def main():
     no_add_help()
     print("---")
     intermixed()
+    option_spellings_and_token_boundaries()

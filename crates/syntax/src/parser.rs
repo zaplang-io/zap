@@ -4931,6 +4931,13 @@ struct MutuallyExclusiveGroup:
     def add_argument(self, str name, str alias=\"\", str action=\"store\", str type=\"str\", str default=\"\", bool required=False, list[str] choices=[], str help=\"\", str metavar=\"\", bool hidden=False, str nargs=\"\", str const_value=\"\", str dest=\"\", str version=\"\") -> Argument:
         return self._p._add(name, alias, action, type, default, required, choices, help, metavar, hidden, self._idx, self._title, nargs, const_value, dest, version)
 
+# A resolved member of an option token, e.g. one member of a short cluster.
+struct ArgparseOptionToken:
+    int64 index
+    str spelling
+    str value = \"\"
+    bool attached = False
+
 # The result of `ArgumentParser.completion_context` (#1712): a read-only view of
 # what the cursor word is completing in a partial command line, with no parsing
 # side effects. `kind` is \"option\" (an option name), \"value\" (the value of
@@ -5033,12 +5040,12 @@ struct ArgumentParser:
         # the long spelling if there is one (CPython's rule), else from `name`.
         auto dest = dest_override
         if dest == \"\":
-            auto src = name
-            if name.startswith(\"--\") or not alias.startswith(\"--\"):
-                src = name
-            else:
-                src = alias
-            dest = __argparse_dest(src)
+            dest = name
+            if optional:
+                auto src = name
+                if len(alias) >= 2 and self._prefix_chars.find(alias[1:2]) >= 0 and self._prefix_chars.find(name[1:2]) < 0:
+                    src = alias
+                dest = __argparse_dest(src, self._prefix_chars)
         # B2 (#1713): `required` is only meaningful for optionals.
         if mx >= 0 and (required or (not optional and nargs not in [\"?\", \"*\", \"...\"])):
             raise ValueError(\"argument \" + name + \": mutually exclusive arguments must be optional\")
@@ -5320,44 +5327,10 @@ struct ArgumentParser:
                 opts_allowed = False
                 i = i + 1
             elif opts_allowed and cur._looks_option(tok):
-                auto lead = tok[:1]
-                auto islong = len(tok) >= 2 and tok[1:2] == lead
-                if islong:
-                    auto name = tok
-                    auto eq = tok.find(\"=\")
-                    auto has_inline = eq >= 0
-                    if has_inline:
-                        name = tok[:eq]
-                    auto oi = cur._find_opt(name)
-                    if oi < 0:
-                        auto ab = cur._find_opt_abbrev(name)
-                        if ab >= 0:
-                            oi = ab
-                    if oi < 0:
-                        invalid = True
-                    else:
-                        Argument a = cur._opts[oi]
-                        if not cur._is_zero_arity(a) and not has_inline:
-                            pending_opt = a.name
-                    i = i + 1
-                else:
-                    auto k = 1
-                    while k < len(tok):
-                        auto cname = lead + tok[k:k + 1]
-                        auto coi = cur._find_opt(cname)
-                        if coi < 0:
-                            invalid = True
-                            k = len(tok)
-                        else:
-                            Argument a = cur._opts[coi]
-                            if cur._is_zero_arity(a):
-                                k = k + 1
-                            else:
-                                auto rest = tok[k + 1:]
-                                if len(rest) == 0:
-                                    pending_opt = a.name
-                                k = len(tok)
-                    i = i + 1
+                auto next_i, pending, bad = cur._completion_option(words, i)
+                i = next_i
+                pending_opt = pending
+                invalid = invalid or bad
             else:
                 if cur._has_sub and pos_i >= len(cur._pos):
                     auto si = cur._find_sub(tok)
@@ -5396,17 +5369,13 @@ struct ArgumentParser:
         # An option-shaped cursor word (name completion, or `--opt=valuepart`).
         if opts_allowed and len(prefix) >= 1 and cur._prefix_chars.find(prefix[:1]) >= 0:
             auto eq = prefix.find(\"=\")
-            if eq >= 0 and prefix.startswith(\"--\"):
+            if eq >= 0:
                 auto nm = prefix[:eq]
                 auto vp = prefix[eq + 1:]
                 ctx.kind = \"value\"
                 ctx.active_option = nm
                 ctx.value_prefix = vp
-                auto oi = cur._find_opt(nm)
-                if oi < 0:
-                    auto ab = cur._find_opt_abbrev(nm)
-                    if ab >= 0:
-                        oi = ab
+                auto oi = cur._resolve_option(nm)
                 # Hidden options (#1716) get no choice suggestions, whether
                 # resolved by exact spelling or a unique abbreviation.
                 if oi >= 0 and not cur._opts[oi].hidden:
@@ -5513,22 +5482,90 @@ struct ArgumentParser:
             i = i + 1
         return -1
 
-    # Index of an optional whose long spelling `name` is an UNAMBIGUOUS prefix of
-    # (#1713 G13, `allow_abbrev`): -1 none, -2 ambiguous, else the single match.
-    def _find_opt_abbrev(self, str name) -> int64:
-        if not self._allow_abbrev:
+    # Exact option spellings win over abbreviations and short clusters.
+    def _resolve_option(self, str name) -> int64:
+        auto exact = self._find_opt(name)
+        if exact >= 0:
+            return exact
+        if not self._allow_abbrev or len(name) < 2:
             return -1
-        if not name.startswith(\"--\") or len(name) < 3:
-            return -1
+        auto double_prefix = self._prefix_chars.find(name[1:2]) >= 0
         auto found = -1
+        if not double_prefix:
+            found = self._find_opt(name[:2])
         auto i = 0
         for a in self._opts:
-            if a.name.startswith(name) or (a.alias != \"\" and a.alias.startswith(name)):
-                if found >= 0:
-                    return -2
-                found = i
+            for spelling in [a.name, a.alias]:
+                if spelling.startswith(name):
+                    if found >= 0:
+                        return -2
+                    found = i
             i = i + 1
+        # A short match alone is a cluster, so leave its suffix attached to
+        # the short option for the cluster scanner.
+        if not double_prefix and found == self._find_opt(name[:2]):
+            return -1
         return found
+
+    def _option_parts(self, str token) -> list[ArgparseOptionToken]:
+        list[ArgparseOptionToken] parts = []
+        auto eq = token.find(\"=\")
+        auto spelling = token
+        if eq >= 0:
+            spelling = token[:eq]
+        auto index = self._resolve_option(spelling)
+        if index != -1:
+            auto part = ArgparseOptionToken(index=index, spelling=spelling)
+            if eq >= 0:
+                part.value = token[eq + 1:]
+                part.attached = True
+            parts.append(part)
+            return parts
+        auto lead = token[:1]
+        if self._prefix_chars.find(token[1:2]) >= 0:
+            parts.append(ArgparseOptionToken(index=-1, spelling=token))
+            return parts
+        auto offset = 1
+        while offset < len(token):
+            spelling = lead + token[offset:offset + 1]
+            index = self._find_opt(spelling)
+            if index < 0:
+                parts.append(ArgparseOptionToken(index=-1, spelling=lead + token[offset:]))
+                return parts
+            auto part = ArgparseOptionToken(index=index, spelling=spelling)
+            auto suffix = token[offset + 1:]
+            if suffix.startswith(\"=\"):
+                part.value = suffix[1:]
+                part.attached = True
+            elif suffix != \"\" and not self._is_zero_arity(self._opts[index]):
+                part.value = suffix
+                part.attached = True
+            parts.append(part)
+            if part.attached:
+                return parts
+            offset = offset + 1
+        return parts
+
+    # Consume completed value words without validating their contents.
+    def _completion_option(self, list[str] words, int64 i) -> (int64, str, bool):
+        for part in self._option_parts(words[i]):
+            if part.index < 0:
+                return (i + 1, \"\", True)
+            Argument a = self._opts[part.index]
+            if part.attached:
+                if self._is_zero_arity(a) or __argparse_min_arity(a.nargs) > 1:
+                    return (i + 1, \"\", True)
+            elif not self._is_zero_arity(a):
+                auto end = self._option_values_end(words, i + 1, a)
+                auto got = end - i - 1
+                if got < __argparse_min_arity(a.nargs):
+                    if end == len(words):
+                        return (end, a.name, False)
+                    return (end, \"\", True)
+                if end == len(words) and got == 0:
+                    return (end, a.name, False)
+                return (end, \"\", False)
+        return (i + 1, \"\", False)
 
     # Index of the subcommand selected by `name`, matching primary names and
     # aliases (#1713 G11), or -1.
@@ -5545,21 +5582,24 @@ struct ArgumentParser:
             j = j + 1
         return -1
 
-    # Does this option consume no value token (#1713 G4)?
     def _is_zero_arity(self, Argument a) -> bool:
-        if a.is_flag:
-            return True
-        return a.action == \"store_const\" or a.action == \"append_const\" or a.action == \"count\" or a.action == \"version\"
+        return __argparse_zero_action(a.action)
 
-    # Does `tok` look like an option (a prefix-led token that is not a bare
-    # prefix char and not a negative number, #1713 G5/G13/B1)?
+    # A single prefix is a value. Negative literals are values unless one
+    # negative-number spelling was registered as an option.
     def _looks_option(self, str tok) -> bool:
-        if len(tok) < 2:
-            return False
-        if self._prefix_chars.find(tok[:1]) < 0:
+        if len(tok) < 2 or self._prefix_chars.find(tok[:1]) < 0:
             return False
         if __argparse_is_negnum(tok):
+            for a in self._opts:
+                if __argparse_is_negnum(a.name) or __argparse_is_negnum(a.alias):
+                    return True
             return False
+        if tok.find(\" \") >= 0:
+            auto eq = tok.find(\"=\")
+            if eq >= 0:
+                return self._resolve_option(tok[:eq]) != -1 or self._find_opt(tok[:2]) >= 0
+            return self._find_opt(tok) >= 0 or self._find_opt(tok[:2]) >= 0
         return True
 
     # Reusing the same declaration, even under a different alias, is allowed.
@@ -5609,53 +5649,28 @@ struct ArgumentParser:
         ns._vals[a.dest] = val
         ns._present[a.dest] = True
 
-    # Collect the value(s) for a value-taking option starting at `j`, honoring
-    # `nargs` (#1713 G2); returns the index after the consumed values.
-    def _take_values(self, Namespace ns, list[str] argv, int64 j, Argument a, str name) -> int64:
+    def _option_values_end(self, list[str] argv, int64 start, Argument a) -> int64:
+        auto limit = __argparse_max_arity(a.nargs)
+        auto end = start
+        if a.nargs == \"...\":
+            return len(argv)
+        while end < len(argv) and (limit < 0 or end - start < limit):
+            if argv[end] == \"--\" or self._looks_option(argv[end]):
+                return end
+            end = end + 1
+        return end
+
+    def _take_values(self, Namespace ns, list[str] argv, int64 start, Argument a, str name) -> int64:
+        auto end = self._option_values_end(argv, start, a)
+        if end - start < __argparse_min_arity(a.nargs):
+            raise __argparse_arity_error(a.nargs, name)
         self._begin_values(ns, a)
-        auto n = len(argv)
-        if a.nargs == \"?\":
-            if j < n and not self._looks_option(argv[j]) and argv[j] != \"--\":
-                self._bind_value(ns, a, argv[j])
-                return j + 1
-            # No value supplied: fall back to `const`.
+        if start == end and a.nargs == \"?\":
             ns._vals[a.dest] = a.const_val
             ns._present[a.dest] = True
-            return j
-        elif a.nargs == \"*\" or a.nargs == \"+\":
-            auto got = 0
-            while j < n and not self._looks_option(argv[j]) and argv[j] != \"--\":
-                self._bind_value(ns, a, argv[j])
-                got = got + 1
-                j = j + 1
-            if a.nargs == \"+\" and got == 0:
-                raise \"argument \" + name + \": expected at least one argument\"
-            return j
-        elif a.nargs == \"...\":
-            while j < n:
-                self._bind_value(ns, a, argv[j])
-                j = j + 1
-            return j
-        elif len(a.nargs) > 0 and a.nargs.isdigit():
-            auto need = int(a.nargs)
-            auto c = 0
-            while c < need:
-                if j >= n or self._looks_option(argv[j]) or argv[j] == \"--\":
-                    raise \"argument \" + name + \": expected \" + a.nargs + \" arguments\"
-                self._bind_value(ns, a, argv[j])
-                j = j + 1
-                c = c + 1
-            return j
-        else:
-            if j >= n:
-                raise \"argument \" + name + \": expected one argument\"
-            auto nxt = argv[j]
-            if self._looks_option(nxt) or nxt == \"--\":
-                # A following option-like token does not satisfy a value-taking
-                # option (#1508).
-                raise \"argument \" + name + \": expected one argument\"
-            self._bind_value(ns, a, nxt)
-            return j + 1
+        for value in argv[start:end]:
+            self._bind_value(ns, a, value)
+        return end
 
     # Consume a positional-argument declaration `a` at `i`, honoring `nargs`
     # (#1713 G2); returns the index after the consumed tokens.
@@ -5688,69 +5703,30 @@ struct ArgumentParser:
             self._bind_value(ns, a, argv[i])
             return i + 1
 
-    # Consume one option token (long or short, #1713 G1/G4/G5/G13); returns the
-    # index after it. Unknown options go to `extras` when `known` is set.
+    # Parse and completion share the same decomposition of an option token.
     def _consume_opt(self, Namespace ns, list[str] argv, int64 i, list[int64] mx_seen, list[str] extras, bool known) -> int64:
-        auto tok = argv[i]
-        auto lead = tok[:1]
-        auto islong = len(tok) >= 2 and tok[1:2] == lead
-        if islong:
-            auto name = tok
-            auto inlinev = \"\"
-            auto has_inline = False
-            auto eq = tok.find(\"=\")
-            if eq >= 0:
-                name = tok[:eq]
-                inlinev = tok[eq + 1:]
-                has_inline = True
-            auto oi = self._find_opt(name)
-            if oi < 0:
-                auto ab = self._find_opt_abbrev(name)
-                if ab == -2:
-                    raise \"ambiguous option: \" + name
-                oi = ab
-            if oi < 0:
+        for part in self._option_parts(argv[i]):
+            auto name = part.spelling
+            if part.index == -2:
+                raise \"ambiguous option: \" + name
+            if part.index < 0:
                 if known:
-                    extras.append(tok)
+                    extras.append(name)
                     return i + 1
                 raise \"unrecognized arguments: \" + name
-            Argument a = self._opts[oi]
+            Argument a = self._opts[part.index]
             self._mx_mark(a, name, mx_seen)
             if self._is_zero_arity(a):
-                if has_inline:
-                    raise \"argument \" + name + \": ignored explicit argument '\" + inlinev + \"'\"
+                if part.attached:
+                    raise \"argument \" + name + \": ignored explicit argument \" + repr(part.value)
                 self._bind_zero(ns, a)
-                return i + 1
-            if has_inline:
+            elif part.attached:
+                if __argparse_min_arity(a.nargs) > 1:
+                    raise __argparse_arity_error(a.nargs, name)
                 self._begin_values(ns, a)
-                self._bind_value(ns, a, inlinev)
-                return i + 1
-            return self._take_values(ns, argv, i + 1, a, name)
-        # A short cluster: `-xvf` is `-x -v -f`; `-ovalue`/`-o=value` attaches a
-        # value to the first value-taking option (#1713 G5).
-        auto k = 1
-        while k < len(tok):
-            auto cname = lead + tok[k:k + 1]
-            auto coi = self._find_opt(cname)
-            if coi < 0:
-                if known:
-                    extras.append(cname)
-                    return i + 1
-                raise \"unrecognized arguments: \" + cname
-            Argument a = self._opts[coi]
-            self._mx_mark(a, cname, mx_seen)
-            if self._is_zero_arity(a):
-                self._bind_zero(ns, a)
-                k = k + 1
+                self._bind_value(ns, a, part.value)
             else:
-                auto rest = tok[k + 1:]
-                if len(rest) > 0:
-                    if rest[:1] == \"=\":
-                        rest = rest[1:]
-                    self._begin_values(ns, a)
-                    self._bind_value(ns, a, rest)
-                    return i + 1
-                return self._take_values(ns, argv, i + 1, a, cname)
+                return self._take_values(ns, argv, i + 1, a, name)
         return i + 1
 
     # The core scan: walk argv from `start`, binding optionals, positionals and
@@ -5974,10 +5950,31 @@ def __zlib_decompressobj(int64 wbits, bytes zdict) -> Decompress:
 def __argparse_zero_action(str action) -> bool:
     return action in [\"store_true\", \"store_false\", \"store_const\", \"append_const\", \"count\", \"help\", \"version\"]
 
-# Compute a destination name: strip leading dashes, map \"-\" to \"_\".
-def __argparse_dest(str name) -> str:
+def __argparse_min_arity(str nargs) -> int64:
+    if nargs == \"?\" or nargs == \"*\" or nargs == \"...\":
+        return 0
+    if nargs == \"\" or nargs == \"+\":
+        return 1
+    return int(nargs)
+
+def __argparse_max_arity(str nargs) -> int64:
+    if nargs == \"?\" or nargs == \"\":
+        return 1
+    if nargs == \"+\" or nargs == \"*\" or nargs == \"...\":
+        return -1
+    return int(nargs)
+
+def __argparse_arity_error(str nargs, str name) -> str:
+    if nargs == \"+\":
+        return \"argument \" + name + \": expected at least one argument\"
+    if nargs == \"\":
+        return \"argument \" + name + \": expected one argument\"
+    return \"argument \" + name + \": expected \" + nargs + \" arguments\"
+
+# Compute a destination from the unprefixed spelling.
+def __argparse_dest(str name, str prefix_chars) -> str:
     auto s = name
-    while s.startswith(\"-\"):
+    while len(s) > 0 and prefix_chars.find(s[:1]) >= 0:
         s = s[1:]
     return s.replace(\"-\", \"_\")
 

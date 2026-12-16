@@ -41,3 +41,13 @@ and option spelling conflicts raise `ValueError` at registration. Zap
 supports one optional alias as the second argument or as `alias=`. A third
 positional string binds to `action` and must name a supported action. An
 omitted `const_value` uses the empty string, including for constant actions.
+
+## Option tokens (#1910)
+
+The parser and completion resolve full option spellings before short option
+clusters, including single-prefix long names and custom prefixes. A short
+cluster preserves the unrecognized suffix in a known parse. An attached
+value is one token and cannot satisfy a larger fixed arity. Numeric literals
+beginning with a minus sign are values unless a negative-number option is
+declared. An otherwise unrecognized token containing a space can be used as
+a positional value.
