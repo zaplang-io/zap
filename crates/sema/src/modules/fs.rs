@@ -9,6 +9,18 @@ use crate::{Checker, Ty};
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "fs", check };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // `_rmtree_quiet` / `_unlink_quiet` back the prelude `TempFile` /
+    // `TemporaryDirectory` cleanup and are prelude-only (#2483): outside a
+    // compiler-internal body fall through to `None` ("module 'fs' has no
+    // function '…'"). `_path_parts` / `_purepath_norm` stay callable: the bundled
+    // pure-Zap `pathlib` module (checked as ordinary user code) calls them, and
+    // they are pure `str` -> `str` / `list[str]` functions with no handle.
+    if method.starts_with('_')
+        && !matches!(method, "_path_parts" | "_purepath_norm")
+        && !checker.in_internal_fn
+    {
+        return None;
+    }
     Some(match method {
         // fs.read_file(path, *, encoding, errors, newline) -> str (#2033, #2433):
         // the whole file decoded as text through the shared io decode path —

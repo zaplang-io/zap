@@ -265,6 +265,14 @@ runtime-symbol result table feeds shared call emission for all crypto methods;
 unknown entries fail lowering. Count coercion precedes the shared emitter.
 `tests/golden/crypto_byte_results.zap` checks binary operations and known answers.
 
+Opaque native handles are sema-only types over the lowering facets' existing
+words (#2483): `Ty::NetHandle`, `Ty::TlsHandle` and `Ty::NativeHandle(kind)`
+(`zapc_sema_types::NativeHandleKind`: the zlib, gzip, threading and http
+handles, `Ty::Bytes` in ZIR; the `http.Pool` and `process.PopenHandle`
+addresses, `Ty::I64`). The IR `resolve_ty` maps each source spelling to that
+word. Module facets reject `module._name` outside a prelude body through
+`Checker::in_internal_fn`.
+
 Streaming hash contexts have nominal reference types in ZIR. The portable
 digests (#1933) store their state in a tagged GC-managed atomic allocation.
 The scoped OpenSSL digests (#795) use an atomic wrapper around a C-owned

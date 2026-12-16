@@ -329,6 +329,12 @@ fn expect_split(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
 const URL_PARTS: &str = "UrlParts";
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The underscore-prefixed entry points are the `_lower` / `_ui_*` helpers behind the prelude `ParseResult` accessors (#2483). Outside a
+    // compiler-internal (prelude-origin) body fall through to `None`, so the
+    // registry reports "module 'url' has no function '…'".
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     Some(match method {
         // Byte-level percent encoder keeping `/`: str -> str.
         "quote_path" => {

@@ -1012,6 +1012,20 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   lookup with no record returns `[]`, as under #992). `except OSError` and
   `except Exception` still catch every connection error.
 
+### Opaque native handles (#2483, decisions/stdlib/2483-opaque-native-handles.md)
+
+- **An http response, request or streaming reply is an opaque handle**
+  (`http.Response` / `http.Request` / `http.ResponseWriter`), read through the
+  `http.status(resp)` / `http.method(req)` / … free functions rather than
+  CPython's `HTTPResponse` / `BaseHTTPRequestHandler` attributes and methods. Each
+  function takes exactly its kind; a `bytes` value or another kind is a compile
+  error. A connection argument is a `net.Socket` or `tls.Conn`.
+- **The handles inside `zlib.Compress` / `Decompress`, `GzipFile`,
+  `process.Popen`, `threading.Thread` and `http.Client` are opaque** and cannot
+  be read, replaced with data or built by hand. Module-private names
+  (`zlib._…`, `gzip._…`, `process._…`, `http._…`, `threading._…`, `sync._…`, …)
+  are not callable from user code; CPython's public `os._exit` is.
+
 ### `tls` — Python parity (epic #2031, decisions/stdlib/2013..2017,2009,2010,2012,2014,2015,2019,2020,2022,2024,2026,2406)
 
 - **Contexts, listeners and connections are distinct opaque types** `tls.Context`

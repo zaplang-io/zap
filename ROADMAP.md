@@ -116,6 +116,10 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   ([#1805](decisions/stdlib/1805-typed-io-handles.md),
   [#1811](decisions/stdlib/1811-stream-interfaces.md)) and `StringIO` /
   `BytesIO` ([#1809](decisions/stdlib/1809-stringio-bytesio.md)).
+- **Opaque native handles** (#2483) — the zlib, gzip, process, http and
+  threading handles are distinct opaque types, and module `_*` internals are
+  prelude-only
+  ([#2483](decisions/stdlib/2483-opaque-native-handles.md)).
 - **Standard library bisect parity** — bounded searches, key projections,
   ordered tuple and enum elements, and direct searches over indexable
   sequences ([#1867](decisions/stdlib/1867-bisect-parity.md)).

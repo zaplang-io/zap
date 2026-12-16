@@ -6456,6 +6456,13 @@ impl Checker {
                 other if zapc_sema_types::IoHandleKind::from_spelling(other).is_some() => {
                     Ty::IoHandle(zapc_sema_types::IoHandleKind::from_spelling(other).unwrap())
                 }
+                // The opaque native module handles (#2483): `http.Response`,
+                // `zlib.CompressHandle`, `gzip.Codec`, `threading.ThreadHandle`, …
+                other if zapc_sema_types::NativeHandleKind::from_spelling(other).is_some() => {
+                    Ty::NativeHandle(
+                        zapc_sema_types::NativeHandleKind::from_spelling(other).unwrap(),
+                    )
+                }
                 "pyobject" => Ty::Py,
                 // The universal `Any` type (#1724, ADR
                 // `decisions/lang/1724-any-type.md`). A reserved builtin type name
@@ -10941,6 +10948,15 @@ impl Checker {
                         );
                         Ty::Unknown
                     }
+                    // A native module handle (#2483) is not a byte buffer either.
+                    Ty::NativeHandle(kind) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!("a {} handle cannot be indexed", kind.spelling()),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
                     ref ty if modules::sync::is_handle(self, ty) => {
                         self.error(ErrorCode::ZAP4024, "a sync handle cannot be indexed", *span);
                         Ty::Unknown
@@ -11025,6 +11041,15 @@ impl Checker {
                         self.error(
                             ErrorCode::ZAP4024,
                             "a tls handle cannot be sliced".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
+                    // A native module handle (#2483) is not a byte buffer either.
+                    Ty::NativeHandle(kind) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!("a {} handle cannot be sliced", kind.spelling()),
                             *span,
                         );
                         Ty::Unknown
@@ -13033,6 +13058,8 @@ impl Checker {
             Ty::TlsHandle(_) => true,
             // An `io` handle (#1805) likewise.
             Ty::IoHandle(_) => true,
+            // A native module handle (#2483) likewise.
+            Ty::NativeHandle(_) => true,
             _ if modules::random::is_random_instance(t) => true,
             _ if Self::is_optional_ty(t) => true,
             // An exception value (#2070) is the runtime exception object.
@@ -15333,8 +15360,13 @@ impl Checker {
                                 ),
                                 expr_span(&a.value),
                             );
-                        } else if matches!(t, Ty::NetHandle(_) | Ty::TlsHandle(_) | Ty::IoHandle(_))
-                        {
+                        } else if matches!(
+                            t,
+                            Ty::NetHandle(_)
+                                | Ty::TlsHandle(_)
+                                | Ty::IoHandle(_)
+                                | Ty::NativeHandle(_)
+                        ) {
                             // A `net` socket handle (#1977) or a `tls` handle
                             // (#2013) has no textual form: printing it previously
                             // rendered the raw `ZapSock` / `ZapTls` bytes as if
@@ -15697,8 +15729,13 @@ impl Checker {
                         // handle as `bytes` and returned the raw struct byte
                         // length. `len` is otherwise permissive (any value ->
                         // int64), so reject the handles explicitly.
-                        if matches!(at, Ty::NetHandle(_) | Ty::TlsHandle(_) | Ty::IoHandle(_))
-                            || modules::sync::is_handle(self, &at)
+                        if matches!(
+                            at,
+                            Ty::NetHandle(_)
+                                | Ty::TlsHandle(_)
+                                | Ty::IoHandle(_)
+                                | Ty::NativeHandle(_)
+                        ) || modules::sync::is_handle(self, &at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,

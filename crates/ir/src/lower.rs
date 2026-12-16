@@ -3429,6 +3429,18 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             // The `io` handles (#1805) are the same single GC pointer word.
             "io.Reader" | "io.WriterHandle" | "io.FileHandle" | "io.StdHandle"
             | "io.StringBuffer" | "io.BytesBuffer" => Ok(Ty::Bytes),
+            // The native module handles (#2483) are the same single GC pointer
+            // word the zlib / gzip / threading / http facets emit.
+            "zlib.CompressHandle"
+            | "zlib.DecompressHandle"
+            | "gzip.Codec"
+            | "threading.ThreadHandle"
+            | "http.Response"
+            | "http.Request"
+            | "http.ResponseWriter" => Ok(Ty::Bytes),
+            // The non-GC pool / subprocess handles (#2483) are `malloc` addresses
+            // carried as an int64 word, as the http / process facets emit them.
+            "http.Pool" | "process.PopenHandle" => Ok(Ty::I64),
             "range" => Ok(Ty::Range),
             // A borrowed `strview` (#1082) lowers to a by-value tuple
             // `(backing: str, byte_off: int64, byte_len: int64)`. Reusing the

@@ -16,6 +16,7 @@ use zapc_syntax::span::Span;
 use super::zlib::{check_decompress, expect_data, expect_int};
 use super::ModuleCheck;
 use crate::{expr_span, Checker, Ty};
+use zapc_sema_types::NativeHandleKind;
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "gzip",
@@ -54,7 +55,38 @@ fn non_none(args: &[Arg], index: usize) -> Option<&Arg> {
         .filter(|arg| !matches!(arg.value, Expr::None(_)))
 }
 
+/// The streaming codec handle behind the prelude `GzipFile` (#2483): a distinct
+/// opaque type, never `bytes`.
+const CODEC: Ty = Ty::NativeHandle(NativeHandleKind::GzipCodec);
+
+/// Infer every argument of an internal codec call; the first (when the call
+/// takes the codec) must be a `gzip.Codec`, never a forged `bytes` (#2483).
+fn check_codec_call(checker: &mut Checker, method: &str, args: &[Arg]) {
+    for (i, a) in args.iter().enumerate() {
+        let t = checker.infer(&a.value);
+        if i == 0 && method != "_codec_new" && t != CODEC && !matches!(t, Ty::Unknown) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "gzip.{method}() expects a gzip.Codec, found {}",
+                    t.display()
+                ),
+                expr_span(&a.value),
+            );
+        }
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The `_codec_*` primitives drive the prelude `GzipFile` over a raw codec
+    // handle (#2483). Outside a compiler-internal (prelude-origin) body fall
+    // through to `None`: "module 'gzip' has no function '…'".
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
+    if method.starts_with("_codec_") {
+        check_codec_call(checker, method, args);
+    }
     match method {
         // gzip.compress(data, level?) -> bytes (RFC 1952, CRC32 trailer).
         "compress" => {
@@ -156,7 +188,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Named("GzipFile".into(), vec![]))
         }
-        "_codec_new" | "_codec_read" | "_codec_write" | "_codec_member_name" => Some(Ty::Bytes),
+        "_codec_new" => Some(CODEC),
+        "_codec_read" | "_codec_write" | "_codec_member_name" => Some(Ty::Bytes),
         "_codec_done" | "_codec_needs_input" => Some(Ty::Bool),
         "_codec_mtime" => Some(Ty::Int64),
         "_codec_close" | "_codec_feed" | "_codec_rewind" => Some(Ty::Unit),

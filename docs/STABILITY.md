@@ -850,7 +850,10 @@ local source address and a low-level connection API are a tracked follow-up. The
 bare `http.get`/`post`/`request` verbs are unchanged (one-shot, unpooled; a
 custom TLS context is a `Client` property). `http.body_bytes(resp)` /
 `http.req_body_bytes(req)` return bodies as `bytes` with a byte-accurate `len()`
-beside the `str` accessors (#2001). Cookie **primitives**
+beside the `str` accessors (#2001). Since #2483 the response, request and
+streaming-writer handles are the opaque types `http.Response`, `http.Request`
+and `http.ResponseWriter` (not `bytes`), and a connection argument is a
+`net.Socket` or `tls.Conn`. Cookie **primitives**
 (#989, D-0231) add **`http.headers(resp) -> list[(str, str)]`** (enumerate every
 response header in order, duplicates preserved — the client twin of
 `http.req_headers`, so multiple `Set-Cookie` lines are visible) and
