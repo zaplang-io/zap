@@ -1,0 +1,104 @@
+name: Set up the pinned MSYS2 UCRT64 toolchain
+description: >-
+  Installs the MinGW-w64 UCRT64 toolchain (gcc/g++, Boehm GC, pcre2, zlib,
+  bzip2, xz, openssl) at the exact versions and sha256 hashes listed in
+  msys2-ucrt64.lock, offline with `pacman -U`. Nothing resolves from the msys2
+  mirror at job time. See README.md in this directory (zaplang-io/zap#2497).
+
+runs:
+  using: composite
+  steps:
+    # The pinned package files are cached under a key derived from the lock
+    # file, so a lock bump starts a fresh cache and an unchanged lock never
+    # touches the mirror (the I#2305 mirror-flake mitigation).
+    - name: Restore pinned MSYS2 package files
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ runner.temp }}/msys2-pinned-pkgs
+        key: msys2-ucrt64-pinned-${{ hashFiles('.github/actions/setup-windows-toolchain/msys2-ucrt64.lock') }}
+
+    # Reuse the runner image's preinstalled MSYS2 (`release: false`) instead of
+    # downloading a base distribution: that fetch intermittently 504s from the
+    # upstream mirror (I#2305). No `update`, no `install`, no setup-msys2 package
+    # cache: every UCRT64 package comes from the lock in the next step. The
+    # action itself is pinned to a commit (v2.34.0).
+    - name: Set up MSYS2 (runner image, no packages)
+      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+      with:
+        msystem: UCRT64
+        release: false
+        update: false
+        cache: false
+
+    - name: Fetch, verify and install the pinned UCRT64 packages
+      shell: msys2 {0}
+      env:
+        LOCK: ${{ github.action_path }}/msys2-ucrt64.lock
+        PKG_DIR: ${{ runner.temp }}/msys2-pinned-pkgs
+        WORK_DIR: ${{ runner.temp }}/msys2-pinned-work
+      run: |
+        set -euo pipefail
+        lock=$(cygpath -u "$LOCK")
+        pkgs=$(cygpath -u "$PKG_DIR")
+        work=$(cygpath -u "$WORK_DIR")
+        mkdir -p "$pkgs" "$work"
+
+        # `sha256sum -c` lines, comments and blank lines dropped.
+        grep -Ev '^[[:space:]]*(#|$)' "$lock" > "$work/pinned.sha256"
+        test -s "$work/pinned.sha256"
+
+        # Fetch every file that is not already cached with the right hash. The
+        # hash, not the host, is the trust anchor, so falling back to the msys2
+        # mirror redirector is safe.
+        cd "$pkgs"
+        while read -r sum file; do
+          if [ -f "$file" ] && printf '%s  %s\n' "$sum" "$file" | sha256sum -c --status; then
+            continue
+          fi
+          rm -f "$file" "$file.part"
+          fetched=
+          for base in https://repo.msys2.org/mingw/ucrt64 https://mirror.msys2.org/mingw/ucrt64; do
+            if curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+                 -o "$file.part" "$base/$file"; then
+              mv "$file.part" "$file"
+              fetched=1
+              break
+            fi
+          done
+          if [ -z "$fetched" ]; then
+            echo "::error::could not download pinned package $file"
+            exit 1
+          fi
+        done < "$work/pinned.sha256"
+
+        # Every file, cached or fresh, must match the lock exactly.
+        sha256sum -c "$work/pinned.sha256"
+
+        # Install OFFLINE: a pacman.conf with the [options] block only (no
+        # repositories), so a dependency missing from the lock is a hard
+        # "unable to satisfy dependency" error, never a silent fetch of the
+        # mirror's latest version.
+        awk '/^\[/{keep=($0=="[options]")} keep' /etc/pacman.conf > "$work/pacman-offline.conf"
+        mapfile -t files < <(awk '{print $2}' "$work/pinned.sha256")
+        pacman --config "$work/pacman-offline.conf" -U --noconfirm --needed --overwrite '*' "${files[@]}"
+
+        # The UCRT64 prefix must hold exactly the locked name-version pairs:
+        # nothing missing, nothing extra, nothing at another version.
+        sed -E 's/-any\.pkg\.tar\.zst$//' <(awk '{print $2}' "$work/pinned.sha256") \
+          | sort > "$work/expected.txt"
+        pacman -Q | awk '$1 ~ /^mingw-w64-ucrt-x86_64-/ {print $1 "-" $2}' \
+          | sed 's/:/~/' | sort > "$work/installed.txt"
+        # (`comm`, not `diff`: the runner image's MSYS2 base has no diffutils.)
+        comm -3 "$work/expected.txt" "$work/installed.txt" > "$work/drift.txt"
+        if [ -s "$work/drift.txt" ]; then
+          echo "::error::UCRT64 packages differ from msys2-ucrt64.lock"
+          echo "Locked only (left column) / installed only (indented):"
+          cat "$work/drift.txt"
+          exit 1
+        fi
+        # Every installed package's dependencies are satisfied.
+        pacman -Dk
+
+        echo "Pinned UCRT64 toolchain ($(wc -l < "$work/expected.txt") packages):"
+        cat "$work/installed.txt"
+        gcc --version | head -n1
