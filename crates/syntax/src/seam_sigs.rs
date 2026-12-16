@@ -1481,10 +1481,12 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("tls", "recv", &["conn", "n"]),
     ("tls", "send", &["conn", "data"]),
     // ---- argparse (ticket #101): global singleton parser; `default` trailing ----
-    // The object-model constructor (#997, D-0238): both arguments optional, so
-    // each carries a SeamDefault::Str("") below for keyword-with-a-hole calls
-    // (e.g. `ArgumentParser(description="x")` fills `prog`).
-    ("argparse", "ArgumentParser", &["prog", "description"]),
+    // Interior defaults let callers pass description or usage without prog.
+    (
+        "argparse",
+        "ArgumentParser",
+        &["prog", "description", "usage"],
+    ),
     ("argparse", "set_prog", &["prog"]),
     ("argparse", "set_description", &["description"]),
     ("argparse", "add_flag", &["name"]),
@@ -1934,9 +1936,7 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("logging", "critical", "exc_info", SeamDefault::Bool(false)),
     ("logging", "log", "exc_info", SeamDefault::Bool(false)),
     ("logging", "exception", "exc_info", SeamDefault::Bool(true)),
-    // `argparse.ArgumentParser(prog="", description="")` (#997, D-0238): both
-    // optional, so `prog` must default when a caller supplies only
-    // `description=` by keyword (`description` is trailing, filled in lowering).
+    // The ArgumentParser constructor has three optional string arguments.
     ("argparse", "ArgumentParser", "prog", SeamDefault::Str("")),
     (
         "argparse",

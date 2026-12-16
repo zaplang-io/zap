@@ -1,4 +1,12 @@
-# #1907 — ArgumentParser Python parity
+---
+title: ArgumentParser Python parity
+status: Proposed
+issue: 1907
+date: 2026-12-16
+domain: stdlib
+---
+
+# ArgumentParser Python parity
 
 ## Defaults and repeated options (#1912)
 
@@ -17,14 +25,18 @@ occurrence. Python retains the individual occurrences as nested lists.
 `type="bool"` accepts case-insensitive `true` and `false`. Use
 `get_bool(name)` or `get_bool_list(name)` to read the result. Other strings
 raise a parse error. Python's `type=bool` tests string truthiness, so even
-`"false"` is true there. A default used during parsing is checked against
-the same type and choices as an argv value.
+`"false"` is true there. A string default used during parsing is checked
+against its declared type. Defaults for positional `?` and `*` also
+undergo choice validation. Zap normalizes its string-form typed defaults and
+choices before checking membership. Option defaults can be outside the
+option's choices.
 
 Numeric arities and declaration defaults keep the string spelling
 (`nargs="2"`, `default="3"`), and list defaults use the scalar seed
 described above. Use `has(name)` before calling a numeric getter on an
 optional argument with no default. Typed scalar getters retain their return
-types.
+types. For list payloads outside the boolean, integer, and float getters,
+read the raw strings with `get_list` and apply the desired conversion.
 
 ## Mutually exclusive groups (#1913)
 
@@ -41,6 +53,8 @@ and option spelling conflicts raise `ValueError` at registration. Zap
 supports one optional alias as the second argument or as `alias=`. A third
 positional string binds to `action` and must name a supported action. An
 omitted `const_value` uses the empty string, including for constant actions.
+Unsupported keywords on an action raise `TypeError`. A value-taking action
+accepts `const_value` with `nargs="?"`.
 
 ## Option tokens (#1910)
 
@@ -66,15 +80,17 @@ to exit.
 Each contiguous run of positional words matches the largest possible prefix
 of remaining declarations. Variable arities leave room for the minimum
 arity of later declarations in that run. A subparser occupies the position
-where it was declared, and the child receives its argv suffix with room for
-required positionals that follow the subparser. Completion uses the same
-positional widths. The `--` separator lets option-shaped words participate
-in a positional run.
+where it was declared. Its child receives the longest argv segment that
+leaves room for later parent positionals. The parent resumes with those
+positionals and any remaining options. Completion uses the same boundary
+and positional widths. The `--` separator lets option-shaped words
+participate in a positional run.
 
 ## Remainder and intermixed parses (#1909)
 
 Once a positional `nargs="..."` starts, it captures the rest of argv,
-including option-shaped tokens. `parse_intermixed_args` and
+including option-shaped tokens. An option with that arity collects values
+through the last token before `--`. `parse_intermixed_args` and
 `parse_known_intermixed_args` collect positional words across option tokens
 before allocating their arities. The known form returns unknown tokens in
 their input order. Both intermixed forms reject subparsers and positional
@@ -96,7 +112,9 @@ An unspecified program name is the basename of `sys.argv[0]` (or `zap`
 when the process supplied no arguments). Option metavars default to uppercase
 destinations. Explicit metavars and choice sets keep their spelling.
 Mutually exclusive groups appear as `[a | b]` when optional and `(a | b)`
-when required. Suppressed members are omitted.
+when required. Zap groups visible members together even when they mix
+options and positionals. CPython can render a non-contiguous group as
+separate arguments. Suppressed members are omitted.
 
 ## Help body (#1919)
 
@@ -114,12 +132,31 @@ Messages identify the argument, invalid value, choices, ambiguity candidates,
 missing required declarations, or conflicting group member as applicable.
 Applications can call `parser.error(message)` to raise the same type.
 The parser has no process-exiting `exit` method. Applications own exit status.
+The compiler and native runtime reserve built-in exception ID 57 for
+`argparse.ArgumentError`.
+
+## Default argv and remaining declaration options (#1921)
+
+`parse_args()` and `parse_known_args()` use `sys.argv()[1:]`. An explicit
+list, including `[]`, takes precedence. The intermixed forms use the same
+default. `action=argparse.BooleanOptionalAction` selects Zap's string-tagged
+action, which creates a `--no-` counterpart for each long option spelling.
+`argparse.SUPPRESS` hides an argument when used as `help`, and leaves an
+absent destination unset when used as `default`.
+`ArgumentParser(usage=)` and `set_usage(text)` override the synopsis and
+support `%(prog)s`. `print_help(file=)` and `print_usage(file=)` accept the
+existing `sys` writer streams and default to stdout. An open `File` can
+write the result of `format_help()` or `format_usage()`. An argument
+declared with `deprecated=True` warns on stderr when supplied.
 
 ## Parser configuration and inheritance (#1914)
 
 `inherit(parent)` copies declarations, remaps exclusive-group indices, and
 inherits defaults, help sections, and subparser configuration. The child
-still configures automatic help and formatter settings independently.
+shares the subparser registry, including commands registered on the parent
+after inheritance. Each parser owns its automatic help and formatter
+settings. CPython can report a help spelling conflict when both parsers
+enable automatic help.
 Conflict handler `"resolve"` removes only the conflicting option spelling,
 leaving any other alias active. With `"error"`, a conflict raises at
 registration. Argument-file expansion reads one argument per line,

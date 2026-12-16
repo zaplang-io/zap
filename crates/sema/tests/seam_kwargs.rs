@@ -2958,7 +2958,7 @@ fn argparse_parser_ctor_unknown_keyword_rejected() {
 #[test]
 fn argparse_parser_ctor_too_many_args_rejected() {
     assert_code(
-        &prog("    auto p = argparse.ArgumentParser(\"a\", \"b\", \"c\")\n"),
+        &prog("    auto p = argparse.ArgumentParser(\"a\", \"b\", \"c\", \"d\")\n"),
         "ZAP4025",
     );
 }
@@ -3079,6 +3079,43 @@ fn argparse_error_constructs_and_catches_a_value_error() {
     ));
     assert_code(
         &prog("    auto p = argparse.ArgumentParser()\n    p.error(detail=\"invalid\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_extended_surface_binds_keyword_arguments() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser(usage=\"%(prog)s [options]\")\n    \
+         p.add_argument(\"--old\", deprecated=True, help=argparse.SUPPRESS)\n    \
+         p.add_argument(\"--flag\", action=argparse.BooleanOptionalAction)\n    \
+         p.parse_args(argv=[])\n    p.parse_known_args()\n    \
+         p.set_usage(text=\"CUSTOM\")\n    p.print_help(file=sys.stderr)\n    \
+         p.print_usage(file=sys.stdout())\n",
+    ));
+    assert_code(
+        &prog("    auto p = argparse.ArgumentParser(usage=7)\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto p = argparse.ArgumentParser()\n    p.print_help(stream=sys.stderr)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_argument_group_methods_bind_deprecated() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    auto g = p.add_argument_group(\"input\")\n    \
+         g.add_argument(\"file\", deprecated=True)\n    \
+         auto mx = g.add_mutually_exclusive_group()\n    \
+         mx.add_argument(\"--old\", deprecated=True, action=\"store_true\")\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    \
+             p.add_mutually_exclusive_group().add_argument(\"--old\", deprecate=True)\n",
+        ),
         "ZAP4023",
     );
 }

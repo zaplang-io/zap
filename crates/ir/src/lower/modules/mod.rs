@@ -146,6 +146,7 @@ pub(super) struct ModuleConst {
 /// The registered modules that expose compile-time constants (ticket #98). Keep
 /// in step with `zapc_sema::modules::CONST_MODULES`.
 pub(super) const CONST_MODULES: &[ModuleConst] = &[
+    argparse::MODULE_CONST,
     decimal::MODULE_CONST,
     math::MODULE_CONST,
     time::MODULE_CONST,

@@ -1200,6 +1200,32 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   Nonzero results from `process.check_run` raise `RuntimeError`. `IOError`
   maps to `OSError` through Python interop.
 
+### Command-line parsing (`argparse`, #1907)
+
+`ArgumentParser` reads the process argument tail when argv is omitted.
+The default program name is the basename of `argv[0]`.
+`Namespace` exposes typed getters and a separate `has(name)` check for argv
+presence. Zap uses string action and type tags, including the
+`argparse.BooleanOptionalAction` constant. `type="bool"` accepts
+case-insensitive `true` and `false`; the Python converter uses string truthiness.
+Numeric arities are spelled with strings and list defaults use a single
+string seed. Multi-value append results are flat lists.
+An explicit `default=""` is a supplied string. It is invalid for boolean
+flags and for an absent integer argument, and gives a list-valued
+destination a single empty string. Omit `default` for the implied value.
+An omitted option's default is type-checked. Positional `?` and `*`
+defaults also undergo choice validation.
+
+Help and version actions return flags, and parse failures raise
+`argparse.ArgumentError`. Application code controls printing and process exit.
+The two-space help layout has no terminal-width wrapping. Zap renders mixed
+positional and option members together in an exclusive-group synopsis.
+When a parser inherits another parser's arguments, each parser owns its
+automatic help. Use
+`print_help(file=sys.stderr)` or `print_usage(file=sys.stderr)` to direct
+output to stderr. The old flat `argparse` functions are a compatibility
+surface. [ArgumentParser parity decisions](../decisions/stdlib/1907-argparse-parity.md)
+
 ### Process arguments (`sys.argv`, #1893)
 
 `zap run [file] [options] -- args...` forwards every argument after the first

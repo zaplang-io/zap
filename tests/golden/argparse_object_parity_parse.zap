@@ -92,10 +92,10 @@ def option_spellings_and_token_boundaries():
     p.add_argument("++bar")
     p.add_argument("--pair", "-p", nargs="2")
     p.add_argument("msg", nargs="?")
-    auto known = p.parse_known_args(["-foo=1", "++ba", "v", "-za", "-azb", "-a b"])
+    auto known = p.parse_known_args(["-foo=1", "++ba", "v", "-za", "-azb", "-z b"])
     assert known[0].get("foo") == "1"
     assert known[0].get("bar") == "v"
-    assert known[0].get("msg") == "-a b"
+    assert known[0].get("msg") == "-z b"
     assert known[0].get_flag("a")
     assert known[1] == ["-za", "-zb"]
     assert p.parse_args(["-foo", "1", "-p", "x", "y"]).get_list("pair") == ["x", "y"]
@@ -115,6 +115,9 @@ def option_spellings_and_token_boundaries():
     assert q.parse_args(["-1", "--", "-2"]).get("value") == "-2"
     assert q.parse_known_args(["-2"])[1] == ["-2"]
     assert q.completion_context(["-2"], "").invalid
+    auto numbers = argparse.ArgumentParser(prog="numbers")
+    numbers.add_argument("amount", type="int")
+    assert numbers.completion_context([], "-2").active_dest == "amount"
 
 
 def terminal_actions():
@@ -189,6 +192,31 @@ def positional_allocation():
     assert t.completion_context(["go"], "").command_path == ["go"]
 
 
+def parent_positionals_after_subcommand():
+    auto p = argparse.ArgumentParser(prog="p")
+    p.add_argument("--x", action="store_true")
+    auto go = p.add_subparsers(dest="cmd").add_parser("go")
+    go.add_argument("--child")
+    p.add_argument("tail")
+    auto direct = p.parse_args(["go", "t", "--x"])
+    assert direct.get_flag("x")
+    assert direct.get("cmd") == "go"
+    assert direct.get("tail") == "t"
+    auto with_child = p.parse_args(["go", "--child", "c", "t", "--x"])
+    assert with_child.get("child") == "c"
+    assert with_child.get("tail") == "t"
+    auto forwarded = p.parse_known_args(["go", "--x", "t"])
+    assert not forwarded[0].get_flag("x")
+    assert forwarded[0].get("tail") == "t"
+    assert forwarded[1] == ["--x"]
+    assert p.completion_context(["go"], "").active_dest == "tail"
+    assert p.completion_context(["go", "--child"], "").active_option == "--child"
+    auto after = p.completion_context(["go", "t"], "--x")
+    assert after.command_path == ["go"]
+    assert after.candidates == ["--x"]
+    assert not p.completion_context(["go", "--child", "c", "t", "--x"], "").invalid
+
+
 def remainder_and_intermixed():
     auto p = argparse.ArgumentParser(prog="run")
     p.add_argument("--rm", action="store_true")
@@ -200,6 +228,12 @@ def remainder_and_intermixed():
     assert p.parse_args(["--rm", "img"]).get_flag("rm")
     assert p.parse_args(["img", "--", "-x"]).get_list("rest") == ["-x"]
     assert p.completion_context(["img", "--rm"], "").active_dest == "rest"
+    auto option = argparse.ArgumentParser(prog="option")
+    option.add_argument("--rest", nargs="...")
+    option.add_argument("pos")
+    auto option_ns = option.parse_args(["--rest", "a", "--unknown", "--", "b"])
+    assert option_ns.get_list("rest") == ["a", "--unknown"]
+    assert option_ns.get("pos") == "b"
     auto q = argparse.ArgumentParser(prog="q")
     q.add_argument("--foo")
     q.add_argument("cmd")
@@ -213,7 +247,9 @@ def remainder_and_intermixed():
     r.add_argument("--name")
     r.add_argument("first")
     r.add_argument("rest", nargs="*")
-    auto result = r.parse_known_intermixed_args(["one", "two", "--bad", "--name", "n", "three", "--", "--four"])
+    auto result = r.parse_known_intermixed_args(
+        ["one", "two", "--bad", "--name", "n", "three", "--", "--four"],
+    )
     assert result[0].get("first") == "one"
     assert result[0].get_list("rest") == ["two", "three", "--four"]
     assert result[1] == ["--bad"]
@@ -253,4 +289,5 @@ def main():
     option_spellings_and_token_boundaries()
     terminal_actions()
     positional_allocation()
+    parent_positionals_after_subcommand()
     remainder_and_intermixed()

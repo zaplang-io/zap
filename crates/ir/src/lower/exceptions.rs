@@ -505,8 +505,15 @@ mod tests {
     /// the hierarchy table fails here.
     #[test]
     fn every_builtin_exception_id_is_in_the_hierarchy_table() {
-        for n in BUILTIN_EXCEPTION_NAMES {
-            assert!(exception_type_id_name(n).is_some(), "{n} has no id");
+        let mut names_by_id = std::collections::BTreeMap::new();
+        for &name in BUILTIN_EXCEPTION_NAMES {
+            let id = exception_type_id_name(name).unwrap_or_else(|| panic!("{name} has no id"));
+            let previous = names_by_id.insert(id, name);
+            assert!(
+                previous.is_none(),
+                "{name} and {} both use exception id {id}",
+                previous.unwrap_or_default()
+            );
         }
         let probe = [
             "UnicodeDecodeError",
@@ -522,10 +529,7 @@ mod tests {
             );
         }
         for id in 1..1024 {
-            let known = BUILTIN_EXCEPTION_NAMES
-                .iter()
-                .any(|n| exception_type_id_name(n) == Some(id));
-            if !known {
+            if !names_by_id.contains_key(&id) {
                 assert!(
                     builtin_exception_parent_id(id).is_none(),
                     "id {id} has a parent but no name"

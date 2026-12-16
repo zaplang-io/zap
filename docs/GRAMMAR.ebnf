@@ -933,6 +933,12 @@ member_name   ::= IDENT | KEYWORD ;
                      though `close` is a keyword (#1782). `KEYWORD` is any single
                      reserved word; the member name is its spelling. *)
 call_expr     ::= postfix "(" [ arg_list ] ")" ;
+                  (* argparse (#1907) uses ordinary calls and attribute access.
+                     ArgumentParser accepts prog, description and usage.
+                     Parser methods use normal keyword binding for argv,
+                     file and deprecated. SUPPRESS and BooleanOptionalAction
+                     are module constants. ArgumentError is a qualified
+                     exception name in ordinary raise and except productions. *)
                   (* Hex codecs (#1932) use ordinary calls. The optional sep
                      and bytes_per_sep parameters of hex.encode and crypto.hex
                      can be positional or named. bytes_per_sep requires a sep

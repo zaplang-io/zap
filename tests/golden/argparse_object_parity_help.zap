@@ -22,7 +22,13 @@ def child_configuration():
     base.add_argument("--quiet", action="store_true")
     auto q = argparse.ArgumentParser(prog="q")
     auto subs = q.add_subparsers(prog="custom", metavar="CMD")
-    auto one = subs.add_parser("one", add_help=False, description="child", epilog="end", parents=[base])
+    auto one = subs.add_parser(
+        "one",
+        add_help=False,
+        description="child",
+        epilog="end",
+        parents=[base],
+    )
     assert one.format_usage() == "usage: custom one [--quiet]"
     assert "child" in one.format_help()
     assert "end" in one.format_help()
@@ -58,6 +64,21 @@ def help_content():
     q.add_argument("x")
     q.add_argument("--hidden", hidden=True)
     assert q.format_help() == "usage: q x\n\npositional arguments:\n  x"
+    auto flag_defaults = argparse.ArgumentParser(prog="defaults")
+    flag_defaults.add_argument("--on", action="store_true", help="on: %(default)s")
+    flag_defaults.add_argument("--off", action="store_false", help="off: %(default)s")
+    flag_defaults.add_argument("-v", action="count", help="level: %(default)s")
+    flag_defaults.add_argument(
+        "--count",
+        action="count",
+        default="2",
+        help="count: %(default)s",
+    )
+    auto default_help = flag_defaults.format_help()
+    assert "on: False" in default_help
+    assert "off: True" in default_help
+    assert "level: None" in default_help
+    assert "count: 2" in default_help
 
 
 def main():

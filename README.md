@@ -183,6 +183,13 @@ Arguments after `--` are available through `sys.argv`. Under `zap run`,
 the first entry is the source path. See the [system module notes](docs/PYTHON_DIFFERENCES.md#process-arguments-sysargv-1893)
 for compiler metadata, standard streams, and exit behavior.
 
+`argparse.ArgumentParser` supports typed values, aliases, exclusive groups,
+and subcommands. Call `parse_args()` to read the process arguments or pass
+a list to parse a different command line. Catch `argparse.ArgumentError`
+to handle invalid input. Help and version actions set flags in the returned
+namespace so the caller can decide what to print.
+[ArgumentParser behavior and compatibility](decisions/stdlib/1907-argparse-parity.md)
+
 `zap fmt --check` checks formatting without changing files. On x86_64,
 `zap build`/`zap run` compile the bundled C runtime at `-O2` by default (the
 optimized "release" build); `--debug` compiles it at `-O0` instead for a faster
