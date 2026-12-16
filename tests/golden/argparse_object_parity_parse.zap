@@ -189,6 +189,51 @@ def positional_allocation():
     assert t.completion_context(["go"], "").command_path == ["go"]
 
 
+def remainder_and_intermixed():
+    auto p = argparse.ArgumentParser(prog="run")
+    p.add_argument("--rm", action="store_true")
+    p.add_argument("image")
+    p.add_argument("rest", nargs="...")
+    auto run = p.parse_args(["img", "--rm", "x", "--unknown"])
+    assert run.get_list("rest") == ["--rm", "x", "--unknown"]
+    assert not run.get_flag("rm")
+    assert p.parse_args(["--rm", "img"]).get_flag("rm")
+    assert p.parse_args(["img", "--", "-x"]).get_list("rest") == ["-x"]
+    assert p.completion_context(["img", "--rm"], "").active_dest == "rest"
+    auto q = argparse.ArgumentParser(prog="q")
+    q.add_argument("--foo")
+    q.add_argument("cmd")
+    q.add_argument("inputs", nargs="+")
+    q.add_argument("outputs", nargs="*")
+    auto mixed = q.parse_intermixed_args(["a", "b", "--foo", "x", "c", "d"])
+    assert mixed.get("cmd") == "a"
+    assert mixed.get("foo") == "x"
+    assert mixed.get_list("inputs") == ["b", "c", "d"]
+    auto r = argparse.ArgumentParser(prog="r")
+    r.add_argument("--name")
+    r.add_argument("first")
+    r.add_argument("rest", nargs="*")
+    auto result = r.parse_known_intermixed_args(["one", "two", "--bad", "--name", "n", "three", "--", "--four"])
+    assert result[0].get("first") == "one"
+    assert result[0].get_list("rest") == ["two", "three", "--four"]
+    assert result[1] == ["--bad"]
+    for argv in [[], ["--foo"]]:
+        auto caught = False
+        try:
+            q.parse_intermixed_args(argv)
+        except Exception:
+            caught = True
+        assert caught
+    auto z = argparse.ArgumentParser(prog="z")
+    z.add_subparsers().add_parser("go")
+    auto caught = False
+    try:
+        z.parse_known_intermixed_args(["go"])
+    except Exception:
+        caught = True
+    assert caught
+
+
 def main():
     known_args()
     print("---")
@@ -208,3 +253,4 @@ def main():
     option_spellings_and_token_boundaries()
     terminal_actions()
     positional_allocation()
+    remainder_and_intermixed()

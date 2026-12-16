@@ -3041,6 +3041,21 @@ fn argparse_nested_exclusive_group_accepts_required_keyword() {
     );
 }
 
+#[test]
+fn argparse_known_intermixed_args_binds_argv() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    p.add_argument(\"rest\", nargs=\"*\")\n    \
+         auto result = p.parse_known_intermixed_args(argv=[\"item\"])\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    \
+             p.parse_known_intermixed_args(args=[\"item\"])\n",
+        ),
+        "ZAP4023",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // xml — DOM parse / serialize / construct.
 // ---------------------------------------------------------------------------

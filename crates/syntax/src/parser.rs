@@ -5273,33 +5273,35 @@ struct ArgumentParser:
                 return a.default_raw
         return \"\"
 
-    # Parse `argv` (WITHOUT the program name) and return the populated Namespace.
-    # Unknown tokens raise, as CPython's `parse_args`.
+    # Parse argv without the program name. Unknown tokens raise in strict mode.
     def parse_args(self, list[str] argv) -> Namespace:
-        Namespace ns = Namespace()
-        self._fill_defaults(ns)
-        list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, False)
-        if len(extras) > 0 and not ns._help and not ns._version:
-            raise \"unrecognized arguments: \" + extras[0]
-        return ns
+        auto ns, extras = self.parse_known_args(argv)
+        return self._require_known(ns, extras)
 
-    # Parse `argv`, returning the Namespace and the list of unrecognized tokens
-    # instead of raising on them (#1713 G3; CPython's `parse_known_args`).
     def parse_known_args(self, list[str] argv) -> (Namespace, list[str]):
         Namespace ns = Namespace()
         self._fill_defaults(ns)
         list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, False)
+        self._parse_into(ns, argv, extras)
         return (ns, extras)
 
-    # Parse `argv` with positionals and optionals freely interleaved (#1713 G18;
-    # CPython's `parse_intermixed_args`). Unknown tokens raise.
+    # Intermixed parsing permits variable positionals to span option tokens.
     def parse_intermixed_args(self, list[str] argv) -> Namespace:
+        auto ns, extras = self.parse_known_intermixed_args(argv)
+        return self._require_known(ns, extras)
+
+    def parse_known_intermixed_args(self, list[str] argv) -> (Namespace, list[str]):
+        if self._has_sub:
+            raise ValueError(\"parse_intermixed_args: subparsers are unsupported\")
+        for a in self._pos:
+            if a.nargs == \"...\":
+                raise ValueError(\"parse_intermixed_args: positional arg with nargs=...\")
         Namespace ns = Namespace()
         self._fill_defaults(ns)
-        list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, True)
+        auto extras = self._parse_intermixed(ns, argv)
+        return (ns, extras)
+
+    def _require_known(self, Namespace ns, list[str] extras) -> Namespace:
         if len(extras) > 0 and not ns._help and not ns._version:
             raise \"unrecognized arguments: \" + extras[0]
         return ns
@@ -5352,8 +5354,15 @@ struct ArgumentParser:
                 auto widths = cur._positional_widths(pos_i, available)
                 auto used = 0
                 auto entered_child = False
+                auto pending_positional = False
                 for width in widths:
+                    if cur._is_remainder_slot(pos_i):
+                        used = len(indices)
+                        end = n
+                        literal = True
+                        break
                     if used + width > len(indices):
+                        pending_positional = True
                         break
                     if cur._is_sub_slot(pos_i):
                         auto word_index = indices[used]
@@ -5375,7 +5384,7 @@ struct ArgumentParser:
                     used = used + width
                     pos_i = pos_i + 1
                 if not entered_child:
-                    if used < len(indices) and not (end == len(words) and len(widths) > 0):
+                    if used < len(indices) and not pending_positional:
                         invalid = True
                     opts_allowed = not literal
                     i = end
@@ -5733,6 +5742,9 @@ struct ArgumentParser:
     def _is_sub_slot(self, int64 slot) -> bool:
         return self._has_sub and slot == self._sub_index
 
+    def _is_remainder_slot(self, int64 slot) -> bool:
+        return slot < self._slot_count() and not self._is_sub_slot(slot) and self._positional_at(slot).nargs == \"...\"
+
     def _positional_at(self, int64 slot) -> Argument:
         if self._has_sub and slot > self._sub_index:
             return self._pos[slot - 1]
@@ -5827,27 +5839,54 @@ struct ArgumentParser:
                 return self._take_values(ns, argv, i + 1, a, name)
         return i + 1
 
-    # Bind a positional run at a time, interleaved with individual options.
-    def _parse_into(self, Namespace ns, list[str] argv, int64 start, list[str] extras, bool intermixed):
-        list[int64] mx_seen = []
+    def _exclusive_state(self) -> list[int64]:
+        list[int64] seen = []
         for required in self._mx_required:
-            mx_seen.append(-1)
+            seen.append(-1)
+        return seen
+
+    def _bind_positionals(self, Namespace ns, Argument a, list[str] argv, list[int64] indices, list[int64] mx_seen):
+        if len(indices) > 0:
+            self._mx_mark(a, a.name, mx_seen)
+            self._begin_values(ns, a)
+            for index in indices:
+                self._bind_value(ns, a, argv[index])
+
+    # Bind a positional run at a time, interleaved with individual options.
+    def _parse_into(self, Namespace ns, list[str] argv, list[str] extras):
+        auto mx_seen = self._exclusive_state()
         auto pos_i = 0
-        auto i = start
+        auto i = 0
         auto stop = len(argv)
         auto literal = False
         while i < stop and not ns._help and not ns._version:
             auto token = argv[i]
-            if not literal and token == \"--\":
+            if not literal and token == \"--\" and not self._is_remainder_slot(pos_i):
                 literal = True
                 i = i + 1
-            elif not literal and self._looks_option(token):
+            elif not literal and token != \"--\" and self._looks_option(token):
                 i = self._consume_opt(ns, argv, i, mx_seen, extras)
             else:
                 auto indices, end, next_literal = self._positional_run(argv, i, stop, literal)
                 auto consumed = 0
                 auto selected = False
                 for width in self._positional_widths(pos_i, len(indices)):
+                    if self._is_remainder_slot(pos_i):
+                        Argument rest = self._positional_at(pos_i)
+                        auto from_index = i
+                        if consumed > 0:
+                            from_index = indices[consumed - 1] + 1
+                            if from_index < stop and not literal and argv[from_index] == \"--\":
+                                from_index = from_index + 1
+                        if from_index < stop:
+                            self._mx_mark(rest, rest.name, mx_seen)
+                            self._begin_values(ns, rest)
+                            for value in argv[from_index:]:
+                                self._bind_value(ns, rest, value)
+                        consumed = len(indices)
+                        end = stop
+                        pos_i = pos_i + 1
+                        break
                     if width == 0 and consumed == len(indices) and end < stop:
                         break
                     if self._is_sub_slot(pos_i):
@@ -5861,17 +5900,13 @@ struct ArgumentParser:
                         ArgumentParser child = self._sub_parsers[child_index]
                         auto child_end = self._subparser_end(argv, command_index + 1, stop)
                         child._fill_defaults(ns)
-                        child._parse_into(ns, argv[command_index + 1:child_end], 0, extras, intermixed)
+                        child._parse_into(ns, argv[command_index + 1:child_end], extras)
                         i = child_end
                         pos_i = pos_i + 1
                         selected = True
                         break
                     Argument a = self._positional_at(pos_i)
-                    if width > 0:
-                        self._mx_mark(a, a.name, mx_seen)
-                        self._begin_values(ns, a)
-                        for index in indices[consumed:consumed + width]:
-                            self._bind_value(ns, a, argv[index])
+                    self._bind_positionals(ns, a, argv, indices[consumed:consumed + width], mx_seen)
                     consumed = consumed + width
                     pos_i = pos_i + 1
                 if not selected:
@@ -5882,6 +5917,51 @@ struct ArgumentParser:
         if not ns._help and not ns._version:
             self._check_required(ns, pos_i, mx_seen)
             self._validate_defaults(ns)
+
+    # Keep the original indices of unknown options and leftover positionals
+    # so parse_known_intermixed_args returns both in argv order.
+    def _parse_intermixed(self, Namespace ns, list[str] argv) -> list[str]:
+        auto mx_seen = self._exclusive_state()
+        list[str] extras = []
+        list[int64] unknown = []
+        list[int64] indices = []
+        auto literal = False
+        auto i = 0
+        while i < len(argv) and not ns._help and not ns._version:
+            auto token = argv[i]
+            if not literal and token == \"--\":
+                literal = True
+                i = i + 1
+            elif not literal and self._looks_option(token):
+                auto extra_count = len(extras)
+                auto next_i = self._consume_opt(ns, argv, i, mx_seen, extras)
+                if len(extras) > extra_count:
+                    unknown.append(i)
+                i = next_i
+            else:
+                indices.append(i)
+                i = i + 1
+        if ns._help or ns._version:
+            return extras
+        auto slot = 0
+        auto consumed = 0
+        for width in self._positional_widths(0, len(indices)):
+            Argument a = self._positional_at(slot)
+            self._bind_positionals(ns, a, argv, indices[consumed:consumed + width], mx_seen)
+            consumed = consumed + width
+            slot = slot + 1
+        self._check_required(ns, slot, mx_seen)
+        self._validate_defaults(ns)
+        list[str] merged = []
+        auto oi = 0
+        for index in indices[consumed:]:
+            while oi < len(unknown) and unknown[oi] < index:
+                merged.append(extras[oi])
+                oi = oi + 1
+            merged.append(argv[index])
+        for token in extras[oi:]:
+            merged.append(token)
+        return merged
 
     def _validate_defaults(self, Namespace ns):
         dict[str, bool] checked = {}

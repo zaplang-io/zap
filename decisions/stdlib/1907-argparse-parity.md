@@ -70,3 +70,12 @@ where it was declared, and the child receives its argv suffix with room for
 required positionals that follow the subparser. Completion uses the same
 positional widths. The `--` separator lets option-shaped words participate
 in a positional run.
+
+## Remainder and intermixed parses (#1909)
+
+Once a positional `nargs="..."` starts, it captures the rest of argv,
+including option-shaped tokens. `parse_intermixed_args` and
+`parse_known_intermixed_args` collect positional words across option tokens
+before allocating their arities. The known form returns unknown tokens in
+their input order. Both intermixed forms reject subparsers and positional
+remainders.
