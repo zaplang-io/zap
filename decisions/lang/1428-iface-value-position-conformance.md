@@ -113,6 +113,12 @@ representation. The variant is consumed only by sema and (via `to_ast_type`) by
 monomorphization; codegen never sees a sema `Ty`, so there is no codegen match
 churn.
 
+> **Amended by #2484** ([2484-generic-interface-value-instances](2484-generic-interface-value-instances.md)):
+> the one erased fat pointer per interface name could not call a method typed
+> by the interface's type parameter (`Sink[int64] s; s.put(1)`). Monomorphization
+> now emits each concrete instantiation used as a value type (`Sink$int64`), so
+> lowering resolves `Sink[int64]` to that instance's own dispatch table.
+
 ## Scope
 
 - Value-position conformance passes the instantiation's type arguments to

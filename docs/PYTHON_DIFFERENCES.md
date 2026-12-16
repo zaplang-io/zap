@@ -191,6 +191,7 @@ Zap → note*.
 | Transparent type alias | `type Row = tuple[int, str]` | `type Row = (int64, str)` | Same PEP 695 `type X = …` spelling and the generic form `type Pair[T] = (T, T)` (D-0105); the alias is transparent (same identity, not nominal). Union aliases await anonymous unions (#607). |
 | Fixed tuple type | `tuple[str, int]` | `tuple[str, int64]` or `(str, int64)` | Two or more arguments are the fixed tuple, as in Python (#2477); `zap fmt` prints `(str, int64)`. **Differs:** one argument, `tuple[int]`, is the *variadic* tuple in Zap (#1461), not a 1-tuple; Python's `tuple[int, ...]` is accepted as the same type. |
 | Generic class instance | `Box[int]` | `Box[int64]` | Invariant in its arguments, as a type checker treats a generic class: `Box[int64]` is not a `Box[str]` or a `Box[int32]`, and `b.get()` is typed `int64` (#2476). A bare `Box` annotation (or a bare `Box(v=1)` constructor) is a wildcard, like Python's implicit `Box[Any]`. |
+| Generic protocol value | `s: Sink[int] = IntSink()` | `Sink[int64] s = IntSink()` | A generic interface used as a value type is checked and dispatched per instantiation, so `s.put(1)` passes an `int64` (#2484). Sema does not yet accept a generic struct instance (`Box[str]`) or a generic supertype's arguments as conforming (#2495). |
 
 ### Imports and modules
 
@@ -778,9 +779,19 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   or str member; a struct member's message is `<key>`, as for a missing `dict`
   key. `pop()` on an empty set raises `KeyError('pop from an empty set')`.
 - Which member `pop()` returns is unspecified, as is set iteration order (#1066).
-- The operator forms `a | b`, `a & b`, `a - b`, `a ^ b` and their augmented
-  assignments are not supported yet (#2487); use the named methods. The comparisons
-  `<=`, `<`, `>=`, `>` and `==` work.
+- The operators `a | b`, `a & b`, `a - b`, `a ^ b` and their augmented
+  assignments `|=` `&=` `-=` `^=` work as in Python (#2487,
+  decisions/lang/2487-set-operators.md): both operands must be sets of the
+  same element type (a list operand is a compile error, ZAP4014, where Python
+  raises `TypeError`), and the in-place forms mutate the left set. The
+  comparisons `<=`, `<`, `>=`, `>` and `==` work.
+- A set display may mix `None` and values where `set[Optional[T]]` is
+  expected (`{None, 1}`, #2486), as with a list display; a bare value probe
+  (`1 in s`) finds the `Some(1)` member.
+- `sorted(iterable)` and `sum(iterable)` take any iterable, as in Python
+  (#2485). `min` / `max` / `any` / `all` / `enumerate` / `zip` / `map` /
+  `filter` / `str.join` still take a list (#2492): write `min(sorted(s))` or
+  `min(list(s))`.
 
 ### `net` UDP sockets (#991, decisions/stdlib/991-udp-sockets.md)
 

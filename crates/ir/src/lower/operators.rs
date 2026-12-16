@@ -1378,6 +1378,22 @@ impl<'a> FnLower<'a> {
             return self.set_cmp(op, r, relem, l, lt);
         }
 
+        // Python's set operators (#2487): `| & - ^` over two sets of the same
+        // element kind build a fresh set (sema rejects any other operand).
+        if matches!(op, BitOr | BitAnd | Sub | BitXor) {
+            if let (Ty::Set(le), Ty::Set(re)) = (lt, rt) {
+                if le != re {
+                    return Err(err(format!(
+                        "set operator needs two sets of the same element type, found {} and {}",
+                        self.render_ty(&lt),
+                        self.render_ty(&rt)
+                    )));
+                }
+                let out = self.set_binop(op, l, r, le, false)?;
+                return Ok((out, lt));
+            }
+        }
+
         // Structural `oset` equality (#1328): order-SENSITIVE sequence equality
         // (its insertion order is observable and is why `oset` is distinct from
         // `set`), rather than pointer identity.
@@ -1969,6 +1985,7 @@ impl<'a> FnLower<'a> {
             let Ty::Set(elem) = rt else {
                 return Err(err("'in' is only supported with a set on the right"));
             };
+            let (l, lt) = self.lift_optional_member(l, lt, elem);
             if !self.key_member_ok(lt, elem, elem_kind(lt, &self.ctx.nested)?) {
                 return Err(err("'in' element has the wrong type for this set"));
             }

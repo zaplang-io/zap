@@ -12413,7 +12413,13 @@ impl<'a> FnLower<'a> {
                     Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
                         self.tuple_to_iter_list(lst, sid)?
                     }
-                    _ => return Err(err("sorted() expects a list, tuple, or bytes value")),
+                    // Any other iterable (#2485) — a `set`/`oset`, a `dict` (its
+                    // keys), a variadic tuple, a `range`, a `str` (its chars), a
+                    // generator or a user `__iter__` type — is collected into a
+                    // fresh list exactly as `list(iterable)` does, then sorted. A
+                    // container whose element kind is static keeps that kind even
+                    // when it is empty (no first element fixes it).
+                    other => self.collect_iterable_to_list(lst, other)?,
                 };
                 let (plan, reverse) = self.prepare_sort(copy, elem, "sorted", &rest)?;
                 self.emit_sort(copy, plan, reverse);
@@ -16859,7 +16865,17 @@ impl<'a> FnLower<'a> {
                     self.iterate(value, |s, v, t| add(s, v, t))?;
                 }
                 _ => {
-                    let (v, t) = self.expr(el)?;
+                    // A declared `Optional[T]` member (#2486): lower each element
+                    // against that context, exactly like a list display element,
+                    // so a bare `None` becomes the tagged none and a bare `T` is
+                    // wrapped in `Some` before it is hashed and stored.
+                    let opt_ctx = expected
+                        .map(|k| k.ty())
+                        .filter(|t| optional_layout(self.ctx, *t).is_some());
+                    let (v, t) = match opt_ctx {
+                        Some(ot) => self.expr_collection_context(el, ot)?,
+                        None => self.expr(el)?,
+                    };
                     add(self, v, t)?;
                 }
             }
@@ -17116,6 +17132,34 @@ impl<'a> FnLower<'a> {
         ty: Ty,
     ) -> Result<(Value, Ty), LowerError> {
         self.collect_list(|lowerer, push| lowerer.iterate_value(value, ty, push))
+    }
+
+    /// Collect an already-evaluated iterable into a fresh `list` and return it
+    /// with its element kind (#2485): `sorted(x)` / `sum(x)` over a `set`, an
+    /// `oset`, a `dict` (its keys), a variadic tuple, a `range`, a `str`, a
+    /// generator or a user `__iter__` type. A container whose element kind is
+    /// static keeps that kind even when it is empty (no first element fixes
+    /// it), so `sorted(set[str]())` is a `list[str]`.
+    pub(super) fn collect_iterable_to_list(
+        &mut self,
+        value: Value,
+        ty: Ty,
+    ) -> Result<(Value, Elem), LowerError> {
+        let static_elem = match ty {
+            Ty::Set(e) | Ty::OSet(e) | Ty::VarTuple(e) | Ty::Dict(e, _) => {
+                Some(list_elem_kind(e.ty(), &self.ctx.nested)?)
+            }
+            _ => None,
+        };
+        let (list, lty) = self.lower_list_from_iterable_value(value, ty)?;
+        let Ty::List(mut elem) = lty else {
+            return Err(err("could not collect the iterable into a list"));
+        };
+        if let Some(se) = static_elem {
+            elem = se;
+            self.func.value_types[list as usize] = Ty::List(se);
+        }
+        Ok((list, elem))
     }
 
     fn collect_list(
@@ -22039,6 +22083,21 @@ impl<'a> FnLower<'a> {
                     return Ok((cur, ty));
                 }
                 _ => {}
+            }
+        }
+        // `s |= t`, `&=`, `-=`, `^=` mutate the set IN PLACE (#2487, CPython's
+        // `set.__ior__` family): every alias of `s` sees the change, and the
+        // store-back rebinds the same object.
+        if let (Ty::Set(le), Ty::Set(re)) = (ty, rt) {
+            if matches!(
+                op,
+                AstBin::BitOr | AstBin::BitAnd | AstBin::Sub | AstBin::BitXor
+            ) {
+                if le != re {
+                    return Err(err("set operator needs two sets of the same element type"));
+                }
+                let out = self.set_binop(op, cur, rhs, le, true)?;
+                return Ok((out, ty));
             }
         }
         match (ty, inplace_op_dunder(op)) {
