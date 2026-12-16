@@ -699,6 +699,13 @@ records exact arithmetic, ordering, rounding, and the typed exception behavior.
   `ArithmeticError`. Migrate any existing `ValueError` handler that relied on
   catching a zero denominator or divisor. Malformed literals raise `ValueError`.
 
+### JSON values (#1812)
+
+Decoded values have a fixed `JsonValue` type. Accessors return the
+requested Zap type or raise `TypeError`. Object keys and string
+characters iterate as `JsonValue.Str`. `str(value)` produces compact
+JSON with sorted keys. See the [DOM operations decision](../decisions/stdlib/1812-json-dom-operations.md).
+
 ### JSON streams and input encoding (#1813)
 
 `json.load(fp, *, parse_float="float")` reads from the current position to

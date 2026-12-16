@@ -1473,7 +1473,8 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "StatisticsError"
         | "statistics.StatisticsError"
         | "argparse.ArgumentError"
-        | "JSONDecodeError" | "json.JSONDecodeError"
+        | "JSONDecodeError"
+        | "json.JSONDecodeError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation"
         | "io.UnsupportedOperation" => "ValueError",
@@ -9539,9 +9540,15 @@ impl Checker {
                     self.push_scope();
                     if let Some(b) = &ex.binding {
                         let bound_ty = match &ex.ty {
-                            Some(Type::Named { name, .. }) if !ex.is_star &&
-                                matches!(name.as_str(), "JSONDecodeError" | "json.JSONDecodeError") =>
-                                Ty::Named(name.clone()),
+                            Some(Type::Named { name, .. })
+                                if !ex.is_star
+                                    && matches!(
+                                        name.as_str(),
+                                        "JSONDecodeError" | "json.JSONDecodeError"
+                                    ) =>
+                            {
+                                Ty::Named(name.clone())
+                            }
                             _ => Ty::Unknown,
                         };
                         self.declare(b, bound_ty, ex.span);
@@ -10844,6 +10851,16 @@ impl Checker {
                     }
                 }
                 let index_ty = self.infer(index);
+                if self.is_json_value(&b) {
+                    if !assignable(&index_ty, &Ty::Str) && !assignable(&index_ty, &Ty::Int64) {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "JsonValue indexing expects str or int64",
+                            *span,
+                        );
+                    }
+                    return b;
+                }
                 // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
                 if self.struct_info(&b).is_some() {
                     return self.op_result(&b, "__getitem__", "Index", "[]", *span);
@@ -11205,7 +11222,8 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
-                if matches!(&b, Ty::Named(class) if matches!(class.as_str(), "JSONDecodeError" | "json.JSONDecodeError")) {
+                if matches!(&b, Ty::Named(class) if matches!(class.as_str(), "JSONDecodeError" | "json.JSONDecodeError"))
+                {
                     match name.as_str() {
                         "msg" | "doc" => return Ty::Str,
                         "pos" | "lineno" | "colno" => return Ty::Int64,
@@ -11990,6 +12008,7 @@ impl Checker {
             Ty::Iface(n, args) if n == "Iterator" || n == "Iterable" => {
                 Some(args.first().cloned().unwrap_or(Ty::Unknown))
             }
+            Ty::Named(_, _) if self.is_json_value(it) => Some(it.clone()),
             Ty::Named(_, _) => {
                 let info = self.struct_info(it)?;
                 let iter_ty = if let Some(sig) = info.methods.get("__iter__") {
@@ -12027,6 +12046,9 @@ impl Checker {
             Ty::Iface(n, _) if n == "Iterator" => return Some(x.clone()),
             Ty::Iface(n, args) if n == "Iterable" => {
                 return Some(Ty::Iface("Iterator".to_string(), args.clone()))
+            }
+            Ty::Named(_, _) if self.is_json_value(x) => {
+                return Some(Ty::Named("JsonValueIterator".to_string(), vec![]))
             }
             Ty::Named(_, _) => {
                 let ret = self.struct_info(x).and_then(|info| {
@@ -12325,6 +12347,14 @@ impl Checker {
         }
     }
 
+    fn is_json_value(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Named(name) if name == "JsonValue")
+            && self
+                .enums
+                .get("JsonValue")
+                .is_some_and(|info| info.methods.contains_key("as_object"))
+    }
+
     fn is_decimal(&self, ty: &Ty) -> bool {
         matches!(ty, Ty::Named(name, _) if name == "Decimal")
             && self.struct_info(ty).is_some_and(|s| s.is_prelude)
@@ -12360,6 +12390,19 @@ impl Checker {
             }
         }
         use BinOp::*;
+        if op == In && self.is_json_value(r) {
+            if !self.is_json_value(l) && !assignable(l, &Ty::Str) {
+                self.error(
+                    ErrorCode::ZAP4024,
+                    "JsonValue membership expects str or JsonValue",
+                    span,
+                );
+            }
+            return Some(Ty::Bool);
+        }
+        if matches!(op, Eq | Ne) && self.is_json_value(l) && self.is_json_value(r) {
+            return Some(Ty::Bool);
+        }
         // `x in a` dispatches on the container (right operand). A struct that
         // defines `__contains__` uses it; otherwise, if the container is iterable
         // (D-0048), membership falls back to iterating and comparing. Only a
@@ -13139,12 +13182,24 @@ impl Checker {
     fn check_builtin_exception_constructor(&mut self, name: &str, args: &[Arg], span: Span) {
         if matches!(name, "JSONDecodeError" | "json.JSONDecodeError") {
             if args.len() != 3 || args.iter().any(|arg| arg.name.is_some()) {
-                self.error(ErrorCode::ZAP4025, format!("{name}() takes three positional arguments"), span);
+                self.error(
+                    ErrorCode::ZAP4025,
+                    format!("{name}() takes three positional arguments"),
+                    span,
+                );
             }
             for (arg, expected) in args.iter().zip([Ty::Str, Ty::Str, Ty::Int64]) {
                 let actual = self.infer(&arg.value);
                 if !assignable(&actual, &expected) {
-                    self.error(ErrorCode::ZAP4024, format!("{name}() expected {}, found {}", expected.display(), actual.display()), expr_span(&arg.value));
+                    self.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "{name}() expected {}, found {}",
+                            expected.display(),
+                            actual.display()
+                        ),
+                        expr_span(&arg.value),
+                    );
                 }
             }
             return;

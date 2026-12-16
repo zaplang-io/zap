@@ -21601,6 +21601,14 @@ impl<'a> FnLower<'a> {
             Ty::Struct(sid) => {
                 // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
                 let (iv, it) = self.expr(index)?;
+                if it == Ty::Ptr
+                    && self.ctx.ids.get("JsonValue") == Some(&sid)
+                    && self.sigs.contains_key("__json_index_key")
+                {
+                    let out = self.new_value(bty);
+                    self.throwing_call(Some(out), "__json_index_key", vec![bv, iv]);
+                    return Ok((out, bty));
+                }
                 self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])
             }
             // `bytes` indexing (I#337): `b[i]` yields the byte at byte index `i`

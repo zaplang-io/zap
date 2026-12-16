@@ -3037,6 +3037,260 @@ enum JsonValue:
     Object(dict[str, JsonValue] fields)
     Decimal(Decimal d)
 
+
+    def get(self, str key, JsonValue default = JsonValue.Null) -> JsonValue:
+        match self:
+            case JsonValue.Object(fields):
+                if key in fields:
+                    return fields[key]
+                return default
+            case _:
+                raise TypeError(\"JsonValue.get requires an object\")
+
+    def at(self, int64 index) -> JsonValue:
+        match self:
+            case JsonValue.Array(items):
+                return items[index]
+            case JsonValue.Str(text):
+                return JsonValue.Str(str(text[index]))
+            case _:
+                raise TypeError(\"JSON integer indexing requires an array or string\")
+
+    def __getitem__(self, int64 index) -> JsonValue:
+        return self.at(index)
+
+    def as_null(self):
+        match self:
+            case JsonValue.Null:
+                return
+            case _:
+                raise TypeError(\"expected JsonValue.Null\")
+
+    def as_bool(self) -> bool:
+        match self:
+            case JsonValue.Bool(b):
+                return b
+            case _:
+                raise TypeError(\"expected JsonValue.Bool\")
+
+    def as_int(self) -> bigint:
+        match self:
+            case JsonValue.Int(i):
+                return i
+            case _:
+                raise TypeError(\"expected JsonValue.Int\")
+
+    def as_float(self) -> float64:
+        match self:
+            case JsonValue.Float(f):
+                return f
+            case JsonValue.Int(i):
+                return float64(i)
+            case _:
+                raise TypeError(\"expected JsonValue.Float or JsonValue.Int\")
+
+    def as_str(self) -> str:
+        match self:
+            case JsonValue.Str(text):
+                return text
+            case _:
+                raise TypeError(\"expected JsonValue.Str\")
+
+    def as_array(self) -> list[JsonValue]:
+        match self:
+            case JsonValue.Array(items):
+                return items
+            case _:
+                raise TypeError(\"expected JsonValue.Array\")
+
+    def as_object(self) -> dict[str, JsonValue]:
+        match self:
+            case JsonValue.Object(fields):
+                return fields
+            case _:
+                raise TypeError(\"expected JsonValue.Object\")
+
+    def as_decimal(self) -> Decimal:
+        match self:
+            case JsonValue.Decimal(d):
+                return d
+            case _:
+                raise TypeError(\"expected JsonValue.Decimal\")
+
+    def __len__(self) -> int64:
+        match self:
+            case JsonValue.Array(items):
+                return len(items)
+            case JsonValue.Object(fields):
+                return len(fields)
+            case JsonValue.Str(text):
+                return len(text)
+            case _:
+                raise TypeError(\"JSON length requires an array, object, or string\")
+
+    def __iter__(self) -> JsonValueIterator:
+        list[JsonValue] values = []
+        match self:
+            case JsonValue.Array(items):
+                return JsonValueIterator(items, 0)
+            case JsonValue.Object(fields):
+                for key in fields:
+                    values.append(JsonValue.Str(key))
+            case JsonValue.Str(text):
+                for ch in text:
+                    values.append(JsonValue.Str(str(ch)))
+            case _:
+                raise TypeError(\"JSON iteration requires an array, object, or string\")
+        return JsonValueIterator(values, 0)
+
+    def __contains__(self, JsonValue needle) -> bool:
+        match self:
+            case JsonValue.Array(items):
+                for item in items:
+                    if item == needle:
+                        return True
+                return False
+            case JsonValue.Object(fields):
+                return needle.as_str() in fields
+            case JsonValue.Str(text):
+                return needle.as_str() in text
+            case _:
+                raise TypeError(\"JSON membership requires an array, object, or string\")
+
+    def __eq__(self, JsonValue other) -> bool:
+        list[(int64, int64)] path = []
+        return __json_equal(self, other, path)
+
+    def __str__(self) -> str:
+        return __json_dumps_fmt(self, False, \"\", \",\", \":\", True, False)
+
+struct JsonValueIterator:
+    list[JsonValue] _items
+    int64 _index
+
+    def __iter__(self) -> JsonValueIterator:
+        return self
+
+    def __next__(self) -> (JsonValue, bool):
+        if self._index >= len(self._items):
+            return (JsonValue.Null, False)
+        auto item = self._items[self._index]
+        self._index += 1
+        return (item, True)
+
+def __json_index_key(JsonValue value, str key) -> JsonValue:
+    return value.as_object()[key]
+
+def __json_contains_text(JsonValue value, str key) -> bool:
+    return value.__contains__(JsonValue.Str(key))
+
+def __json_equal_float(float64 f, JsonValue other) -> bool:
+    match other:
+        case JsonValue.Float(g):
+            return f == g
+        case JsonValue.Int(i):
+            return math.isfinite(f) and f == math.trunc(f) and bigint(f) == i
+        case JsonValue.Bool(b):
+            return f == (1.0 if b else 0.0)
+        case JsonValue.Decimal(d):
+            if d.is_nan() or math.isnan(f):
+                return False
+            if not d.is_finite() or not math.isfinite(f):
+                return not d.is_finite() and math.isinf(f) and d.is_signed() == math.signbit(f)
+            if f == 0.0:
+                return d.is_zero()
+            # Expand the bounded binary64 exponent, even when d carries a
+            # much larger decimal exponent. Decimal comparison first checks
+            # each adjusted exponent and never scales the input coefficient.
+            auto mantissa, exponent = math.frexp(f)
+            bigint coefficient = bigint(math.ldexp(mantissa, 53))
+            int64 shift = exponent - 53
+            if shift >= 0:
+                return d == __decimal_from_int(coefficient * __frac_pow2(shift))
+            return d == Decimal(coeff=coefficient * bigint(5) ** bigint(-shift), exp=shift)
+        case _:
+            return False
+
+def __json_equal_int(bigint i, JsonValue other) -> bool:
+    match other:
+        case JsonValue.Int(j):
+            return i == j
+        case JsonValue.Bool(b):
+            return i == bigint(1 if b else 0)
+        case JsonValue.Float(f):
+            return __json_equal_float(f, JsonValue.Int(i))
+        case JsonValue.Decimal(d):
+            return d == __decimal_from_int(i)
+        case _:
+            return False
+
+def __json_equal(JsonValue a, JsonValue b, list[(int64, int64)] path) -> bool:
+    match a:
+        case JsonValue.Null:
+            match b:
+                case JsonValue.Null:
+                    return True
+                case _:
+                    return False
+        case JsonValue.Bool(x):
+            return __json_equal_int(bigint(1 if x else 0), b)
+        case JsonValue.Int(x):
+            return __json_equal_int(x, b)
+        case JsonValue.Float(x):
+            return __json_equal_float(x, b)
+        case JsonValue.Decimal(x):
+            match b:
+                case JsonValue.Decimal(y):
+                    return x == y
+                case JsonValue.Float(y):
+                    return __json_equal_float(y, a)
+                case JsonValue.Int(y):
+                    return __json_equal_int(y, a)
+                case JsonValue.Bool(y):
+                    return __json_equal_int(bigint(1 if y else 0), a)
+                case _:
+                    return False
+        case JsonValue.Str(x):
+            match b:
+                case JsonValue.Str(y):
+                    return x == y
+                case _:
+                    return False
+        case JsonValue.Array(xs):
+            match b:
+                case JsonValue.Array(ys):
+                    if len(xs) != len(ys):
+                        return False
+                    auto pair = (id(xs), id(ys))
+                    if pair in path:
+                        return True
+                    path.append(pair)
+                    for i in range(len(xs)):
+                        if not __json_equal(xs[i], ys[i], path):
+                            path.pop()
+                            return False
+                    path.pop()
+                    return True
+                case _:
+                    return False
+        case JsonValue.Object(xs):
+            match b:
+                case JsonValue.Object(ys):
+                    if len(xs) != len(ys):
+                        return False
+                    auto pair = (id(xs), id(ys))
+                    if pair in path:
+                        return True
+                    path.append(pair)
+                    for k in xs:
+                        if k not in ys or not __json_equal(xs[k], ys[k], path):
+                            path.pop()
+                            return False
+                    path.pop()
+                    return True
+                case _:
+                    return False
+
 # `exact` selects how a fraction/exponent literal is carried (#1806): False keeps
 # a lossy `Float(float64)` (the default), True reads it into an exact
 # `Decimal(Decimal)`. An INTEGER literal is ALWAYS an arbitrary-precision

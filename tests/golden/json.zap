@@ -1108,7 +1108,73 @@ def check_json_streams():
         raw.seek(0)
         assert json.dumps(json.load(raw, parse_float="decimal")) == "1.20"
 
+def check_json_dom():
+    auto value = json.loads("{\"h\":[null,1,\"é😀\"],\"id\":18446744073709551615}")
+    assert value["id"].as_int() == bigint("18446744073709551615")
+    assert value["h"][1].as_float() == 1.0
+    assert value["h"][-1][-1].as_str() == "😀"
+    value["h"][0].as_null()
+    assert value.get("absent") == JsonValue.Null
+    assert value.get("absent", default=JsonValue.Bool(True)).as_bool()
+    assert len(value) == 2 and len(value["h"]) == 3 and len(value["h"][-1]) == 2
+    assert "h" in value and "absent" not in value
+    assert JsonValue.Float(1.0) in value["h"]
+    assert "😀" in value["h"][-1]
+    assert len(value.as_object()) == 2 and len(value["h"].as_array()) == 3
+    assert str(json.loads("1.20", parse_float="decimal").as_decimal()) == "1.20"
+    assert JsonValue.Float(0.1).as_float() == 0.1
+    assert str(value) == "{\"h\":[null,1,\"é😀\"],\"id\":18446744073709551615}"
+    assert f"{value}" == str(value)
+    int64 keys = 0
+    for key in value:
+        assert key.as_str() in ["h", "id"]
+        keys += 1
+    assert keys == 2
+    auto iterator = iter(value["h"])
+    assert next(iterator) == JsonValue.Null
+    assert next(iterator) == JsonValue.Float(1.0)
+
+    assert json.loads("{\"a\": [1, true], \"b\": null}") == json.loads("{\"b\": null, \"a\":[1.0,1]}")
+    assert json.loads("[1,2]") != json.loads("[2,1]")
+    assert json.loads("{\"a\": null}") != json.loads("{\"b\": null}")
+    assert json.loads("9007199254740993") != json.loads("9007199254740992.0")
+    assert json.loads("1.25", parse_float="decimal") == json.loads("1.25")
+    assert json.loads("0.1", parse_float="decimal") != json.loads("0.1")
+    assert json.loads("1") != JsonValue.Str("1")
+    try:
+        value["missing"]
+        assert False
+    except KeyError:
+        pass
+    try:
+        value["h"][-4]
+        assert False
+    except IndexError:
+        pass
+    try:
+        value[0]
+        assert False
+    except TypeError:
+        pass
+    try:
+        value["h"].as_bool()
+        assert False
+    except TypeError:
+        pass
+    try:
+        len(JsonValue.Null)
+        assert False
+    except TypeError:
+        pass
+    try:
+        for item in JsonValue.Int(bigint(3)):
+            assert False
+        assert False
+    except TypeError:
+        pass
+
 def main():
+    check_json_dom()
     check_json_streams()
     check_json_formatting()
     check_json_dump_guards()
