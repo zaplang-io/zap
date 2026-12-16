@@ -77,6 +77,31 @@ def version_action():
     print(p.parse_args([]).version_requested())
 
 
+def list_and_shared_defaults():
+    auto p = argparse.ArgumentParser(prog="p")
+    p.add_argument("files", nargs="*", default="all")
+    p.add_argument("--verbose", action="store_true", dest="loud")
+    p.add_argument("--quiet", action="store_false", dest="loud")
+    p.add_argument("--fast", action="store_const", const_value="fast", dest="mode", default="normal")
+    p.add_argument("--slow", action="store_const", const_value="slow", dest="mode")
+    p.add_argument("--items", nargs="+")
+    p.add_argument("--tag", action="append")
+    p.set_default("tag", "base")
+    auto empty = p.parse_args([])
+    assert empty.get_list("files") == ["all"]
+    assert empty.get("files") == "all"
+    assert not empty.has("files")
+    assert not empty.get_flag("loud")
+    assert empty.get("mode") == "normal"
+    assert empty.get_list("tag") == ["base"]
+    auto filled = p.parse_args(["--items", "1", "2", "--tag", "x", "--items", "3", "--tag", "y", "file"])
+    assert filled.get_list("items") == ["3"]
+    assert filled.get_list("tag") == ["base", "x", "y"]
+    assert filled.get_list("files") == ["file"]
+    assert filled.has("files")
+    assert p.parse_args([]).get_list("tag") == ["base"]
+
+
 def main():
     store_const_count_append()
     print("---")
@@ -87,3 +112,4 @@ def main():
     dest_override_and_defaults()
     print("---")
     version_action()
+    list_and_shared_defaults()

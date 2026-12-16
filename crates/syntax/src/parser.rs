@@ -4877,6 +4877,8 @@ struct Argument:
     # Whether this argument accumulates into a list binding (nargs */+/N or the
     # append/extend actions) read back through `Namespace.get_list` (#1713 G2).
     bool is_list
+    int64 order
+    bool has_default
 
 # The handle returned by `add_subparsers()`; `add_parser` registers a nested
 # parser on the owning parent and hands it back for independent configuration.
@@ -4943,6 +4945,7 @@ struct ArgumentParser:
     str epilog = \"\"
     list[Argument] _opts = []
     list[Argument] _pos = []
+    int64 _next_order = 0
     bool _has_sub = False
     str _sub_dest = \"command\"
     list[str] _sub_names = []
@@ -5037,7 +5040,7 @@ struct ArgumentParser:
         # A parser-wide `argument_default` (#1713 G9) seeds any argument that
         # declares no `default` of its own, except boolean flags (whose implied
         # default is action-defined) and list actions (seeded with []).
-        if default == \"\" and self._has_argdefault and not is_flag and not islist:
+        if default == \"\" and self._has_argdefault and not is_flag:
             dflt = self._argument_default
         if is_flag:
             # A zero-arity flag stores a boolean. With `default` omitted (the \"\"
@@ -5067,7 +5070,8 @@ struct ArgumentParser:
                 mv = __argparse_choice_str(choices)
             else:
                 mv = dest
-        Argument a = Argument(name=name, alias=alias, dest=dest, metavar=mv, optional=optional, is_flag=is_flag, store_val=storev, kind=kind, default_raw=dflt, required=required, has_choices=len(choices) > 0, choices=choices, help=help, hidden=hidden, mx_group=mx, group_title=group, action=action, nargs=nargs, const_val=const_value, version=version, is_list=islist)
+        Argument a = Argument(name=name, alias=alias, dest=dest, metavar=mv, optional=optional, is_flag=is_flag, store_val=storev, kind=kind, default_raw=dflt, required=required, has_choices=len(choices) > 0, choices=choices, help=help, hidden=hidden, mx_group=mx, group_title=group, action=action, nargs=nargs, const_val=const_value, version=version, is_list=islist, order=self._next_order, has_default=default != \"\" or (self._has_argdefault and not is_flag))
+        self._next_order = self._next_order + 1
         if optional:
             self._opts.append(a)
         else:
@@ -5180,10 +5184,7 @@ struct ArgumentParser:
     def get_default(self, str name) -> str:
         if name in self._defaults:
             return self._defaults[name]
-        for a in self._opts:
-            if a.dest == name:
-                return a.default_raw
-        for a in self._pos:
+        for a in self._ordered_args():
             if a.dest == name:
                 return a.default_raw
         return \"\"
@@ -5389,22 +5390,55 @@ struct ArgumentParser:
         ctx.candidates = cands
         return ctx
 
-    # Seed every declared destination with its default (and mark it not-present),
-    # so a getter never faults and `has` is accurate. List-valued destinations
-    # (#1713 G2) start empty; `set_default` seeds (#1713 G12) override.
+    # Merge options and positionals in declaration order.
+    def _ordered_args(self) -> list[Argument]:
+        list[Argument] out = []
+        auto oi = 0
+        auto pi = 0
+        while oi < len(self._opts) and pi < len(self._pos):
+            if self._opts[oi].order < self._pos[pi].order:
+                out.append(self._opts[oi])
+                oi = oi + 1
+            else:
+                out.append(self._pos[pi])
+                pi = pi + 1
+        while oi < len(self._opts):
+            out.append(self._opts[oi])
+            oi = oi + 1
+        while pi < len(self._pos):
+            out.append(self._pos[pi])
+            pi = pi + 1
+        return out
+
+    # The first declaration supplies the default. A scalar default on a list
+    # destination is a one-element seed.
     def _fill_defaults(self, Namespace ns):
-        for a in self._opts:
-            ns._vals[a.dest] = a.default_raw
-            ns._present[a.dest] = False
-            if a.is_list:
-                ns._lists[a.dest] = []
-        for a in self._pos:
-            ns._vals[a.dest] = a.default_raw
-            ns._present[a.dest] = False
-            if a.is_list:
-                ns._lists[a.dest] = []
+        dict[str, bool] seeded = {}
+        for a in self._ordered_args():
+            if a.dest not in seeded:
+                seeded[a.dest] = True
+                auto value = a.default_raw
+                auto has_default = a.has_default
+                if a.dest in self._defaults:
+                    value = self._defaults[a.dest]
+                    has_default = True
+                ns._vals[a.dest] = value
+                ns._present[a.dest] = False
+                if a.is_list:
+                    list[str] values = []
+                    if has_default:
+                        values.append(value)
+                    ns._lists[a.dest] = values
         for nm in self._default_names:
             ns._vals[nm] = self._defaults[nm]
+
+    # A list-valued store replaces its previous occurrence, including when
+    # this occurrence supplies zero values. Append and extend retain the seed.
+    def _begin_values(self, Namespace ns, Argument a):
+        if a.is_list and a.action == \"store\":
+            ns._lists[a.dest] = []
+            ns._vals[a.dest] = \"\"
+            ns._present[a.dest] = True
 
     # Index of the optional declared (or aliased, #1713 G1) as `name`, or -1.
     def _find_opt(self, str name) -> int64:
@@ -5480,7 +5514,9 @@ struct ArgumentParser:
         elif a.action == \"store_const\":
             ns._vals[a.dest] = a.const_val
         elif a.action == \"append_const\":
-            list[str] cur = ns._lists[a.dest]
+            list[str] cur = []
+            if a.dest in ns._lists:
+                cur = ns._lists[a.dest]
             cur.append(a.const_val)
             ns._lists[a.dest] = cur
         elif a.action == \"count\":
@@ -5498,7 +5534,9 @@ struct ArgumentParser:
     def _bind_value(self, Namespace ns, Argument a, str val):
         __argparse_check(a, val)
         if a.is_list:
-            list[str] cur = ns._lists[a.dest]
+            list[str] cur = []
+            if a.dest in ns._lists:
+                cur = ns._lists[a.dest]
             cur.append(val)
             ns._lists[a.dest] = cur
         ns._vals[a.dest] = val
@@ -5507,6 +5545,7 @@ struct ArgumentParser:
     # Collect the value(s) for a value-taking option starting at `j`, honoring
     # `nargs` (#1713 G2); returns the index after the consumed values.
     def _take_values(self, Namespace ns, list[str] argv, int64 j, Argument a, str name) -> int64:
+        self._begin_values(ns, a)
         auto n = len(argv)
         if a.nargs == \"?\":
             if j < n and not self._looks_option(argv[j]) and argv[j] != \"--\":
@@ -5554,6 +5593,7 @@ struct ArgumentParser:
     # Consume a positional-argument declaration `a` at `i`, honoring `nargs`
     # (#1713 G2); returns the index after the consumed tokens.
     def _take_positional(self, Namespace ns, list[str] argv, int64 i, Argument a, bool end_of_opts) -> int64:
+        self._begin_values(ns, a)
         auto n = len(argv)
         if a.nargs == \"*\" or a.nargs == \"+\" or a.nargs == \"...\":
             auto got = 0
@@ -5615,6 +5655,7 @@ struct ArgumentParser:
                 self._bind_zero(ns, a)
                 return i + 1
             if has_inline:
+                self._begin_values(ns, a)
                 self._bind_value(ns, a, inlinev)
                 return i + 1
             return self._take_values(ns, argv, i + 1, a, name)
@@ -5639,6 +5680,7 @@ struct ArgumentParser:
                 if len(rest) > 0:
                     if rest[:1] == \"=\":
                         rest = rest[1:]
+                    self._begin_values(ns, a)
                     self._bind_value(ns, a, rest)
                     return i + 1
                 return self._take_values(ns, argv, i + 1, a, cname)
