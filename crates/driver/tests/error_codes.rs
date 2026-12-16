@@ -933,15 +933,23 @@ fn map_filter_builtin_codes() {
         &format!("{FNS}def main():\n    auto ys = map(square)\n"),
         "ZAP4025",
     );
-    // ... reject a non-list iterable (other iterables are a follow-up) ...
+    // ... take any iterable (#2492), rejecting a non-iterable (ZAP4070) ...
+    let ok_it = check_source(&format!(
+        "{FNS}def main():\n    list[int64] ys = map(square, {{1, 2}})\n    \
+         list[int64] ev = filter(is_even, range(5))\n    print(ys, ev)\n"
+    ));
+    assert!(ok_it.ok, "unexpected diagnostics: {:?}", ok_it.diagnostics);
     assert_code(
         &format!("{FNS}def main():\n    auto ys = map(square, 5)\n"),
-        "ZAP4024",
+        "ZAP4070",
     );
-    // ... and reject the deferred filter(None, …) keep-truthy convenience.
-    assert_code(
-        &format!("{FNS}def main():\n    auto xs = filter(None, [0, 1, 2])\n"),
-        "ZAP4024",
+    // ... and filter(None, …) keeps the truthy elements (#2492).
+    let ok_none =
+        check_source("def main():\n    list[int64] xs = filter(None, [0, 1, 2])\n    print(xs)\n");
+    assert!(
+        ok_none.ok,
+        "unexpected diagnostics: {:?}",
+        ok_none.diagnostics
     );
 }
 
