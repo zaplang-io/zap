@@ -699,7 +699,11 @@ records exact arithmetic, ordering, rounding, and the typed exception behavior.
   `ArithmeticError`. Migrate any existing `ValueError` handler that relied on
   catching a zero denominator or divisor. Malformed literals raise `ValueError`.
 
-### `json` numbers (#1806)
+### `json` numbers (#1806, #1797)
+
+The default float parser converts the full mantissa and exponent, including
+number tokens longer than 79 bytes. The same conversion applies to the
+scanner, typed decode, and YAML's shared tokenizer.
 
 Zap's `json` DOM carries exact numbers, matching CPython's *observable* results
 while adapting the hook shape to Zap's typed, fixed-variant DOM

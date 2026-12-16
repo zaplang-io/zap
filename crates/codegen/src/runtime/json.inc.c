@@ -52,7 +52,6 @@ typedef struct {
     int64_t pos;
     int64_t kind;      /* current token kind (ZAP_JTOK_*) */
     int64_t ival;      /* ZAP_JTOK_INT value */
-    double fval;       /* ZAP_JTOK_FLOAT value */
     int64_t soff;      /* ZAP_JTOK_STR: offset of raw content (inside the quotes)
                         * from the source bytes — NOT a raw pointer, so it stays
                         * valid if the source string is relocated (#1799) */
@@ -228,7 +227,6 @@ void *zap_json_lex_new(void *s) {
     lx->pos = 0;
     lx->kind = ZAP_JTOK_END;
     lx->ival = 0;
-    lx->fval = 0.0;
     lx->soff = 0;
     lx->slen = 0;
     lx->has_esc = 0;
@@ -337,33 +335,20 @@ int64_t zap_json_lex_next(void *h) {
          * it survives a moving collection (#1799). */
         lx->noff = start;
         lx->nlen = tlen;
-        char buf[80];
-        int64_t cl = tlen < 79 ? tlen : 79;
-        memcpy(buf, d + start, (size_t)cl);
-        buf[cl] = 0;
         if (!is_float) {
-            /* An integer literal is ALWAYS an INT token, whatever its magnitude
-             * (#1806): no silent widening to float. `ival` carries the value
-             * when it fits i64 (the fast path some callers read); the builder
-             * reconstructs an arbitrary-precision `bigint` from the raw token
-             * text (`_lex_num`) regardless, so an out-of-i64 integer keeps every
-             * digit. `strtoll` saturates at LLONG_MIN/MAX on overflow, which the
-             * builder never consults for a big literal. */
-            errno = 0;
-            char *end = NULL;
-            long long v = strtoll(buf, &end, 10);
-            lx->ival = (errno == 0 && end == buf + cl) ? (int64_t)v : 0;
-            lx->kind = ZAP_JTOK_INT;
-            lx->pos = i;
-            return lx->kind;
+            /* The fast path is only meaningful for signed 64-bit literals.
+             * For anything longer, the exact caller uses the raw span. */
+            char buf[21];
+            lx->ival = 0;
+            if (tlen < (int64_t)sizeof buf) {
+                memcpy(buf, d + start, (size_t)tlen);
+                buf[tlen] = 0;
+                errno = 0;
+                long long v = strtoll(buf, NULL, 10);
+                if (errno == 0) lx->ival = (int64_t)v;
+            }
         }
-        /* A fraction/exponent literal: `fval` is the double (the default
-         * carrier); the builder reads the raw text instead when the caller asked
-         * for an exact `Decimal` (#1806). `buf` is bounded at 79 chars, so a
-         * pathologically long float literal loses trailing precision in `fval`
-         * only — the exact Decimal path reads the full source span, not `buf`. */
-        lx->fval = strtod(buf, NULL);
-        lx->kind = ZAP_JTOK_FLOAT;
+        lx->kind = is_float ? ZAP_JTOK_FLOAT : ZAP_JTOK_INT;
         lx->pos = i;
         return lx->kind;
     }
@@ -373,7 +358,22 @@ int64_t zap_json_lex_next(void *h) {
 }
 
 int64_t zap_json_lex_int(void *h) { return ((ZapJsonLex *)h)->ival; }
-double zap_json_lex_float(void *h) { return ((ZapJsonLex *)h)->fval; }
+double zap_json_lex_float(void *h) {
+    ZapJsonLex *lx = (ZapJsonLex *)h;
+    const char *s = ((ZapStr *)lx->src)->data + lx->noff;
+    const size_t len = (size_t)lx->nlen;
+    char small[80];
+    char *text = small;
+    if (len >= sizeof small) {
+        text = (char *)malloc(len + 1);
+        if (!text) zap_oom("JSON number");
+    }
+    memcpy(text, s, len);
+    text[len] = 0;
+    double result = strtod(text, NULL);
+    if (text != small) free(text);
+    return result;
+}
 
 /* The raw text of the current number token (#1806), resolved from the traced
  * source + recorded offset exactly like `_lex_str` (so a relocation between

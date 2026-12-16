@@ -104,6 +104,41 @@ def c5_main():
     print(json.dumps(yaml.load("x: 123456789012345678901")))
     print(json.dumps(yaml.load("n: 9223372036854775808")))
 
+def long_number(int64 zeros, str sign, str exp) -> str:
+    return sign + "0." + "0" * zeros + "1e" + exp
+
+@derive(Json)
+struct LongJsonFloat:
+    float64 n
+
+def long_numbers_main():
+    # With the sign and two exponent digits, these span both sides of 79.
+    for zeros in [71, 72, 73, 74, 75]:
+        for sign in ["", "-"]:
+            str raw = long_number(zeros, sign, str(zeros + 1))
+            assert abs(LongJsonFloat.from_json("{\"n\":" + raw + "}").n) == 1.0
+            assert json.dumps(json.loads("[" + raw + "]")) == "[" + sign + "1.0]"
+            for token in json.scan(raw):
+                match token:
+                    case JsonToken.Float(f):
+                        assert abs(f) == 1.0
+                    case _:
+                        assert False
+    str far = long_number(1500, "", "1501")
+    assert json.dumps(yaml.load("n: " + far)) == "{\"n\":1.0}"
+    assert json.dumps(json.loads(far)) == "1.0"
+    for sign in ["", "-"]:
+        str integer = sign + "1" + "0" * 1500
+        assert json.dumps(json.loads(integer)) == integer
+        assert json.dumps(json.loads("[" + integer + "]")) == "[" + integer + "]"
+    for invalid in [far + "e", far + ".", "[" + far + ",]"]:
+        bool rejected = False
+        try:
+            json.loads(invalid)
+        except Exception:
+            rejected = True
+        assert rejected
+
 def main():
     print("== case: num_decimal_exact ==")
     c0_main()
@@ -117,3 +152,4 @@ def main():
     c4_main()
     print("== case: num_yaml_bigint ==")
     c5_main()
+    long_numbers_main()

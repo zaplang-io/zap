@@ -18,6 +18,7 @@
  *   cc crates/codegen/tests/zapjson_test.c -o t && ./t
  */
 #include <errno.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -124,6 +125,11 @@ void *zap_list_get_ptr(void *l, int64_t i) {
     return NULL;
 }
 
+_Noreturn static void zap_oom(const char *detail) {
+    fprintf(stderr, "out of memory: %s\n", detail);
+    abort();
+}
+
 #include "../src/runtime/json.inc.c"
 
 /* --- token kinds (mirror the enum in the fragment) --- */
@@ -195,6 +201,41 @@ static void expect_float(const char *doc) {
     CHECK(strcmp(num, doc) == 0, msg);
 }
 
+/* The fraction is tiny without its exponent. Put the exponent across the
+ * former stack-buffer boundary, then repeat with a much larger mantissa. */
+static void check_long_float(size_t len, int negative, int nested) {
+    char doc[4096];
+    size_t pos = 0;
+    if (nested) doc[pos++] = '[';
+    const size_t start = pos;
+    if (negative) doc[pos++] = '-';
+    doc[pos++] = '0';
+    doc[pos++] = '.';
+    const char *tail = len > 1000 ? "1e2994" : "1e99";
+    const size_t tail_len = strlen(tail);
+    const size_t zeros = len - (pos - start) - tail_len;
+    memset(doc + pos, '0', zeros);
+    pos += zeros;
+    memcpy(doc + pos, tail, tail_len);
+    pos += tail_len;
+    if (nested) doc[pos++] = ']';
+    doc[pos] = 0;
+
+    void *h = zap_json_lex_new(zap_str_new(doc, (int64_t)pos));
+    if (nested) CHECK(zap_json_lex_next(h) == ZAP_JTOK_LBRACKET, "nested float start");
+    CHECK(zap_json_lex_next(h) == ZAP_JTOK_FLOAT, "long float token");
+    const double got = zap_json_lex_float(h);
+    char literal[4096];
+    memcpy(literal, doc + start, len);
+    literal[len] = 0;
+    const double expected = strtod(literal, NULL);
+    CHECK(got == expected && !!signbit(got) == !!signbit(expected), "whole long float converted");
+    ZapStr *raw = zap_json_lex_num(h);
+    CHECK(raw->len == (int64_t)len && memcmp(raw->data, literal, len) == 0, "long float exact text");
+    if (nested) CHECK(zap_json_lex_next(h) == ZAP_JTOK_RBRACKET, "nested float end");
+    CHECK(zap_json_lex_next(h) == ZAP_JTOK_END, "end of long float input");
+}
+
 static void expect_reject(const char *doc) {
     int64_t kind = 0, ival = 0;
     char num[128];
@@ -234,6 +275,15 @@ int main(void) {
     expect_float("1e10");
     expect_float("-2.5e-3");
     expect_float("100.00");
+
+    const size_t long_lengths[] = {78, 79, 80, 81, 100, 3000};
+    for (size_t i = 0; i < sizeof long_lengths / sizeof *long_lengths; i++) {
+        for (int negative = 0; negative <= 1; negative++) {
+            for (int nested = 0; nested <= 1; nested++) {
+                check_long_float(long_lengths[i], negative, nested);
+            }
+        }
+    }
 
     /* Non-RFC-8259 input is a catchable reject. */
     expect_reject("NaN");
