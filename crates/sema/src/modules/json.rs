@@ -77,8 +77,8 @@ fn unsupported_value(checker: &Checker, ty: &Ty) -> Option<String> {
             unsupported_value(checker, v)
         }
         Ty::Dict(k, _) => Some(format!("dictionary key {}", k.display())),
-        Ty::Named(name) if matches!(name.as_str(), "JsonValue" | "Decimal") => None,
-        Ty::Named(name)
+        Ty::Named(name, _) if matches!(name.as_str(), "JsonValue" | "Decimal") => None,
+        Ty::Named(name, _)
             if checker
                 .struct_info(ty)
                 .is_some_and(|s| s.methods.contains_key("to_json"))
@@ -199,9 +199,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     "load stream",
                     &[
                         Ty::Bytes,
-                        Ty::Named("File".to_string()),
-                        Ty::Named("TempFile".to_string()),
-                        Ty::Named("LineReader".to_string()),
+                        Ty::Named("File".to_string(), vec![]),
+                        Ty::Named("TempFile".to_string(), vec![]),
+                        Ty::Named("LineReader".to_string(), vec![]),
                     ],
                 );
                 if let Some(pf) = args.get(1) {
@@ -214,7 +214,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     span,
                 );
             }
-            Some(Ty::Named("JsonValue".to_string()))
+            Some(Ty::Named("JsonValue".to_string(), vec![]))
         }
         "dump" => {
             if (2..=6).contains(&args.len()) {
@@ -224,9 +224,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     &args[1],
                     "dump stream",
                     &[
-                        Ty::Named("File".to_string()),
-                        Ty::Named("TempFile".to_string()),
-                        Ty::Named("Writer".to_string()),
+                        Ty::Named("File".to_string(), vec![]),
+                        Ty::Named("TempFile".to_string(), vec![]),
+                        Ty::Named("Writer".to_string(), vec![]),
                     ],
                 );
                 check_format(checker, &args[2..]);
@@ -256,7 +256,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 );
             }
             Some(Ty::Tuple(vec![
-                Ty::Named("JsonValue".to_string()),
+                Ty::Named("JsonValue".to_string(), vec![]),
                 Ty::Int64,
             ]))
         }

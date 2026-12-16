@@ -9549,7 +9549,7 @@ impl Checker {
                             Some(Type::Named { name, .. })
                                 if !ex.is_star && name == "json.JSONDecodeError" =>
                             {
-                                Ty::Named(name.clone())
+                                Ty::Named(name.clone(), vec![])
                             }
                             _ => Ty::Unknown,
                         };
@@ -11242,7 +11242,7 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
-                if matches!(&b, Ty::Named(class) if class == "json.JSONDecodeError") {
+                if matches!(&b, Ty::Named(class, _) if class == "json.JSONDecodeError") {
                     match name.as_str() {
                         "msg" | "doc" => return Ty::Str,
                         "pos" | "lineno" | "colno" => return Ty::Int64,
@@ -12367,7 +12367,7 @@ impl Checker {
     }
 
     fn is_json_value(&self, t: &Ty) -> bool {
-        matches!(t, Ty::Named(name) if name == "JsonValue")
+        matches!(t, Ty::Named(name, _) if name == "JsonValue")
             && self
                 .enums
                 .get("JsonValue")
