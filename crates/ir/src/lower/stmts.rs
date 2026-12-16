@@ -202,7 +202,16 @@ impl<'a> FnLower<'a> {
                         .name_lvalue(n)
                         .ok_or_else(|| err(format!("unknown variable '{n}'")))?;
                     let cur = self.load(ptr, ty);
-                    let (rhs, rt) = self.expr(value)?;
+                    // `d |= {...}` (#2494): a dict display operand is built
+                    // against `d`'s key/value kinds (an empty `{}` included).
+                    let (rhs, rt) = match ty {
+                        Ty::Dict(..)
+                            if matches!(op, AstBin::BitOr) && matches!(value, Expr::Dict(..)) =>
+                        {
+                            self.expr_collection_context(value, ty)?
+                        }
+                        _ => self.expr(value)?,
+                    };
                     // In-place augmented assignment (D-0047): if the LHS is a user
                     // struct that defines the matching in-place dunder, `a OP= b`
                     // calls `a.__iOP__(b)`, which mutates the operand in place and
@@ -4110,6 +4119,7 @@ impl<'a> FnLower<'a> {
                     if actual != k
                         && !s.conforms_to_iface_elem(et, k, actual)
                         && !s.exc_elem_compatible(et, k)
+                        && !s.spread_elem_convertible(et, k)
                     {
                         return Err(err(format!(
                             "list element expects `{}`, found `{}`",
@@ -4954,11 +4964,9 @@ impl<'a> FnLower<'a> {
                 "enumerate(xs[, start]) takes one or two positional arguments",
             ));
         }
+        // Any iterable (#2492), through a list of its elements.
         let (lst, lty) = self.expr(&args[0].value)?;
-        let (lst, lty) = self.snapshot_list_operand(lst, lty);
-        let Ty::List(elem) = lty else {
-            return Err(err("enumerate() expects a list"));
-        };
+        let (lst, elem) = self.iterable_as_list(lst, lty, false)?;
         let start = if args.len() == 2 {
             let (sv, st) = self.expr(&args[1].value)?;
             self.coerce(sv, st, Ty::I64)
@@ -5173,12 +5181,9 @@ impl<'a> FnLower<'a> {
         }
         let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len());
         for a in args {
+            // Any iterable (#2492), through a list of its elements.
             let (v, t) = self.expr(&a.value)?;
-            let (v, t) = self.snapshot_list_operand(v, t);
-            let Ty::List(e) = t else {
-                return Err(err("zip() expects list arguments"));
-            };
-            lists.push((v, e));
+            lists.push(self.iterable_as_list(v, t, false)?);
         }
         // Loop-variable names: a tuple of N names, or a single name (tuple bind).
         let names: Option<Vec<String>> = match target {

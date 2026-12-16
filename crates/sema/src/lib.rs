@@ -289,6 +289,16 @@ fn collect_tyvar_pairs_inner(
                 collect_tyvar_pairs_inner(p, a, generics, from_type_value, out);
             }
         }
+        // A generic interface instantiation (`Sink[E]` receiving a
+        // `Sink[int64]`, #2495) or a generic struct instance (`Box[T]`
+        // receiving a `Box[str]`) binds its parameters argument by argument.
+        (Ty::Iface(pn, ps), Ty::Iface(an, a_s)) | (Ty::Named(pn, ps), Ty::Named(an, a_s))
+            if pn == an && ps.len() == a_s.len() =>
+        {
+            for (p, a) in ps.iter().zip(a_s.iter()) {
+                collect_tyvar_pairs_inner(p, a, generics, from_type_value, out);
+            }
+        }
         // A raw (non-`Optional`) value supplied for an `Optional[T]` parameter
         // lifts into the payload by implicit `Some(T)` wrapping (#1265), so the
         // argument's type must bind and respect `T` just as the payload type would
@@ -699,6 +709,11 @@ struct Checker {
     /// Registered structural interfaces, keyed by name (D-0016). A struct is
     /// assignable to an interface type iff it structurally conforms.
     interfaces: HashMap<String, InterfaceInfo>,
+    /// A generic refined supertype's type arguments, per interface (#2495):
+    /// `interface Bag[E]: Source[E]` records `Bag -> Source -> [E]`, so
+    /// conformance to `Bag[int64]` instantiates `Source`'s methods with
+    /// `E := int64`. Absent for a non-generic supertype.
+    iface_super_args: HashMap<String, HashMap<String, Vec<Ty>>>,
     /// Registered transparent type aliases (#606, D-0105), keyed by alias name:
     /// the declared generic parameter names and the target type they expand to.
     /// An alias is *not* a nominal type — [`Checker::resolve_type`] expands it to
@@ -2370,6 +2385,7 @@ impl Checker {
             generic_type_params: HashMap::new(),
             generic_type_surface: HashMap::new(),
             interfaces: HashMap::new(),
+            iface_super_args: HashMap::new(),
             aliases: HashMap::new(),
             cyclic_aliases: HashSet::new(),
             annotations: HashMap::new(),
@@ -3066,6 +3082,22 @@ impl Checker {
                         }
                     }
                     let info = self.interface_info_of(i);
+                    let generics: Vec<String> = i.generics.iter().map(|g| g.name.clone()).collect();
+                    let mut sup_args: HashMap<String, Vec<Ty>> = HashMap::new();
+                    for t in &i.supertypes {
+                        if let Type::Named { name, args, .. } = t {
+                            if !args.is_empty() {
+                                let tys = args
+                                    .iter()
+                                    .map(|a| self.resolve_type_scoped(a, &i.name, &generics))
+                                    .collect();
+                                sup_args.insert(name.clone(), tys);
+                            }
+                        }
+                    }
+                    if !sup_args.is_empty() {
+                        self.iface_super_args.insert(i.name.clone(), sup_args);
+                    }
                     self.interfaces.insert(i.name.clone(), info);
                 }
                 _ => {}
@@ -3655,6 +3687,80 @@ impl Checker {
         }
     }
 
+    /// The type of a PEP 584 dict merge `l | r` (#2494): `l` when both are
+    /// dicts and `r`'s keys and values store as `l`'s; otherwise `ZAP4014`.
+    fn dict_merge_result(&mut self, l: &Ty, r: &Ty, span: Span) -> Ty {
+        if matches!(l, Ty::Unknown) || matches!(r, Ty::Unknown) {
+            return if matches!(l, Ty::Unknown) {
+                r.clone()
+            } else {
+                l.clone()
+            };
+        }
+        if let (Ty::Dict(..), Ty::Dict(..)) = (l, r) {
+            if self.coercible(r, l) && self.elem_reinterpret_container(r, l).is_none() {
+                return l.clone();
+            }
+        }
+        self.error(
+            ErrorCode::ZAP4014,
+            format!(
+                "dict merge '|' needs two dicts with the same key and value types, found \
+                 {} and {}",
+                l.display(),
+                r.display()
+            ),
+            span,
+        );
+        Ty::Unknown
+    }
+
+    /// The type of `d |= v` for a dict `d` (#2494): like `d.update(v)` in
+    /// Python, `v` is another dict or an iterable of `(key, value)` pairs
+    /// whose types store as `d`'s. `ZAP4014` otherwise.
+    fn dict_ior_result(&mut self, d: &Ty, v: &Ty, span: Span) -> Ty {
+        if matches!(v, Ty::Dict(..) | Ty::Unknown) {
+            return self.dict_merge_result(d, v, span);
+        }
+        let Ty::Dict(dk, dv) = d else {
+            return Ty::Unknown;
+        };
+        if let Some(Ty::Tuple(kv)) = self.iterable_elem(v) {
+            if kv.len() == 2
+                && self.coercible_key(&kv[0], dk)
+                && self.coercible(&kv[1], dv)
+                && self.elem_reinterpret(&kv[0], dk).is_none()
+                && self.elem_reinterpret(&kv[1], dv).is_none()
+            {
+                return d.clone();
+            }
+        }
+        self.error(
+            ErrorCode::ZAP4014,
+            format!(
+                "dict '|=' needs a dict or an iterable of ({}, {}) pairs, found {}",
+                dk.display(),
+                dv.display(),
+                v.display()
+            ),
+            span,
+        );
+        d.clone()
+    }
+
+    /// A key used to PROBE a hashed collection (`k in d`, `d.get(k)`): a
+    /// stored key type, or a bare `K` against an `Optional[K]` key, which
+    /// lowering wraps in `Some` before hashing (#2486/#2496).
+    fn coercible_probe_key(&self, from: &Ty, to: &Ty) -> bool {
+        self.coercible_key(from, to)
+            || match to {
+                Ty::Optional(payload) if !Self::is_optional_ty(from) => {
+                    self.coercible_key(from, payload)
+                }
+                _ => false,
+            }
+    }
+
     fn coercible_key(&self, from: &Ty, to: &Ty) -> bool {
         if self.is_hashable_key_iface(to) {
             // #2300 is implemented for the bare hashable primitives that box into
@@ -4026,8 +4132,8 @@ impl Checker {
             // interface's type parameters, so a struct conforms to `Container[int64]`
             // iff it provides `Container`'s methods with `E := int64`, and a wrong
             // instantiation (`Container[str]`) is rejected.
-            (Ty::Named(s, _), Ty::Iface(i, args)) if self.is_interface(i) => {
-                self.conforms_with_args(s, i, args).is_ok()
+            (Ty::Named(s, sargs), Ty::Iface(i, args)) if self.is_interface(i) => {
+                self.conforms_inst(s, sargs, i, args).is_ok()
             }
             // Element-wise interface coercion at collection VALUE positions
             // (#831, a D-0016 clarification): admit a concrete conformer where an
@@ -4061,8 +4167,19 @@ impl Checker {
             // follow-up. For every element type `heap`/`oset` already allow,
             // `coercible_key` reduces to `assignable`, so this is behaviour-
             // preserving for them.
+            // A `dict[Optional[K], V]` key admits a bare `K` (and `None`) by
+            // the same `Some` lift a `set[Optional[T]]` member gets (#2496):
+            // `{None: 1, 2: 3}`. Lowering lowers each display key against the
+            // `Optional[K]` context.
             (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => {
-                self.coercible_key(ak, bk) && self.coercible(av, bv)
+                (self.coercible_key(ak, bk)
+                    || match &**bk {
+                        Ty::Optional(payload) if !Self::is_optional_ty(ak) => {
+                            self.coercible_key(ak, payload)
+                        }
+                        _ => false,
+                    })
+                    && self.coercible(av, bv)
             }
             // A `set[Optional[T]]` member admits a bare `T` (and the `None`,
             // which infers `Unknown`) by the same `Some` lift a list element
@@ -4180,8 +4297,8 @@ impl Checker {
             // (`Container[str]`) alongside the per-method reasons (#1428), so a
             // rejected value-position conformance says which instantiation it
             // failed and why.
-            (Ty::Named(s, _), Ty::Iface(i, args)) if self.is_interface(i) => {
-                if let Err(reasons) = self.conforms_with_args(s, i, args) {
+            (Ty::Named(s, sargs), Ty::Iface(i, args)) if self.is_interface(i) => {
+                if let Err(reasons) = self.conforms_inst(s, sargs, i, args) {
                     return format!(
                         " ({s} does not satisfy '{}': {})",
                         to.display(),
@@ -4415,6 +4532,222 @@ impl Checker {
         if self.collection_literal_needs_elem_recheck(vt, dt) {
             self.verify_collection_literal_conformance(value, dt);
         }
+        self.check_no_collection_reinterpret(value, vt, dt);
+    }
+
+    /// Collections are invariant in their element type once built (#2493,
+    /// ADR `decisions/lang/2493-collection-element-invariance.md`). The
+    /// element-wise widenings `coercible` admits for a collection (`T` into
+    /// `Optional[T]`, a struct into an interface, an int into a float, a
+    /// primitive into a capability interface) change
+    /// the element's **representation**, so they are only sound where lowering
+    /// builds the collection element by element against the expected type: a
+    /// display (`[None, 1]`), a comprehension, or a display nested in one.
+    /// An existing collection object (a variable, a call result, a field) keeps
+    /// the representation it was built with; accepting it as the wider type
+    /// reinterpreted its words (an `int64` read back as an `Optional` pointer).
+    /// So a non-display source must have a representation-identical element
+    /// type; otherwise this reports a located `ZAP4001` with a hint to build a
+    /// new collection. Python's typing treats `list`/`set`/`dict` as invariant
+    /// the same way.
+    fn check_no_collection_reinterpret(&mut self, value: &Expr, vt: &Ty, dt: &Ty) {
+        // An incompatible value was already reported by the caller's own
+        // `coercible` check; one error per site.
+        if !self.coercible(vt, dt) {
+            return;
+        }
+        if let Some((from_el, to_el)) = self.collection_reinterpret(value, vt, dt) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!(
+                    "cannot use a {} as a {}: a collection's element type is fixed once \
+                     it is built ({} elements are not stored as {}); build a new \
+                     collection instead, e.g. [x for x in ...] (#2493)",
+                    vt.display(),
+                    dt.display(),
+                    from_el.display(),
+                    to_el.display(),
+                ),
+                expr_span(value),
+            );
+        }
+    }
+
+    /// The first element-type pair `(stored, wanted)` whose representation
+    /// differs when the collection value `value` (type `vt`) is used as `dt`,
+    /// or `None` when the use is sound (#2493). A display / comprehension is
+    /// built against `dt`, so only its nested non-display elements (and
+    /// `*spread` operands) are checked; any other expression must match.
+    fn collection_reinterpret(&mut self, value: &Expr, vt: &Ty, dt: &Ty) -> Option<(Ty, Ty)> {
+        if !Self::is_reinterpretable_collection(dt) {
+            return None;
+        }
+        match (value, dt) {
+            (Expr::List(elems, _), Ty::List(de))
+            | (Expr::Set(elems, _), Ty::Set(de))
+            | (Expr::Tuple(elems, _), Ty::VarTuple(de)) => {
+                for el in elems {
+                    if let Some(bad) = self.collection_elem_reinterpret(el, de) {
+                        return Some(bad);
+                    }
+                }
+                None
+            }
+            (Expr::Dict(items, _), Ty::Dict(dk, dv)) => {
+                for it in items {
+                    match it {
+                        DictItem::Pair(k, v) => {
+                            if let Some(bad) = self
+                                .collection_elem_reinterpret(k, dk)
+                                .or_else(|| self.collection_elem_reinterpret(v, dv))
+                            {
+                                return Some(bad);
+                            }
+                        }
+                        DictItem::Spread(src) => {
+                            let st = self.infer(src);
+                            if let Ty::Dict(sk, sv) = &st {
+                                if let Some(bad) = self
+                                    .elem_reinterpret(sk, dk)
+                                    .or_else(|| self.elem_reinterpret(sv, dv))
+                                {
+                                    return Some(bad);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            // A comprehension builds a fresh collection element by element
+            // against the expected element type.
+            (Expr::ListComp { .. }, Ty::List(_))
+            | (Expr::SetComp { .. }, Ty::Set(_))
+            | (Expr::DictComp { .. }, Ty::Dict(..)) => None,
+            _ => self.elem_reinterpret_container(vt, dt),
+        }
+    }
+
+    /// One display element `el` against the declared element type `de`.
+    fn collection_elem_reinterpret(&mut self, el: &Expr, de: &Ty) -> Option<(Ty, Ty)> {
+        if let Expr::Starred { .. } = el {
+            // `*src` is iterated and each element is stored against the
+            // display's element type (a fresh build, like a comprehension).
+            return None;
+        }
+        if !Self::is_reinterpretable_collection(de) {
+            // A scalar element is converted by the per-element store.
+            return None;
+        }
+        if Self::is_display_expr(el) {
+            let et = de.clone();
+            return self.collection_reinterpret(el, &et, de);
+        }
+        let et = self.infer(el);
+        self.collection_reinterpret(el, &et, de)
+    }
+
+    /// `vt` and `dt` are both whole collection types of an existing object:
+    /// compare their element types for representation identity.
+    fn elem_reinterpret_container(&self, vt: &Ty, dt: &Ty) -> Option<(Ty, Ty)> {
+        match (vt, dt) {
+            (Ty::List(a), Ty::List(b))
+            | (Ty::Set(a), Ty::Set(b))
+            | (Ty::OSet(a), Ty::OSet(b))
+            | (Ty::Heap(a), Ty::Heap(b))
+            | (Ty::Deque(a), Ty::Deque(b))
+            | (Ty::VarTuple(a), Ty::VarTuple(b)) => self.elem_reinterpret(a, b),
+            (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => self
+                .elem_reinterpret(ak, bk)
+                .or_else(|| self.elem_reinterpret(av, bv)),
+            _ => None,
+        }
+    }
+
+    /// Does a stored element of type `a` read back correctly as `b`? `None`
+    /// when it does (same type, an erased side, a same-signedness integer
+    /// widening — every integer element is one sign/zero-extended word — an
+    /// exception upcast, which is the same object); otherwise the pair.
+    fn elem_reinterpret(&self, a: &Ty, b: &Ty) -> Option<(Ty, Ty)> {
+        if a == b
+            || matches!(a, Ty::Unknown | Ty::Py)
+            || matches!(b, Ty::Unknown | Ty::Py)
+            || matches!(a, Ty::Func(_))
+            || matches!(b, Ty::Func(_))
+        {
+            return None;
+        }
+        let same = match (a, b) {
+            (x, y) if x.is_signed_int() && y.is_signed_int() => true,
+            (Ty::UntypedInt, y) if y.is_signed_int() || y.is_unsigned() => true,
+            (x, y) if x.is_unsigned() && y.is_unsigned() && *x != Ty::Usize && *y != Ty::Usize => {
+                true
+            }
+            (Ty::UntypedFloat, Ty::Float64) => true,
+            (Ty::Named(..), Ty::Named(..)) if self.exception_upcast(a, b) => true,
+            // `Optional[U]` -> `Optional[T]` only for identical payloads
+            // (`assignable`), modulo an untyped literal leaf.
+            (Ty::Optional(x), Ty::Optional(y)) => self.elem_reinterpret(x, y).is_none(),
+            (Ty::Named(x, xs), Ty::Named(y, ys)) if x == y => {
+                xs.is_empty()
+                    || ys.is_empty()
+                    || xs
+                        .iter()
+                        .zip(ys)
+                        .all(|(p, q)| self.elem_reinterpret(p, q).is_none())
+            }
+            // A tuple is a struct whose field layout follows its element
+            // types, so a stored tuple element must match field for field.
+            (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+                xs.len() == ys.len()
+                    && xs.iter().zip(ys).all(|(p, q)| {
+                        p == q
+                            || matches!(p, Ty::Unknown | Ty::Py | Ty::UntypedInt | Ty::UntypedFloat)
+                            || matches!(q, Ty::Unknown | Ty::Py)
+                    })
+            }
+            _ => {
+                return self.elem_reinterpret_container(a, b).or_else(|| {
+                    if Self::is_reinterpretable_collection(a)
+                        && Self::is_reinterpretable_collection(b)
+                    {
+                        None
+                    } else {
+                        Some((a.clone(), b.clone()))
+                    }
+                });
+            }
+        };
+        if same {
+            None
+        } else {
+            Some((a.clone(), b.clone()))
+        }
+    }
+
+    fn is_reinterpretable_collection(t: &Ty) -> bool {
+        matches!(
+            t,
+            Ty::List(_)
+                | Ty::Set(_)
+                | Ty::OSet(_)
+                | Ty::Heap(_)
+                | Ty::Deque(_)
+                | Ty::VarTuple(_)
+                | Ty::Dict(..)
+        )
+    }
+
+    fn is_display_expr(e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::List(..)
+                | Expr::Set(..)
+                | Expr::Dict(..)
+                | Expr::ListComp { .. }
+                | Expr::SetComp { .. }
+                | Expr::DictComp { .. }
+        )
     }
 
     /// #1654 rule 3: an untyped integer literal inferred into a fixed-width
@@ -4482,6 +4815,75 @@ impl Checker {
         iname: &str,
         type_args: &[Ty],
     ) -> Result<(), Vec<String>> {
+        self.conforms_inst(sname, &[], iname, type_args)
+    }
+
+    /// The signature of method `mname` on conformer `sname`, instantiated at
+    /// the generic struct instance's arguments `sargs` (#2495: `Box[str]`'s
+    /// `get` returns `str`, not the raw `T`). A non-generic conformer or an
+    /// argument-less reference uses the declared signature.
+    fn conformer_method_sig(&self, sname: &str, sargs: &[Ty], mname: &str) -> Option<FnSig> {
+        if !sargs.is_empty() {
+            if let Some(sig) =
+                self.instance_method_sig(&Ty::Named(sname.to_string(), sargs.to_vec()), mname)
+            {
+                return Some(sig);
+            }
+        }
+        if let Some(st) = self.structs.get(sname) {
+            st.methods.get(mname).cloned()
+        } else {
+            self.enums
+                .get(sname)
+                .and_then(|en| en.methods.get(mname).cloned())
+        }
+    }
+
+    /// The type arguments interface `origin` receives when `iname` is
+    /// instantiated at `args` (#2495), following the refinement chain:
+    /// `interface Bag[E]: Source[E]` gives `Source` the argument `Bag`'s `E`.
+    /// `None` when `origin` is not reached with arguments.
+    fn iface_args_along(&self, iname: &str, args: &[Ty], origin: &str) -> Option<Vec<Ty>> {
+        let mut stack = vec![(iname.to_string(), args.to_vec())];
+        let mut seen = HashSet::new();
+        while let Some((cur, cur_args)) = stack.pop() {
+            if cur == origin {
+                return Some(cur_args);
+            }
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            let Some(info) = self.interfaces.get(&cur) else {
+                continue;
+            };
+            let subst: HashMap<&str, &Ty> = info
+                .generics
+                .iter()
+                .map(|g| g.as_str())
+                .zip(cur_args.iter())
+                .collect();
+            for sup in &info.supertypes {
+                let sup_args = self
+                    .iface_super_args
+                    .get(&cur)
+                    .and_then(|m| m.get(sup))
+                    .map(|tys| tys.iter().map(|t| subst_ty(t, &subst)).collect())
+                    .unwrap_or_default();
+                stack.push((sup.clone(), sup_args));
+            }
+        }
+        None
+    }
+
+    /// Structural conformance of the (possibly generic-instance) type
+    /// `sname[sargs]` to interface `iname[type_args]` (#1205/#2495).
+    fn conforms_inst(
+        &self,
+        sname: &str,
+        sargs: &[Ty],
+        iname: &str,
+        type_args: &[Ty],
+    ) -> Result<(), Vec<String>> {
         if !self.interfaces.contains_key(iname) {
             return Err(vec![format!("'{iname}' is not an interface")]);
         }
@@ -4492,13 +4894,9 @@ impl Checker {
         // small heap cell (see `crates/ir`). Either way conformance here is "has
         // every required method with a matching signature", read off the type's
         // registered method table.
-        let methods = if let Some(st) = self.structs.get(sname) {
-            &st.methods
-        } else if let Some(en) = self.enums.get(sname) {
-            &en.methods
-        } else {
+        if !self.structs.contains_key(sname) && !self.enums.contains_key(sname) {
             return Err(vec![format!("'{sname}' is not a struct or enum")]);
-        };
+        }
         // Refinement (D-0139/#806): conformance to `iname` requires every method
         // of `iname` *and* of all its transitive supertypes. A method missing
         // because of a supertype names that supertype in the diagnostic, so
@@ -4508,17 +4906,6 @@ impl Checker {
         // signatures (its supertypes carry their own, unsubstituted). Empty when
         // the interface is non-generic or no arguments were supplied, in which
         // case every signature is matched verbatim (the pre-#1205 behavior).
-        let subst: HashMap<&str, &Ty> = self
-            .interfaces
-            .get(iname)
-            .map(|info| {
-                info.generics
-                    .iter()
-                    .zip(type_args.iter())
-                    .map(|(p, a)| (p.as_str(), a))
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut reasons = Vec::new();
         for (mname, isig, origin) in self.required_methods(iname) {
             let from = if origin == iname {
@@ -4526,17 +4913,27 @@ impl Checker {
             } else {
                 format!(" (required by supertype '{origin}')")
             };
-            // Only the direct interface's signatures are instantiated; a
-            // supertype requirement is matched against the supertype's own sig.
-            let want = if origin == iname && !subst.is_empty() {
-                subst_fn_sig(&isig, &subst)
-            } else {
-                isig
+            // Each requirement is instantiated with its OWN interface's type
+            // arguments (#1205), carried down the refinement chain (#2495):
+            // `Bag[int64]` with `interface Bag[E]: Source[E]` instantiates
+            // `Source`'s `get` with `E := int64`.
+            let want = match self.iface_args_along(iname, type_args, &origin) {
+                Some(args) if !args.is_empty() => {
+                    let names = self
+                        .interfaces
+                        .get(&origin)
+                        .map(|i| i.generics.clone())
+                        .unwrap_or_default();
+                    let subst: HashMap<&str, &Ty> =
+                        names.iter().map(|n| n.as_str()).zip(args.iter()).collect();
+                    subst_fn_sig(&isig, &subst)
+                }
+                _ => isig,
             };
-            match methods.get(&mname) {
+            match self.conformer_method_sig(sname, sargs, &mname) {
                 None => reasons.push(format!("missing method '{mname}'{from}")),
                 Some(msig) => {
-                    if !sigs_match(msig, &want) {
+                    if !sigs_match(&msig, &want) {
                         reasons.push(format!("method '{mname}' has a mismatched signature{from}"));
                     }
                 }
@@ -4624,7 +5021,7 @@ impl Checker {
                 continue;
             }
             match &a.name {
-                Some(n) => self.check_keyword_arg(&sig, key, n, &at, aspan),
+                Some(n) => self.check_keyword_arg(&sig, key, n, &at, &a.value),
                 None => {
                     if !self.reject_keyword_only_positional(&sig, pidx + 1, key, aspan) {
                         if let Some(p) = sig.params.get(pidx + 1) {
@@ -5834,6 +6231,8 @@ impl Checker {
                 ),
                 expr_span(value),
             );
+        } else {
+            self.check_no_collection_reinterpret(value, vt, field_ty);
         }
     }
 
@@ -5879,6 +6278,8 @@ impl Checker {
                     ),
                     expr_span(&a.value),
                 );
+            } else {
+                self.check_no_collection_reinterpret(&a.value, at, &want);
             }
         }
     }
@@ -5991,6 +6392,20 @@ impl Checker {
                             && !self.aliases.contains_key(other) =>
                     {
                         Ty::Named(other.to_string(), (0..args.len()).map(elem).collect())
+                    }
+                    // A generic interface instantiation likewise keeps its
+                    // type variables (#2495): `Sink[E]` binds `E` from a
+                    // `Sink[int64]` argument and supertype `Source[E]` carries
+                    // `Bag`'s `E`.
+                    other
+                        if !args.is_empty()
+                            && self
+                                .interfaces
+                                .get(other)
+                                .is_some_and(|i| !i.generics.is_empty())
+                            && !self.aliases.contains_key(other) =>
+                    {
+                        Ty::Iface(other.to_string(), (0..args.len()).map(elem).collect())
                     }
                     _ => self.resolve_type(t),
                 }
@@ -8988,6 +9403,8 @@ impl Checker {
                                 self.check_deque_aug_assign(*op, &tt, &vt, value)
                             {
                                 r
+                            } else if matches!(op, BinOp::BitOr) && matches!(tt, Ty::Dict(..)) {
+                                self.dict_ior_result(&tt, &vt, *span)
                             } else {
                                 match self.check_struct_aug_assign(*op, &tt, &vt, *span) {
                                     Some(ty) => ty,
@@ -11562,6 +11979,13 @@ impl Checker {
         {
             return self.set_operator_result(op, l, r, span);
         }
+        // PEP 584 dict merge (#2494): `a | b` is a new dict of `a`'s entries
+        // then `b`'s (the right side wins on a shared key). Both operands must
+        // be dicts whose key/value types match (`b`'s entries are stored as
+        // `a`'s, so a representation change is rejected like any collection).
+        if matches!(op, BinOp::BitOr) && (matches!(l, Ty::Dict(..)) || matches!(r, Ty::Dict(..))) {
+            return self.dict_merge_result(l, r, span);
+        }
         if matches!(op, BinOp::Add) && matches!((l, r), (Ty::Deque(_), Ty::Deque(_))) {
             if !self.coercible(r, l) {
                 self.error(
@@ -11621,11 +12045,46 @@ impl Checker {
                     // is handled separately as an in-place extend (and also
                     // accepts `list[int]`), so it is not reached here.
                     Ty::ByteArray
-                } else if matches!(l, Ty::List(_)) && matches!(r, Ty::List(_)) {
-                    l.clone()
-                } else if matches!(l, Ty::VarTuple(_)) && matches!(r, Ty::VarTuple(_)) {
-                    // `tuple[T] + tuple[T]` concatenates into a new tuple[T] (#1475).
-                    l.clone()
+                } else if let (Ty::List(le), Ty::List(re)) | (Ty::VarTuple(le), Ty::VarTuple(re)) =
+                    (l, r)
+                {
+                    // `list[T] + list[T]` / `tuple[T] + tuple[T]` (#1475) copy
+                    // both operands' stored words into a new collection, so the
+                    // right side's elements must be stored as the left's
+                    // (#2493): `list[float64] + list[int64]` would read int
+                    // bits as floats, `list[str] + list[int64]` worse. An empty
+                    // (`Unknown`-element) side takes the other's type.
+                    if matches!(**le, Ty::Unknown) {
+                        r.clone()
+                    } else if matches!(**re, Ty::Unknown) {
+                        l.clone()
+                    } else if let Some((from, to)) =
+                        if matches!(**le, Ty::UntypedInt | Ty::UntypedFloat) {
+                            // An untyped literal display on the left adopts the
+                            // right side's element type.
+                            self.elem_reinterpret(le, re)
+                        } else {
+                            self.elem_reinterpret(re, le)
+                        }
+                    {
+                        self.error(
+                            ErrorCode::ZAP4012,
+                            format!(
+                                "cannot add {} and {}: {} elements are not stored as {} \
+                                 (build one collection instead, e.g. [*a, *b])",
+                                l.display(),
+                                r.display(),
+                                from.display(),
+                                to.display()
+                            ),
+                            span,
+                        );
+                        Ty::Unknown
+                    } else if matches!(**le, Ty::UntypedInt | Ty::UntypedFloat) {
+                        r.clone()
+                    } else {
+                        l.clone()
+                    }
                 } else {
                     self.error(
                         ErrorCode::ZAP4012,
@@ -12691,6 +13150,213 @@ impl Checker {
             .into_iter()
             .find(|s| self.forward_accepts(s, operand))
             .map(|s| s.ret.clone())
+    }
+
+    /// Can `sort()` / `sorted()` / `min()` / `max()` order elements of type
+    /// `t` without a `key=` (#2490)? The rule lowering's sort plan implements:
+    /// an integer, float, `bool`, `char`, `str` or `bytes` word; a tier-1
+    /// enum (its tag); a tuple whose fields are all orderable (compared field
+    /// by field); a value with a same-type `__cmp__` (`@derive(Ord)` or
+    /// hand-written, D-0047). A list, an `Optional`, a sum enum, a complex
+    /// number or an interface value is not orderable. An erased element stays
+    /// permissive.
+    fn sort_orderable(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Unknown | Ty::Py => true,
+            Ty::Float64
+            | Ty::Float32
+            | Ty::UntypedFloat
+            | Ty::Str
+            | Ty::Bytes
+            | Ty::Char
+            | Ty::Bool => true,
+            Ty::Bigint | Ty::Complex => false,
+            Ty::Tuple(fields) => fields.iter().all(|f| self.sort_orderable(f)),
+            t if t.is_int() => true,
+            Ty::Named(..) => self.is_tier1_enum(t) || self.has_same_type_order(t),
+            _ => false,
+        }
+    }
+
+    /// Report `ZAP4024` at `span` when `fname`'s elements of type `elem` are
+    /// not orderable and no `key=` was given (#2490).
+    fn check_sort_orderable(&mut self, fname: &str, elem: &Ty, span: Span) {
+        if !self.sort_orderable(elem) {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "{fname} over elements of type {} needs a key= projection to an \
+                     orderable key (an int, float, str, bytes, char, bool or a tuple of \
+                     those), or — for a struct — @derive(Ord) (or a __cmp__)",
+                    elem.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// Type an ordering `key=` argument against the element type `elem`
+    /// (#2491) and return the key's result type. A `lambda x: ...` is checked
+    /// with `x: elem`; a single-argument builtin (`len`, `abs`, `str`, `int`,
+    /// `float`, `ord`) is checked as `builtin(x)`; `str.method` as
+    /// `x.method()`; anything else must be a one-parameter function value. The
+    /// result must itself be orderable (ZAP4024 at the key). `Unknown` when
+    /// the key's type is erased.
+    /// Type a function argument `f` of a builtin (`what` names it in
+    /// diagnostics, e.g. `sorted() key=` or `map()`) applied to one value of
+    /// each type in `elems` (#2491/#2492), and return its result type. A
+    /// `lambda` is checked with its parameters bound to `elems`; a
+    /// single-argument builtin (`len`, `abs`, `str`, `int`, `float`, `ord`)
+    /// as `builtin(x)` and `str.method` as `x.method()` (one element type
+    /// only); anything else must be a function value taking those arguments.
+    /// `Unknown` when the function's type is erased or was reported.
+    fn type_fn_arg(&mut self, what: &str, key: &Expr, elems: &[Ty]) -> Ty {
+        let span = expr_span(key);
+        let item = "$key_item".to_string();
+        let unary = elems.len() == 1;
+        let elem = elems.first().cloned().unwrap_or(Ty::Unknown);
+        let elem = &elem;
+        let ret = match key {
+            Expr::Lambda { params, body, .. } => {
+                if params.len() != elems.len() {
+                    self.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "{what} must take {} argument(s), this lambda takes {}",
+                            elems.len(),
+                            params.len()
+                        ),
+                        span,
+                    );
+                    return Ty::Unknown;
+                }
+                self.push_scope();
+                for (p, t) in params.iter().zip(elems) {
+                    self.declare_param(p, t.clone(), span);
+                }
+                let bt = self.infer(body);
+                self.pop_scope();
+                bt
+            }
+            Expr::Name(n, _) if unary && self.lookup(n).is_none() && is_key_builtin(n) => {
+                self.push_scope();
+                self.declare_param(&item, elem.clone(), span);
+                let call = Expr::Call {
+                    callee: Box::new(key.clone()),
+                    args: vec![Arg {
+                        name: None,
+                        value: Expr::Name(item.clone(), span),
+                        spread: ArgSpread::None,
+                        span,
+                    }],
+                    span,
+                };
+                let bt = self.infer(&call);
+                self.pop_scope();
+                bt
+            }
+            Expr::Attr { base, name, .. }
+                if unary
+                    && matches!(base.as_ref(), Expr::Name(n, _) if n == "str" && self.lookup(n).is_none()) =>
+            {
+                self.push_scope();
+                self.declare_param(&item, elem.clone(), span);
+                let call = Expr::Call {
+                    callee: Box::new(Expr::Attr {
+                        base: Box::new(Expr::Name(item.clone(), span)),
+                        name: name.clone(),
+                        span,
+                    }),
+                    args: vec![],
+                    span,
+                };
+                let bt = self.infer(&call);
+                self.pop_scope();
+                bt
+            }
+            _ => match self.infer(key) {
+                Ty::Func(sig) => {
+                    let required = sig.params.iter().filter(|p| !p.has_default).count();
+                    if sig.params.len() < elems.len() || required > elems.len() {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "{what} must be a function of {} argument(s), found {}",
+                                elems.len(),
+                                Ty::Func(sig.clone()).display()
+                            ),
+                            span,
+                        );
+                        return Ty::Unknown;
+                    }
+                    for (e, p) in elems.iter().zip(&sig.params) {
+                        if !self.coercible(e, &p.ty) {
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!(
+                                    "{what} must accept the element type {}, found {}",
+                                    e.display(),
+                                    p.ty.display()
+                                ),
+                                span,
+                            );
+                            return Ty::Unknown;
+                        }
+                    }
+                    sig.ret.clone()
+                }
+                Ty::Unknown | Ty::Py => Ty::Unknown,
+                other => {
+                    self.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "{what} must be a function (a lambda, a def, or a \
+                             builtin such as len), found {}",
+                            other.display()
+                        ),
+                        span,
+                    );
+                    return Ty::Unknown;
+                }
+            },
+        };
+        match ret {
+            Ty::UntypedInt => Ty::Int64,
+            Ty::UntypedFloat => Ty::Float64,
+            other => other,
+        }
+    }
+
+    /// The element type of a builtin's iterable argument of type `t`
+    /// (#2492): a list / heap / deque element, `Unknown` for an erased value
+    /// or a numeric array, otherwise any iterable's element (`iter_element`),
+    /// with a located `ZAP4070` at `span` for a non-iterable.
+    fn builtin_iterable_elem(&mut self, t: &Ty, span: Span) -> Ty {
+        match t {
+            Ty::List(e) | Ty::Heap(e) | Ty::Deque(e) => (**e).clone(),
+            Ty::Unknown | Ty::Py | Ty::Array(..) => Ty::Unknown,
+            other => {
+                let other = other.clone();
+                self.iter_element(&other, span)
+            }
+        }
+    }
+
+    fn check_key_fn(&mut self, fname: &str, key: &Expr, elem: &Ty) -> Ty {
+        let span = expr_span(key);
+        let ret = self.type_fn_arg(&format!("{fname} key="), key, std::slice::from_ref(elem));
+        if !self.sort_orderable(&ret) {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "{fname} key= returns {}, which is not orderable (an int, float, \
+                     str, bytes, char, bool, a tuple of those, or a type with __cmp__)",
+                    ret.display()
+                ),
+                span,
+            );
+        }
+        ret
     }
 
     fn has_same_type_order(&self, ty: &Ty) -> bool {
@@ -14485,60 +15151,39 @@ impl Checker {
                         // reduce it to a loose scalar, exactly as the pre-#2291
                         // `Unknown` array did (the ZIR computes the real scalar).
                         Ty::Unknown | Ty::Array(..) => Ty::Unknown,
+                        // Any other iterable (#2492): a set, a dict (its keys), a
+                        // tuple, a range, a str, a generator or a user `__iter__`
+                        // type, reduced like `sorted()` does. A single scalar is
+                        // a located ZAP4070 from `iter_element`.
                         other => {
-                            self.error(
-                                ErrorCode::ZAP4024,
-                                format!(
-                                    "{fname}() of a single argument needs a list (the \
-                                     iterable form), got {} (a single scalar has no \
-                                     {fname}; pass two or more, or a list)",
-                                    other.display()
-                                ),
-                                span,
-                            );
-                            return Ty::Unknown;
+                            let other = other.clone();
+                            if self.iterable_elem(&other).is_none() {
+                                self.iter_element(&other, expr_span(&positionals[0].value));
+                                return Ty::Unknown;
+                            }
+                            self.iter_element(&other, expr_span(&positionals[0].value))
                         }
                     };
-                    // orderable element (no key=): int/float/str/char/bool.
-                    let orderable = |t: &Ty| {
-                        matches!(t, Ty::Unknown)
-                            || t.is_int()
-                            || matches!(
-                                t,
-                                Ty::Float64
-                                    | Ty::Float32
-                                    | Ty::UntypedFloat
-                                    | Ty::Str
-                                    | Ty::Char
-                                    | Ty::Bool
-                            )
-                    };
-                    if let Some(ka) = key_arg {
+                    match key_arg {
                         // key= projects each element to an orderable key; the
-                        // result is still the element type. The function value is
-                        // inferred (so it is checked); its precise fn(T)->K shape
-                        // is validated in lowering.
-                        self.infer(&ka.value);
-                    } else if !(orderable(&elem_ty)
-                        || matches!(seq_ty, Ty::Heap(_)) && modules::heap::is_orderable(&elem_ty))
-                        && !self.has_same_type_order(&elem_ty)
-                    {
+                        // result is still the element type (#2491: a lambda or
+                        // a builtin such as `len` is typed against the element).
+                        Some(ka) if !matches!(ka.value, Expr::None(_)) => {
+                            self.check_key_fn(&format!("{fname}()"), &ka.value, &elem_ty);
+                        }
                         // An ordered value struct — one that provides `__cmp__`
                         // via `@derive(Ord)` or hand-written (D-0047) — is
                         // reduced directly by that `__cmp__`, matching the
                         // `< <= > >=` operators and `sort`/`sorted` (#2329). Only
-                        // an element that is neither an orderable scalar nor
+                        // an element that is neither orderable nor
                         // `__cmp__`-comparable needs a `key=` projection.
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            format!(
-                                "{fname}() over a list of {} needs a key= projection \
-                                 to an orderable key (int, float, str, char, or bool), \
-                                 or — for a value struct — @derive(Ord) (or a __cmp__)",
-                                elem_ty.display()
-                            ),
-                            span,
-                        );
+                        _ => {
+                            if !(matches!(seq_ty, Ty::Heap(_))
+                                && modules::heap::is_orderable(&elem_ty))
+                            {
+                                self.check_sort_orderable(&format!("{fname}()"), &elem_ty, span);
+                            }
+                        }
                     }
                     if let Some(da) = default_arg {
                         // The default (returned for an empty list) must be
@@ -15004,21 +15649,10 @@ impl Checker {
                         }
                         return Ty::Bool;
                     }
+                    // Any iterable, any element type (#2492): each element is
+                    // tested by its truthiness, as in Python.
                     let t = self.infer(&args[0].value);
-                    match &t {
-                        Ty::Unknown => {}
-                        Ty::List(e) if matches!(**e, Ty::Bool | Ty::Unknown) => {}
-                        Ty::Heap(_) => {}
-                        _ => self.error(
-                            ErrorCode::ZAP4024,
-                            format!(
-                                "{fname}() expects a list[bool], got {} (other iterables \
-                                 and non-bool elements are follow-ups)",
-                                t.display()
-                            ),
-                            span,
-                        ),
-                    }
+                    self.builtin_iterable_elem(&t, expr_span(&args[0].value));
                     return Ty::Bool;
                 }
                 // `reversed(xs)` (#1285): a NEW list with the elements of `xs` in
@@ -15190,7 +15824,12 @@ impl Checker {
                 // with precise types.
                 "sorted" => {
                     let mut result = Ty::Unknown;
+                    let mut key_arg: Option<&Arg> = None;
                     for a in args {
+                        if a.name.as_deref() == Some("key") {
+                            key_arg = Some(a);
+                            continue;
+                        }
                         let at = self.infer(&a.value);
                         if a.name.is_none() {
                             match &at {
@@ -15220,6 +15859,22 @@ impl Checker {
                                 }
                             }
                         }
+                    }
+                    // #2490/#2491: the key (typed against the element) or the
+                    // element itself must be orderable — a located error here,
+                    // not an unlocated one from lowering.
+                    let elem = match &result {
+                        Ty::List(e) => (**e).clone(),
+                        _ => Ty::Unknown,
+                    };
+                    match key_arg {
+                        Some(k) if matches!(k.value, Expr::None(_)) => {
+                            self.check_sort_orderable("sorted()", &elem, span)
+                        }
+                        Some(k) => {
+                            self.check_key_fn("sorted()", &k.value, &elem);
+                        }
+                        None => self.check_sort_orderable("sorted()", &elem, span),
                     }
                     return result;
                 }
@@ -15496,22 +16151,8 @@ impl Checker {
                             );
                         }
                     }
-                    let elem = match &t {
-                        Ty::List(e) | Ty::Heap(e) => (**e).clone(),
-                        Ty::Unknown => Ty::Unknown,
-                        other => {
-                            self.error(
-                                ErrorCode::ZAP4024,
-                                format!(
-                                    "enumerate() expects a list, got {} (other iterables \
-                                     are a follow-up)",
-                                    other.display()
-                                ),
-                                span,
-                            );
-                            Ty::Unknown
-                        }
-                    };
+                    // Any iterable (#2492).
+                    let elem = self.builtin_iterable_elem(&t, expr_span(&args[0].value));
                     return Ty::List(Box::new(Ty::Tuple(vec![Ty::Int64, elem])));
                 }
                 // `zip(a, b, …)` (#1302): an iterable of tuples, truncating to the
@@ -15521,7 +16162,7 @@ impl Checker {
                     if args.len() < 2 || args.iter().any(|a| a.name.is_some()) {
                         self.error(
                             ErrorCode::ZAP4025,
-                            "zip(a, b, …) takes two or more positional list arguments".to_string(),
+                            "zip(a, b, …) takes two or more positional iterables".to_string(),
                             span,
                         );
                         for a in args {
@@ -15531,23 +16172,9 @@ impl Checker {
                     }
                     let mut parts = Vec::with_capacity(args.len());
                     for a in args {
+                        // Any iterable (#2492).
                         let t = self.infer(&a.value);
-                        let e = match &t {
-                            Ty::List(e) | Ty::Heap(e) => (**e).clone(),
-                            Ty::Unknown => Ty::Unknown,
-                            other => {
-                                self.error(
-                                    ErrorCode::ZAP4024,
-                                    format!(
-                                        "zip() expects list arguments, got {} (other \
-                                         iterables are a follow-up)",
-                                        other.display()
-                                    ),
-                                    span,
-                                );
-                                Ty::Unknown
-                            }
-                        };
+                        let e = self.builtin_iterable_elem(&t, expr_span(&a.value));
                         parts.push(e);
                     }
                     return Ty::List(Box::new(Ty::Tuple(parts)));
@@ -15576,29 +16203,25 @@ impl Checker {
                     }
                     // The result element type is the callee's return type when it
                     // is a named function; otherwise loose.
-                    let ret_ty = match &args[0].value {
-                        Expr::Name(f, _) => self
-                            .sigs
-                            .get(f)
-                            .map(|s| s.ret.clone())
-                            .unwrap_or(Ty::Unknown),
-                        _ => Ty::Unknown,
-                    };
-                    self.infer(&args[0].value);
+                    // Any iterables (#2492); a lambda or a builtin such as
+                    // `str` is typed against their element types (#2491).
+                    let mut elems = Vec::with_capacity(args.len() - 1);
                     for a in &args[1..] {
                         let t = self.infer(&a.value);
-                        if !matches!(t, Ty::List(_) | Ty::Heap(_) | Ty::Unknown) {
-                            self.error(
-                                ErrorCode::ZAP4024,
-                                format!(
-                                    "map() iterables must be lists, got {} (other \
-                                     iterables are a follow-up)",
-                                    t.display()
-                                ),
-                                span,
-                            );
-                        }
+                        elems.push(self.builtin_iterable_elem(&t, expr_span(&a.value)));
                     }
+                    let ret_ty = match &args[0].value {
+                        Expr::Name(f, _)
+                            if self.lookup(f).is_none() && self.sigs.contains_key(f) =>
+                        {
+                            self.infer(&args[0].value);
+                            self.sigs
+                                .get(f)
+                                .map(|s| s.ret.clone())
+                                .unwrap_or(Ty::Unknown)
+                        }
+                        f => self.type_fn_arg("map()", f, &elems),
+                    };
                     return Ty::List(Box::new(ret_ty));
                 }
                 // `filter(pred, list)` (#1390): a fresh `list[T]` of the elements
@@ -15620,35 +16243,14 @@ impl Checker {
                         }
                         return Ty::Unknown;
                     }
+                    // Any iterable (#2492). `filter(None, xs)` keeps the truthy
+                    // elements, as in Python; a lambda / builtin predicate is
+                    // typed against the element (#2491).
                     let t = self.infer(&args[1].value);
-                    let elem = match &t {
-                        Ty::List(e) | Ty::Heap(e) => (**e).clone(),
-                        Ty::Unknown => Ty::Unknown,
-                        other => {
-                            self.error(
-                                ErrorCode::ZAP4024,
-                                format!(
-                                    "filter() expects a list, got {} (other iterables \
-                                     are a follow-up)",
-                                    other.display()
-                                ),
-                                span,
-                            );
-                            Ty::Unknown
-                        }
-                    };
-                    // `filter(None, xs)` keep-truthy is a flagged decision, deferred.
-                    if matches!(&args[0].value, Expr::None(_)) {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "filter(None, xs) (keep the truthy elements) is a follow-up \
-                             (#1390); pass a predicate function for now"
-                                .to_string(),
-                            span,
-                        );
-                        return Ty::List(Box::new(elem));
+                    let elem = self.builtin_iterable_elem(&t, expr_span(&args[1].value));
+                    if !matches!(&args[0].value, Expr::None(_)) {
+                        self.type_fn_arg("filter()", &args[0].value, std::slice::from_ref(&elem));
                     }
-                    self.infer(&args[0].value);
                     return Ty::List(Box::new(elem));
                 }
                 "len" => {
@@ -17940,7 +18542,7 @@ impl Checker {
                             } else {
                                 n
                             };
-                            self.check_keyword_arg(&sig, &key, n, &at, aspan);
+                            self.check_keyword_arg(&sig, &key, n, &at, &a.value);
                             keyword_tys.push((n.to_string(), at, aspan));
                         }
                         None => {
@@ -17962,6 +18564,12 @@ impl Checker {
                                             self.conformance_detail(&at, &p.ty),
                                         ),
                                         aspan,
+                                    );
+                                } else if let Some(p) = sig.params.get(pidx + 1) {
+                                    self.check_no_collection_reinterpret(
+                                        &a.value,
+                                        &at,
+                                        &p.ty.clone(),
                                     );
                                 }
                             }
@@ -18055,7 +18663,7 @@ impl Checker {
                         let aspan = expr_span(&a.value);
                         match &a.name {
                             Some(n) => {
-                                self.check_keyword_arg(&sig, &key, n, &at, aspan);
+                                self.check_keyword_arg(&sig, &key, n, &at, &a.value);
                                 keyword_tys.push((n.clone(), at, aspan));
                             }
                             None => {
@@ -18082,6 +18690,12 @@ impl Checker {
                                                 self.conformance_detail(&at, &p.ty),
                                             ),
                                             aspan,
+                                        );
+                                    } else if let Some(p) = sig.params.get(pidx + 1) {
+                                        self.check_no_collection_reinterpret(
+                                            &a.value,
+                                            &at,
+                                            &p.ty.clone(),
                                         );
                                     }
                                 }
@@ -18661,14 +19275,27 @@ impl Checker {
                         span,
                     );
                 }
+                // Any iterable of `str` (#2492): a set, a dict's keys, a tuple,
+                // a generator, ...
                 for a in args {
                     let at = self.infer(&a.value);
-                    if !matches!(&at, Ty::List(elem) | Ty::Heap(elem) if assignable(elem, &Ty::Str))
-                        && !matches!(at, Ty::Unknown)
-                    {
+                    if matches!(at, Ty::Unknown | Ty::Py) {
+                        continue;
+                    }
+                    let iterable = matches!(at, Ty::List(_) | Ty::Heap(_) | Ty::Deque(_))
+                        || self.iterable_elem(&at).is_some();
+                    let elem = if iterable {
+                        self.builtin_iterable_elem(&at, expr_span(&a.value))
+                    } else {
+                        Ty::Unknown
+                    };
+                    if !iterable || !(assignable(&elem, &Ty::Str) || matches!(elem, Ty::Char)) {
                         self.error(
                             ErrorCode::ZAP4024,
-                            format!("str.join() expects a list[str], found {}", at.display()),
+                            format!(
+                                "str.join() expects an iterable of str, found {}",
+                                at.display()
+                            ),
                             expr_span(&a.value),
                         );
                     }
@@ -19569,13 +20196,23 @@ impl Checker {
                         self.infer(&a.value);
                     }
                 } else {
+                    // Any iterable whose elements convert to this list's
+                    // element (#2493): `extend` appends element by element,
+                    // so each one is converted (an int into a float list,
+                    // `T` into `Optional[T]`), never reinterpreted.
                     let at = self.infer(&args[0].value);
-                    let want = Ty::List(Box::new(elem.clone()));
-                    if !assignable(&at, &want) && !matches!(at, Ty::Unknown) {
+                    let item = match &at {
+                        Ty::List(e) => Some((**e).clone()),
+                        Ty::Unknown | Ty::Py => None,
+                        other => self.iterable_elem(other),
+                    };
+                    let ok = matches!(at, Ty::Unknown | Ty::Py)
+                        || item.is_some_and(|it| self.coercible(&it, elem));
+                    if !ok {
                         self.error(
                             ErrorCode::ZAP4024,
                             format!(
-                                "list.extend() expects a list[{}], found {}",
+                                "list.extend() expects an iterable of {}, found {}",
                                 elem.display(),
                                 at.display()
                             ),
@@ -19715,6 +20352,49 @@ impl Checker {
                     }
                 }
                 Ty::Int64
+            }
+            // sort(key=None, reverse=False) -> unit (#336): sorts in place. The
+            // key (typed against the element, #2491) or the element itself must
+            // be orderable — located here rather than failing in lowering
+            // (#2490).
+            "sort" => {
+                let mut key_arg: Option<&Arg> = None;
+                for a in args {
+                    match a.name.as_deref() {
+                        Some("key") => key_arg = Some(a),
+                        Some("reverse") => {
+                            self.infer(&a.value);
+                        }
+                        Some(other) => {
+                            self.error(
+                                ErrorCode::ZAP4023,
+                                format!(
+                                    "list.sort() got an unexpected keyword argument '{other}' \
+                                     (expected 'key' and/or 'reverse')"
+                                ),
+                                expr_span(&a.value),
+                            );
+                            self.infer(&a.value);
+                        }
+                        None => {
+                            self.error(
+                                ErrorCode::ZAP4025,
+                                "list.sort() takes only the keyword arguments 'key' and \
+                                 'reverse'"
+                                    .to_string(),
+                                expr_span(&a.value),
+                            );
+                            self.infer(&a.value);
+                        }
+                    }
+                }
+                match key_arg {
+                    Some(k) if !matches!(k.value, Expr::None(_)) => {
+                        self.check_key_fn("list.sort()", &k.value, elem);
+                    }
+                    _ => self.check_sort_orderable("list.sort()", elem, span),
+                }
+                Ty::Unit
             }
             // reverse() -> unit (#1095): reverse the elements in place.
             "reverse" => {
@@ -20123,7 +20803,7 @@ impl Checker {
                 // no transient owned key.
                 if i == 0
                     && (n == 1 || n == 2)
-                    && !self.coercible_key(&at, k)
+                    && !self.coercible_probe_key(&at, k)
                     && !matches!(at, Ty::Unknown)
                     && !(matches!(at, Ty::StrView) && *k == Ty::Str)
                     && !(matches!(at, Ty::BytesView) && *k == Ty::Bytes)
@@ -20291,7 +20971,8 @@ impl Checker {
     /// A keyword naming an ordinary parameter is checked against it; any other
     /// keyword is collected by a `**kwargs` parameter (#601), checked against
     /// its value type `V`; without such a parameter it is an unknown keyword.
-    fn check_keyword_arg(&mut self, sig: &FnSig, fname: &str, name: &str, at: &Ty, at_span: Span) {
+    fn check_keyword_arg(&mut self, sig: &FnSig, fname: &str, name: &str, at: &Ty, value: &Expr) {
+        let at_span = expr_span(value);
         // A keyword never binds the collector itself (`def f(V **kw)` then
         // `f(kw=1)` puts `kw` into the dict, exactly like Python). A parameter
         // declared before the bare `/` separator is positional-only (#602) and
@@ -20316,6 +20997,8 @@ impl Checker {
                         ),
                         at_span,
                     );
+                } else {
+                    self.check_no_collection_reinterpret(value, at, &p.ty);
                 }
             }
             None if sig
@@ -20348,6 +21031,8 @@ impl Checker {
                             ),
                             at_span,
                         );
+                    } else {
+                        self.check_no_collection_reinterpret(value, at, &kw.ty);
                     }
                 }
                 None => self.error(
@@ -20448,6 +21133,8 @@ impl Checker {
                         ),
                         expr_span(&a.value),
                     );
+                } else {
+                    self.check_no_collection_reinterpret(&a.value, &at, &pt);
                 }
             }
         }
@@ -20456,7 +21143,7 @@ impl Checker {
             let name = a.name.clone().unwrap();
             let at = self.infer(&a.value);
             keyword_tys.push((name.clone(), at.clone(), expr_span(&a.value)));
-            self.check_keyword_arg(sig, fname, &name, &at, expr_span(&a.value));
+            self.check_keyword_arg(sig, fname, &name, &at, &a.value);
         }
 
         // Generic consistency (#1545) + return-type binding (#1623): when the
@@ -20830,6 +21517,8 @@ impl Checker {
                         ),
                         expr_span(&a.value),
                     );
+                } else {
+                    self.check_no_collection_reinterpret(&a.value, &at, &pt);
                 }
             }
             pos_idx += 1;
@@ -20945,7 +21634,7 @@ impl Checker {
         {
             let name = a.name.clone().unwrap();
             let at = self.infer(&a.value);
-            self.check_keyword_arg(sig, fname, &name, &at, expr_span(&a.value));
+            self.check_keyword_arg(sig, fname, &name, &at, &a.value);
         }
 
         // The `**` spread must be a `dict[str, V]` feeding a `**kwargs` collector.
@@ -21081,6 +21770,8 @@ impl Checker {
                         ),
                         expr_span(&a.value),
                     );
+                } else {
+                    self.check_no_collection_reinterpret(&a.value, &at, &field.ty.clone());
                 }
             }
         }
@@ -21937,6 +22628,12 @@ fn bits_for(n: u64) -> u64 {
 /// *negative* literal into an unsigned slot is rejected here (the literal is
 /// sign-agnostic to `assignable`, which is why the sign check lives at the
 /// checker, where the value is known).
+/// The single-argument builtins usable as an ordering `key=` function value
+/// (#2491). Mirrors lowering's `is_key_builtin`.
+fn is_key_builtin(name: &str) -> bool {
+    matches!(name, "len" | "abs" | "str" | "int" | "float" | "ord")
+}
+
 fn int_ty_range(t: &Ty) -> Option<(i128, i128)> {
     Some(match t {
         Ty::Int8 => (i8::MIN as i128, i8::MAX as i128),
@@ -28993,14 +29690,10 @@ def main():
     }
 
     #[test]
-    fn filter_none_is_a_deferred_follow_up() {
-        // `filter(None, xs)` (keep-truthy) is a flagged decision, deferred: a
-        // clean error pointing at the follow-up, not a silent accept.
-        let msg = err_text("def main():\n    auto xs = filter(None, [0, 1, 2])\n");
-        assert!(
-            msg.contains("filter(None") && msg.contains("#1390"),
-            "filter(None, …) must be a clean deferral; got:\n{msg}"
-        );
+    fn filter_none_keeps_the_truthy_elements() {
+        // `filter(None, xs)` keeps the truthy elements, as in Python (#2492);
+        // the element type is preserved.
+        ok("def main():\n    list[int64] xs = filter(None, [0, 1, 2])\n    print(xs)\n");
     }
 
     #[test]
@@ -31522,10 +32215,11 @@ def main():
         ok("def main():\n    int32 a = 1\n    int64 r = max(a, 2, 3)\n    print(r)\n");
         // A single list argument is the iterable form (#1299): valid.
         ok("def main():\n    auto xs = [3, 1, 2]\n    int64 r = min(xs)\n    print(r)\n");
-        // A single *scalar* argument is not a sequence: rejected (needs a list).
+        // A single *scalar* argument is not iterable: a located ZAP4070
+        // (#2492: the one-argument form takes any iterable).
         assert!(has_code(
             "def main():\n    print(min(1))\n",
-            ErrorCode::ZAP4024
+            ErrorCode::ZAP4070
         ));
         // Zero positional arguments is an arity error.
         assert!(has_code(
@@ -31679,10 +32373,12 @@ def main():
             "def main():\n    int64 x = any([True])\n    print(x)\n",
             ErrorCode::ZAP4001
         ));
-        // A non-bool element list is rejected (follow-up).
+        // Any element type is tested by its truthiness (#2492), and any
+        // iterable is accepted; a non-iterable is a located ZAP4070.
+        ok("def main():\n    print(all([1, 2, 3]), any({\"\"}), all(range(3)))\n");
         assert!(has_code(
-            "def main():\n    print(all([1, 2, 3]))\n",
-            ErrorCode::ZAP4024
+            "def main():\n    print(all(5))\n",
+            ErrorCode::ZAP4070
         ));
         // Arity and keywords.
         assert!(has_code(
@@ -31846,10 +32542,11 @@ def main():
             "def main():\n    for i, x in enumerate([1], 2, 3):\n        print(i)\n",
             ErrorCode::ZAP4025
         ));
-        // A non-list is rejected.
+        // Any iterable is accepted (#2492); a non-iterable is ZAP4070.
+        ok("def main():\n    for i, x in enumerate({1, 2}):\n        print(i)\n");
         assert!(has_code(
             "def main():\n    for i, x in enumerate(5):\n        print(i)\n",
-            ErrorCode::ZAP4024
+            ErrorCode::ZAP4070
         ));
     }
 
