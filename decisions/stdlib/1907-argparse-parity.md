@@ -60,3 +60,13 @@ soon as the action fires, including inside a subcommand. The result exposes
 `help_requested()` or `version_requested()`. The version value supports
 `%(prog)s` interpolation. The application decides what to print and when
 to exit.
+
+## Positional allocation (#1908)
+
+Each contiguous run of positional words matches the largest possible prefix
+of remaining declarations. Variable arities leave room for the minimum
+arity of later declarations in that run. A subparser occupies the position
+where it was declared, and the child receives its argv suffix with room for
+required positionals that follow the subparser. Completion uses the same
+positional widths. The `--` separator lets option-shaped words participate
+in a positional run.

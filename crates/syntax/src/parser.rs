@@ -4968,6 +4968,7 @@ struct ArgumentParser:
     list[Argument] _pos = []
     int64 _next_order = 0
     bool _has_sub = False
+    int64 _sub_index = 0
     str _sub_dest = \"command\"
     list[str] _sub_names = []
     list[str] _sub_help = []
@@ -5160,7 +5161,10 @@ struct ArgumentParser:
     # `required` makes an absent command a parse error; `title`/`description`/
     # `metavar` steer help rendering.
     def add_subparsers(self, str dest=\"command\", str title=\"\", str description=\"\", str metavar=\"\", str prog=\"\", str help=\"\", bool required=False) -> SubParsers:
+        if self._has_sub:
+            raise ValueError(\"cannot have multiple subparser arguments\")
         self._has_sub = True
+        self._sub_index = len(self._pos)
         self._sub_dest = dest
         self._sub_title = title
         self._sub_desc = description
@@ -5341,21 +5345,40 @@ struct ArgumentParser:
                 pending_opt = pending
                 invalid = invalid or bad
             else:
-                if cur._has_sub and pos_i >= len(cur._pos):
-                    auto si = cur._find_sub(tok)
-                    if si < 0:
-                        invalid = True
-                    else:
-                        path.append(tok)
-                        cur = cur._sub_parsers[si]
+                auto indices, end, literal = cur._positional_run(words, i, len(words), not opts_allowed)
+                auto available = len(indices)
+                if end == len(words) and (literal or prefix == \"\" or not cur._looks_option(prefix)):
+                    available = available + 1
+                auto widths = cur._positional_widths(pos_i, available)
+                auto used = 0
+                auto entered_child = False
+                for width in widths:
+                    if used + width > len(indices):
+                        break
+                    if cur._is_sub_slot(pos_i):
+                        auto word_index = indices[used]
+                        auto command = words[word_index]
+                        auto child = cur._find_sub(command)
+                        if child < 0:
+                            invalid = True
+                            i = word_index + 1
+                            break
+                        path.append(command)
+                        cur = cur._sub_parsers[child]
                         pos_i = 0
-                    i = i + 1
-                else:
-                    if pos_i >= len(cur._pos):
+                        opts_allowed = True
+                        i = word_index + 1
+                        entered_child = True
+                        break
+                    if width == 0 and used == len(indices):
+                        break
+                    used = used + width
+                    pos_i = pos_i + 1
+                if not entered_child:
+                    if used < len(indices) and not (end == len(words) and len(widths) > 0):
                         invalid = True
-                    else:
-                        pos_i = pos_i + 1
-                    i = i + 1
+                    opts_allowed = not literal
+                    i = end
         CompletionContext ctx = CompletionContext()
         ctx.command_path = path
         ctx.options_allowed = opts_allowed
@@ -5405,8 +5428,12 @@ struct ArgumentParser:
                         cands.append(a.alias)
             ctx.candidates = cands
             return ctx
-        # Otherwise the cursor word is a subcommand or the next positional.
-        if cur._has_sub and pos_i >= len(cur._pos):
+        # Allocate the cursor as one more positional word, without binding it.
+        for width in cur._positional_widths(pos_i, 1):
+            if width > 0:
+                break
+            pos_i = pos_i + 1
+        if cur._is_sub_slot(pos_i):
             ctx.kind = \"subcommand\"
             ctx.active_dest = cur._sub_dest
             for nm in cur._sub_names:
@@ -5418,8 +5445,8 @@ struct ArgumentParser:
             ctx.candidates = cands
             return ctx
         ctx.kind = \"positional\"
-        if pos_i < len(cur._pos):
-            Argument pa = cur._pos[pos_i]
+        if pos_i < cur._slot_count():
+            Argument pa = cur._positional_at(pos_i)
             ctx.active_dest = pa.dest
             # A hidden positional (#1702/#1716) is still the completion target but
             # offers no choice suggestions, like a hidden option.
@@ -5698,36 +5725,81 @@ struct ArgumentParser:
             self._bind_value(ns, a, value)
         return end
 
-    # Consume a positional-argument declaration `a` at `i`, honoring `nargs`
-    # (#1713 G2); returns the index after the consumed tokens.
-    def _take_positional(self, Namespace ns, list[str] argv, int64 i, Argument a, bool end_of_opts) -> int64:
-        self._begin_values(ns, a)
-        auto n = len(argv)
-        if a.nargs == \"*\" or a.nargs == \"+\" or a.nargs == \"...\":
-            auto got = 0
-            while i < n and (end_of_opts or (not self._looks_option(argv[i]) and argv[i] != \"--\")):
-                self._bind_value(ns, a, argv[i])
-                got = got + 1
-                i = i + 1
-            if a.nargs == \"+\" and got == 0:
-                raise \"the following arguments are required: \" + a.name
-            return i
-        elif a.nargs == \"?\":
-            self._bind_value(ns, a, argv[i])
-            return i + 1
-        elif len(a.nargs) > 0 and a.nargs.isdigit():
-            auto need = int(a.nargs)
-            auto c = 0
-            while c < need:
-                if i >= n or (not end_of_opts and (self._looks_option(argv[i]) or argv[i] == \"--\")):
-                    raise \"the following arguments are required: \" + a.name
-                self._bind_value(ns, a, argv[i])
-                i = i + 1
-                c = c + 1
-            return i
-        else:
-            self._bind_value(ns, a, argv[i])
-            return i + 1
+    def _slot_count(self) -> int64:
+        if self._has_sub:
+            return len(self._pos) + 1
+        return len(self._pos)
+
+    def _is_sub_slot(self, int64 slot) -> bool:
+        return self._has_sub and slot == self._sub_index
+
+    def _positional_at(self, int64 slot) -> Argument:
+        if self._has_sub and slot > self._sub_index:
+            return self._pos[slot - 1]
+        return self._pos[slot]
+
+    def _slot_min(self, int64 slot) -> int64:
+        if self._is_sub_slot(slot):
+            return 1
+        return __argparse_min_arity(self._positional_at(slot).nargs)
+
+    def _slot_max(self, int64 slot) -> int64:
+        if self._is_sub_slot(slot):
+            return 1
+        return __argparse_max_arity(self._positional_at(slot).nargs)
+
+    # First find the largest prefix of declarations that can match this run.
+    # Then distribute its surplus greedily, reserving every later minimum.
+    def _positional_widths(self, int64 start, int64 available) -> list[int64]:
+        list[int64] widths = []
+        auto end = start
+        auto surplus = available
+        while end < self._slot_count():
+            auto minimum = self._slot_min(end)
+            if minimum > surplus:
+                break
+            surplus = surplus - minimum
+            end = end + 1
+        for slot in range(start, end):
+            auto minimum = self._slot_min(slot)
+            auto maximum = self._slot_max(slot)
+            auto width = minimum + surplus
+            if maximum >= 0 and width > maximum:
+                width = maximum
+            widths.append(width)
+            surplus = surplus - (width - minimum)
+        return widths
+
+    # The separator is omitted from the positional run but its raw index is
+    # preserved for forwarding the untouched tail to a selected child parser.
+    def _positional_run(self, list[str] argv, int64 start, int64 stop, bool literal) -> (list[int64], int64, bool):
+        list[int64] indices = []
+        auto end = start
+        while end < stop:
+            auto token = argv[end]
+            if not literal and token == \"--\":
+                literal = True
+            elif not literal and self._looks_option(token):
+                break
+            else:
+                indices.append(end)
+            end = end + 1
+        return (indices, end, literal)
+
+    # A child owns the remaining tail after its command, with the minimum
+    # required suffix reserved for positionals declared after the subparser.
+    def _subparser_end(self, list[str] argv, int64 start, int64 stop) -> int64:
+        auto needed = 0
+        for slot in range(self._sub_index + 1, self._slot_count()):
+            needed = needed + self._slot_min(slot)
+        auto end = stop
+        while end > start and needed > 0:
+            auto token = argv[end - 1]
+            if token == \"--\" or self._looks_option(token):
+                return stop
+            end = end - 1
+            needed = needed - 1
+        return end
 
     # Parse and completion share the same decomposition of an option token.
     def _consume_opt(self, Namespace ns, list[str] argv, int64 i, list[int64] mx_seen, list[str] extras) -> int64:
@@ -5755,51 +5827,58 @@ struct ArgumentParser:
                 return self._take_values(ns, argv, i + 1, a, name)
         return i + 1
 
-    # The core scan: walk argv from `start`, binding optionals, positionals and
-    # (when enabled) a subcommand that consumes the remaining argv into a child
-    # parser. Unknown tokens go to `extras` when `known`; `intermixed` is a hint
-    # kept for API symmetry (the token-by-token walk already interleaves
-    # positionals and optionals). Runs the required checks at the end unless help
-    # or the version action fired.
+    # Bind a positional run at a time, interleaved with individual options.
     def _parse_into(self, Namespace ns, list[str] argv, int64 start, list[str] extras, bool intermixed):
         list[int64] mx_seen = []
-        for r in self._mx_required:
+        for required in self._mx_required:
             mx_seen.append(-1)
         auto pos_i = 0
         auto i = start
-        auto n = len(argv)
-        auto end_of_opts = False
-        while i < n and not ns._help and not ns._version:
-            auto tok = argv[i]
-            if not end_of_opts and tok == \"--\":
-                # End-of-options sentinel (#1507): consume it and treat every
-                # remaining token as a literal positional, like Python argparse.
-                end_of_opts = True
+        auto stop = len(argv)
+        auto literal = False
+        while i < stop and not ns._help and not ns._version:
+            auto token = argv[i]
+            if not literal and token == \"--\":
+                literal = True
                 i = i + 1
-            elif not end_of_opts and self._looks_option(tok):
+            elif not literal and self._looks_option(token):
                 i = self._consume_opt(ns, argv, i, mx_seen, extras)
             else:
-                if self._has_sub and pos_i >= len(self._pos):
-                    auto si = self._find_sub(tok)
-                    if si < 0:
-                        raise \"argument \" + self._sub_dest + \": invalid choice: \" + tok
-                    ns._vals[self._sub_dest] = tok
-                    ns._present[self._sub_dest] = True
-                    ArgumentParser child = self._sub_parsers[si]
-                    child._fill_defaults(ns)
-                    child._parse_into(ns, argv, i + 1, extras, intermixed)
-                    i = n
-                else:
-                    if pos_i >= len(self._pos):
-                        extras.append(tok)
-                        i = i + 1
-                    else:
-                        Argument a = self._pos[pos_i]
-                        auto next_i = self._take_positional(ns, argv, i, a, end_of_opts)
-                        if next_i > i:
-                            self._mx_mark(a, a.name, mx_seen)
-                        i = next_i
+                auto indices, end, next_literal = self._positional_run(argv, i, stop, literal)
+                auto consumed = 0
+                auto selected = False
+                for width in self._positional_widths(pos_i, len(indices)):
+                    if width == 0 and consumed == len(indices) and end < stop:
+                        break
+                    if self._is_sub_slot(pos_i):
+                        auto command_index = indices[consumed]
+                        auto command = argv[command_index]
+                        auto child_index = self._find_sub(command)
+                        if child_index < 0:
+                            raise \"argument \" + self._sub_dest + \": invalid choice: \" + command
+                        ns._vals[self._sub_dest] = command
+                        ns._present[self._sub_dest] = True
+                        ArgumentParser child = self._sub_parsers[child_index]
+                        auto child_end = self._subparser_end(argv, command_index + 1, stop)
+                        child._fill_defaults(ns)
+                        child._parse_into(ns, argv[command_index + 1:child_end], 0, extras, intermixed)
+                        i = child_end
                         pos_i = pos_i + 1
+                        selected = True
+                        break
+                    Argument a = self._positional_at(pos_i)
+                    if width > 0:
+                        self._mx_mark(a, a.name, mx_seen)
+                        self._begin_values(ns, a)
+                        for index in indices[consumed:consumed + width]:
+                            self._bind_value(ns, a, argv[index])
+                    consumed = consumed + width
+                    pos_i = pos_i + 1
+                if not selected:
+                    for index in indices[consumed:]:
+                        extras.append(argv[index])
+                    i = end
+                    literal = next_literal
         if not ns._help and not ns._version:
             self._check_required(ns, pos_i, mx_seen)
             self._validate_defaults(ns)
@@ -5817,10 +5896,11 @@ struct ArgumentParser:
     # positional is not required (#1713 G2/G11).
     def _check_required(self, Namespace ns, int64 pos_consumed, list[int64] mx_seen):
         auto k = pos_consumed
-        while k < len(self._pos):
-            Argument miss = self._pos[k]
-            if miss.nargs != \"*\" and miss.nargs != \"?\" and miss.nargs != \"...\":
-                raise \"the following arguments are required: \" + miss.name
+        while k < self._slot_count():
+            if not self._is_sub_slot(k):
+                Argument miss = self._positional_at(k)
+                if __argparse_min_arity(miss.nargs) > 0:
+                    raise \"the following arguments are required: \" + miss.name
             k = k + 1
         for a in self._opts:
             if a.required and not ns._present[a.dest]:

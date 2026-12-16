@@ -149,6 +149,46 @@ def terminal_actions():
     assert not prefixed.completion_context(["+h"], "").invalid
 
 
+def positional_allocation():
+    auto p = argparse.ArgumentParser(prog="cp")
+    p.add_argument("--flag", action="store_true")
+    p.add_argument("src", nargs="+")
+    p.add_argument("dst")
+    auto ns = p.parse_args(["a", "b", "c"])
+    assert ns.get_list("src") == ["a", "b"]
+    assert ns.get("dst") == "c"
+    assert p.parse_args(["a", "--flag", "b"]).get("dst") == "b"
+    assert p.parse_args(["a", "--", "--file"]).get("dst") == "--file"
+    assert p.completion_context(["a"], "").active_dest == "dst"
+    auto q = argparse.ArgumentParser(prog="q")
+    q.add_argument("maybe", nargs="?", default="d")
+    q.add_argument("many", nargs="*")
+    q.add_argument("pair", nargs="2")
+    auto pair = q.parse_args(["first", "second"])
+    assert pair.get("maybe") == "d"
+    assert len(pair.get_list("many")) == 0
+    assert pair.get_list("pair") == ["first", "second"]
+    auto mixed = q.parse_args(["optional", "extra", "first", "second"])
+    assert mixed.get("maybe") == "optional"
+    assert mixed.get_list("many") == ["extra"]
+    auto r = argparse.ArgumentParser(prog="r")
+    r.add_argument("pre", nargs="?")
+    auto s = r.add_subparsers(dest="cmd")
+    s.add_parser("go").add_argument("--child")
+    r.add_argument("tail")
+    auto run = r.parse_args(["go", "--child", "c", "t"])
+    assert run.get("cmd") == "go"
+    assert not run.has("pre")
+    assert run.get("child") == "c"
+    assert run.get("tail") == "t"
+    auto t = argparse.ArgumentParser(prog="t")
+    t.add_argument("pre", nargs="?")
+    t.add_subparsers(dest="cmd").add_parser("go")
+    assert t.parse_args(["go"]).get("cmd") == "go"
+    assert t.completion_context([], "g").kind == "subcommand"
+    assert t.completion_context(["go"], "").command_path == ["go"]
+
+
 def main():
     known_args()
     print("---")
@@ -167,3 +207,4 @@ def main():
     intermixed()
     option_spellings_and_token_boundaries()
     terminal_actions()
+    positional_allocation()
