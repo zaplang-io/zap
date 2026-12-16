@@ -951,7 +951,47 @@ def c16_main():
     auto m = {"a": JsonValue.Bool(False)}
     print(c16_tag(JsonValue.Object(m)))  # object
 
+def expect_json_dump_error(JsonValue value, str expected):
+    bool rejected = False
+    try:
+        json.dumps(value)
+    except ValueError as e:
+        assert str(e) == expected
+        rejected = True
+    assert rejected
+
+def check_json_dump_guards():
+    for bad in [float("nan"), float("inf"), float("-inf"), 1e300 * 1e300]:
+        auto value = JsonValue.Float(bad)
+        for v in [value, JsonValue.Array([value]), JsonValue.Object({"x": value})]:
+            expect_json_dump_error(v, "json.dumps: float value must be finite")
+
+    list[JsonValue] items = []
+    auto array = JsonValue.Array(items)
+    items.append(array)
+    expect_json_dump_error(array, "json.dumps: circular reference")
+
+    dict[str, JsonValue] fields = {}
+    auto obj = JsonValue.Object(fields)
+    fields["self"] = obj
+    expect_json_dump_error(obj, "json.dumps: circular reference")
+    del fields["self"]
+    fields["list"] = array
+    items[0] = obj
+    expect_json_dump_error(array, "json.dumps: circular reference")
+    expect_json_dump_error(obj, "json.dumps: circular reference")
+
+    auto shared = JsonValue.Array([JsonValue.Null])
+    assert json.dumps(JsonValue.Array([shared, shared])) == "[[null],[null]]"
+    auto leaf = JsonValue.Null
+    for i in range(128):
+        leaf = JsonValue.Array([leaf])
+    assert json.dumps(leaf) == "[" * 128 + "null" + "]" * 128
+    expect_json_dump_error(JsonValue.Array([leaf]), "json.dumps: nesting exceeds 128")
+    assert json.dumps(JsonValue.Float(-0.0)) == "-0.0"
+
 def main():
+    check_json_dump_guards()
     print("== case: json_aws_blob ==")
     c0_main()
     print("== case: json_aws_open_enum ==")

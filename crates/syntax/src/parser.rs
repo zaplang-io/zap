@@ -3110,7 +3110,14 @@ def __json_loads_pf(str s, str parse_float) -> JsonValue:
     auto k = json._lex_next(c)
     return __json_value(c, k, parse_float == \"decimal\")
 
-def __json_dump(JsonValue v, list[str] out):
+def __json_push_container(list[int64] path, int64 container):
+    if container in path:
+        raise ValueError(\"json.dumps: circular reference\")
+    if len(path) == 128:
+        raise ValueError(\"json.dumps: nesting exceeds 128\")
+    path.append(container)
+
+def __json_dump(JsonValue v, list[str] out, list[int64] path):
     match v:
         case JsonValue.Null:
             out.append(\"null\")
@@ -3122,6 +3129,8 @@ def __json_dump(JsonValue v, list[str] out):
         case JsonValue.Int(i):
             out.append(str(i))
         case JsonValue.Float(f):
+            if not math.isfinite(f):
+                raise ValueError(\"json.dumps: float value must be finite\")
             out.append(json._f64_str(f))
         case JsonValue.Decimal(d):
             if not d.is_finite():
@@ -3130,6 +3139,7 @@ def __json_dump(JsonValue v, list[str] out):
         case JsonValue.Str(s):
             out.append(json._escape(s))
         case JsonValue.Array(items):
+            __json_push_container(path, id(items))
             out.append(\"[\")
             auto first = True
             for x in items:
@@ -3137,9 +3147,11 @@ def __json_dump(JsonValue v, list[str] out):
                     first = False
                 else:
                     out.append(\",\")
-                __json_dump(x, out)
+                __json_dump(x, out, path)
             out.append(\"]\")
+            path.pop()
         case JsonValue.Object(fields):
+            __json_push_container(path, id(fields))
             out.append(\"{\")
             auto first = True
             list[str] ks = json._obj_keys(fields)
@@ -3150,12 +3162,14 @@ def __json_dump(JsonValue v, list[str] out):
                     out.append(\",\")
                 out.append(json._escape(key))
                 out.append(\":\")
-                __json_dump(fields[key], out)
+                __json_dump(fields[key], out, path)
             out.append(\"}\")
+            path.pop()
 
 def __json_dumps(JsonValue v) -> str:
     list[str] parts = []
-    __json_dump(v, parts)
+    list[int64] path = []
+    __json_dump(v, parts, path)
     return json._join(parts)
 
 def __json_as_int(JsonValue v) -> int64:
