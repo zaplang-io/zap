@@ -1,7 +1,7 @@
 read-only fd: UnsupportedOperation: io.writer: File not open for writing
 closed fd: OSError
 negative fd: OSError
-r+ writer: RWed
+r+ writer: RW
 fresh closed=False
 after close closed=True
 second close_: no-op
