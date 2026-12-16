@@ -3595,6 +3595,66 @@ impl Checker {
     /// stays exact — `assignable`, the historical "keys stay exact" rule — so a
     /// conformer of a non-`Hashable` interface, or a plain covariant mismatch, is
     /// still rejected exactly as before.
+    /// The result of a set operator `l op r` (#2487); an `Unknown` operand
+    /// against a set stays `Unknown` (never the integer bitwise result). Both
+    /// operands must be sets whose element types agree (either way, so an
+    /// untyped literal member adapts); anything else is a `ZAP4014` naming the
+    /// set operator and the named method that accepts any iterable.
+    fn set_operator_result(&mut self, op: BinOp, l: &Ty, r: &Ty, span: Span) -> Ty {
+        let (sym, method) = match op {
+            BinOp::BitOr => ("|", "union"),
+            BinOp::BitAnd => ("&", "intersection"),
+            BinOp::Sub => ("-", "difference"),
+            _ => ("^", "symmetric_difference"),
+        };
+        match (l, r) {
+            (Ty::Set(a), Ty::Set(b)) => {
+                if matches!(**a, Ty::Unknown) {
+                    return r.clone();
+                }
+                if matches!(**b, Ty::Unknown) || self.coercible_key(b, a) {
+                    return l.clone();
+                }
+                if self.coercible_key(a, b) {
+                    return r.clone();
+                }
+                self.error(
+                    ErrorCode::ZAP4014,
+                    format!(
+                        "set operator '{sym}' needs two sets of the same element type, \
+                         found {} and {}",
+                        l.display(),
+                        r.display()
+                    ),
+                    span,
+                );
+                Ty::Unknown
+            }
+            (Ty::Unknown, _) | (_, Ty::Unknown) => Ty::Unknown,
+            _ => {
+                let (set_ty, other) = if matches!(l, Ty::Set(_)) {
+                    (l, r)
+                } else {
+                    (r, l)
+                };
+                self.error(
+                    ErrorCode::ZAP4014,
+                    format!(
+                        "set operator '{sym}' needs two sets, found {} and {} \
+                         (the set method .{method}(...) accepts any iterable, to combine \
+                         a {} with a {})",
+                        l.display(),
+                        r.display(),
+                        set_ty.display(),
+                        other.display()
+                    ),
+                    span,
+                );
+                Ty::Unknown
+            }
+        }
+    }
+
     fn coercible_key(&self, from: &Ty, to: &Ty) -> bool {
         if self.is_hashable_key_iface(to) {
             // #2300 is implemented for the bare hashable primitives that box into
@@ -4004,7 +4064,19 @@ impl Checker {
             (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => {
                 self.coercible_key(ak, bk) && self.coercible(av, bv)
             }
-            (Ty::Set(a), Ty::Set(b)) => self.coercible_key(a, b),
+            // A `set[Optional[T]]` member admits a bare `T` (and the `None`,
+            // which infers `Unknown`) by the same `Some` lift a list element
+            // gets (#2486): `{None, 1}` against `set[Optional[int64]]`. Lowering
+            // lowers each display member against the `Optional[T]` context.
+            (Ty::Set(a), Ty::Set(b)) => {
+                self.coercible_key(a, b)
+                    || match &**b {
+                        Ty::Optional(payload) if !Self::is_optional_ty(a) => {
+                            self.coercible_key(a, payload)
+                        }
+                        _ => false,
+                    }
+            }
             (Ty::Heap(a), Ty::Heap(b)) | (Ty::OSet(a), Ty::OSet(b)) => assignable(a, b),
             // A hashable primitive (`int*`/`float*`/`bool`/`char`/`str`/`bytes`/
             // a tier-1 enum) presents as a `Hashable`-family interface value
@@ -11477,6 +11549,19 @@ impl Checker {
                 };
             }
         }
+        // Python's set operators (#2487): `a | b`, `a & b`, `a - b`, `a ^ b` are
+        // `union` / `intersection` / `difference` / `symmetric_difference`
+        // (and `|=` `&=` `-=` `^=` reach here through the augmented-assignment
+        // check, mutating in place). Unlike the named methods, BOTH operands
+        // must be sets of the same element type, as in Python (`{1} | [2]` is a
+        // TypeError there).
+        if matches!(
+            op,
+            BinOp::BitOr | BinOp::BitAnd | BinOp::Sub | BinOp::BitXor
+        ) && (matches!(l, Ty::Set(_)) || matches!(r, Ty::Set(_)))
+        {
+            return self.set_operator_result(op, l, r, span);
+        }
         if matches!(op, BinOp::Add) && matches!((l, r), (Ty::Deque(_), Ty::Deque(_))) {
             if !self.coercible(r, l) {
                 self.error(
@@ -15124,7 +15209,15 @@ impl Checker {
                                         result = sig.ret;
                                     }
                                 }
-                                _ => {}
+                                // Any other iterable (#2485): a set, a dict (its
+                                // keys), a tuple, a range, a str, a generator or a
+                                // user `__iter__` type collects into a sorted
+                                // `list[T]`, as in Python. A non-iterable argument
+                                // is a located error here, not in lowering.
+                                _ => {
+                                    let elem = self.iter_element(&at, expr_span(&a.value));
+                                    result = Ty::List(Box::new(elem));
+                                }
                             }
                         }
                     }

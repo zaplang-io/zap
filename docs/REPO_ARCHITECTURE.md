@@ -143,8 +143,9 @@ builds an iterator that keeps the next head of each source in a heap.
 The `set` table lives in `zaprt.c` (open addressing over tags, member words and
 cached hashes). Deleted members become tombstones that count against the load
 factor. [Set lowering](../crates/ir/src/lower/sets.rs) builds the set-algebra
-methods (#2480) from the runtime's `add` / `contains` / `discard` / `copy`
-primitives, over a member snapshot, so every intermediate set stays rooted.
+methods (#2480) and the `| & - ^` operators with their in-place forms (#2487)
+from the runtime's `add` / `contains` / `discard` / `copy` primitives, over a
+member snapshot, so every intermediate set stays rooted.
 
 **Two garbage collectors** (feature-gated in codegen): `gc-immix` is the default,
 precise, primary collector; `gc-boehm` is the conservative kept-green fallback.

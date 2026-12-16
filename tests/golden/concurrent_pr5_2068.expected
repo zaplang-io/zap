@@ -1,0 +1,51 @@
+== case: generic_iface_value_2484 ==
+2 3 25
+42 6
+2.5 2.5
+hello!
+2.0 6.0 1.0
+2.0
+15
+25
+101
+7
+21 102
+== case: set_display_optional_2486 ==
+2 2
+True True False
+2
+1 True False
+3 True True False
+2 2
+1 False
+2 True
+== case: set_operators_2487 ==
+[1, 2, 3, 4] [2, 3] [1] [4] [1, 4]
+[1, 2, 3] [2, 3, 4]
+[1, 2, 3, 9] [] [1, 2, 3]
+[1, 2, 3, 4] [1, 2, 3, 4] True
+[2, 3, 4]
+[2, 4]
+[2, 5]
+[1, 2]
+0
+0
+[1, 2]
+['x', 'y', 'z'] ['y'] ['x'] ['x', 'z']
+3 1 True 2
+True True True
+[1, 2]
+1000 1000 1000 2000
+1000 True False
+== case: sorted_any_iterable_2485 ==
+[1, 2, 3] [3, 2, 1] [3, 2, 1]
+['apple', 'fig', 'pear']
+['a', 'b', 'c']
+[4, 5]
+[7, 8, 9]
+[3, 2, 1, 0] ['a', 'b', 'c'] [1, 2, 3]
+[0, 1, 2] [1, 2, 3]
+[] 0
+6 4.0 10 24 35
+3
+True

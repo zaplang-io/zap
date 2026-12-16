@@ -3186,6 +3186,13 @@ impl<'a> FnLower<'a> {
                 let (list, elem) = self.tuple_to_iter_list(v, sid)?;
                 (list, Ty::List(elem))
             }
+            // Any other built-in iterable (a `set`, `oset`, `dict` (its keys),
+            // variadic tuple, `range`, `str`) is collected into a list first
+            // (#2485), exactly as `sorted(x)` does.
+            Ty::Set(_) | Ty::OSet(_) | Ty::Dict(..) | Ty::VarTuple(_) | Ty::Range => {
+                let (list, elem) = self.collect_iterable_to_list(v, vt)?;
+                (list, Ty::List(elem))
+            }
             _ => (v, vt),
         };
         let elem_ty = match vt {

@@ -195,6 +195,74 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// `l op r` for Python's set operators (#2487) over two already-lowered
+    /// sets of the same element kind: `|` union, `&` intersection, `-`
+    /// difference, `^` symmetric difference. With `in_place` (`|=` `&=` `-=`
+    /// `^=`) the left set is mutated and returned, so every alias of it sees
+    /// the change (CPython's `set.__ior__` family); otherwise a fresh set is
+    /// returned and both operands are untouched. Every loop walks a snapshot,
+    /// so the self-aliased forms (`s |= s`, `s -= s`, `s ^= s`) are
+    /// well-defined.
+    pub(super) fn set_binop(
+        &mut self,
+        op: AstBin,
+        l: Value,
+        r: Value,
+        elem: Elem,
+        in_place: bool,
+    ) -> Result<Value, LowerError> {
+        match (op, in_place) {
+            (AstBin::BitOr, false) => {
+                let out = self.set_copy(l, elem);
+                self.set_for_each(r, elem, |s, e| s.set_add_word(out, elem, e))?;
+                Ok(out)
+            }
+            (AstBin::BitOr, true) => {
+                self.set_for_each(r, elem, |s, e| s.set_add_word(l, elem, e))?;
+                Ok(l)
+            }
+            (AstBin::BitAnd | AstBin::Sub, false) => {
+                self.set_filter(l, elem, r, matches!(op, AstBin::BitAnd))
+            }
+            (AstBin::BitAnd | AstBin::Sub, true) => {
+                let keep_present = matches!(op, AstBin::BitAnd);
+                self.set_for_each(l, elem, |s, e| {
+                    let present = s.set_contains(r, elem, e)?;
+                    let drop = if keep_present {
+                        s.not_i1(present)
+                    } else {
+                        present
+                    };
+                    s.if_then(drop, |s| s.set_discard_word(l, elem, e))
+                })?;
+                Ok(l)
+            }
+            (AstBin::BitXor, false) => {
+                let out = self.set_filter(l, elem, r, false)?;
+                self.set_for_each(r, elem, |s, e| {
+                    let present = s.set_contains(l, elem, e)?;
+                    let missing = s.not_i1(present);
+                    s.if_then(missing, |s| s.set_add_word(out, elem, e))
+                })?;
+                Ok(out)
+            }
+            (AstBin::BitXor, true) => {
+                // `s ^= s` empties `s`: the snapshot of `r` is taken before the
+                // loop mutates `l`, and each member present in `l` is dropped.
+                self.set_for_each(r, elem, |s, e| {
+                    let present = s.set_contains(l, elem, e)?;
+                    s.if_else(
+                        present,
+                        |s| s.set_discard_word(l, elem, e),
+                        |s| s.set_add_word(l, elem, e),
+                    )
+                })?;
+                Ok(l)
+            }
+            _ => Err(err("not a set operator")),
+        }
+    }
+
     /// Lower the member argument of `discard`/`remove` to the probe word, with
     /// the same element-type check and coercion as `x in s`. A bare `None` takes
     /// the set's element type as context (`set[Optional[T]]`, #704).
@@ -203,12 +271,31 @@ impl<'a> FnLower<'a> {
             return self.expr_coerced(e, elem.ty(), zapc_diag::ErrorCode::ZAP4021);
         }
         let (v, vt) = self.expr(e)?;
+        let (v, vt) = self.lift_optional_member(v, vt, elem);
         if !self.key_member_ok(vt, elem, elem_kind(vt, &self.ctx.nested)?) {
             return Err(err(format!(
                 "set.{name}() argument has the wrong element type for this set"
             )));
         }
         Ok(self.coerce_probe_key(v, vt, elem))
+    }
+
+    /// A bare `T` probed against a `set[Optional[T]]` (`1 in s`, `s.discard(1)`,
+    /// #2486) is wrapped in `Some` first, so it hashes and compares like the
+    /// stored `Some(1)` member; any other value is returned unchanged.
+    pub(super) fn lift_optional_member(&mut self, v: Value, vt: Ty, elem: Elem) -> (Value, Ty) {
+        let et = elem.ty();
+        if vt == et {
+            return (v, vt);
+        }
+        let Some(opt) = optional_layout(self.ctx, et) else {
+            return (v, vt);
+        };
+        if !self.opt_payload_source(&vt, opt.payload_ty) {
+            return (v, vt);
+        }
+        let inner = self.coerce(v, vt, opt.payload_ty);
+        (gen_opt_some(self, &opt, inner), et)
     }
 
     /// `zap_set_copy(s)`: a new set with the same members, typed `set[elem]`.

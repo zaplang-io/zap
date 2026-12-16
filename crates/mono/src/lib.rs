@@ -373,6 +373,14 @@ struct Mono<'a> {
     /// names recorded in `requested` for dedup.
     spec_structs: Vec<StructDef>,
     spec_enums: Vec<EnumDef>,
+    /// Concrete instances of generic interfaces (#2484): `Sink[int64]` used as a
+    /// value type becomes the interface declaration `Sink$int64` with `E :=
+    /// int64` substituted into every method signature, so IR lowering gives the
+    /// instantiation its own dispatch table whose slot signatures are the real
+    /// (unerased) parameter and return types.
+    spec_ifaces: Vec<InterfaceDef>,
+    /// Pending generic-interface instantiations: `(generic name, concrete args)`.
+    iface_worklist: Vec<(String, Vec<Type>)>,
     requested: HashSet<String>,
     /// Pending instantiations: `(generic name, concrete args)`.
     worklist: Vec<(String, Vec<Type>)>,
@@ -1270,6 +1278,8 @@ impl<'a> Mono<'a> {
             cyclic_aliases: HashSet::new(),
             spec_structs: Vec::new(),
             spec_enums: Vec::new(),
+            spec_ifaces: Vec::new(),
+            iface_worklist: Vec::new(),
             requested: HashSet::new(),
             worklist: Vec::new(),
             spec_funcs: Vec::new(),
@@ -1473,6 +1483,8 @@ impl<'a> Mono<'a> {
         loop {
             if let Some((name, args)) = self.worklist.pop() {
                 self.emit_instance(&name, &args)?;
+            } else if let Some((name, args)) = self.iface_worklist.pop() {
+                self.emit_iface_instance(&name, &args);
             } else if let Some((name, args)) = self.func_worklist.pop() {
                 self.emit_func_instance(&name, &args)?;
             } else if let Some(mi) = self.method_worklist.pop() {
@@ -1490,6 +1502,9 @@ impl<'a> Mono<'a> {
         }
         for e in std::mem::take(&mut self.spec_enums) {
             out.push(Item::Enum(e));
+        }
+        for i in std::mem::take(&mut self.spec_ifaces) {
+            out.push(Item::Interface(i));
         }
         for f in std::mem::take(&mut self.spec_funcs) {
             out.push(Item::Function(f));
@@ -1714,6 +1729,19 @@ impl Mono<'_> {
                 }
                 if self.is_generic(name) && !args.is_empty() {
                     let mangled = self.request(name, &rargs);
+                    Type::Named {
+                        name: mangled,
+                        args: Vec::new(),
+                        span: *span,
+                    }
+                } else if self.is_generic_iface(name, &rargs) {
+                    // A generic interface used as a value type (#2484) names its
+                    // concrete instance, so the value's dispatch table carries
+                    // the instantiated slot signatures.
+                    let mangled = self.mangle_name(name, &rargs);
+                    if self.requested.insert(mangled.clone()) {
+                        self.iface_worklist.push((name.to_string(), rargs.clone()));
+                    }
                     Type::Named {
                         name: mangled,
                         args: Vec::new(),
@@ -2474,6 +2502,74 @@ impl Mono<'_> {
     /// runs under a type-parameter scope). The `self` parameter and the
     /// supertype / associated-type lists need no renaming (an interface name is
     /// never a generic instance, and an associated type carries no annotation).
+    /// Is `name[args]` an instantiation of a user (or prelude) generic interface
+    /// whose arguments are all concrete (#2484)? An interface with associated
+    /// types keeps its single erased table (its projections are bound-only).
+    fn is_generic_iface(&self, name: &str, args: &[Type]) -> bool {
+        let Some(i) = self.interfaces.get(name) else {
+            return false;
+        };
+        !i.generics.is_empty()
+            && i.generics.len() == args.len()
+            && i.assoc_types.is_empty()
+            && args
+                .iter()
+                .all(|a| !self.mentions_type_param(a, &i.generics))
+    }
+
+    /// Does `t` still name one of `generics` (an unsubstituted parameter)?
+    fn mentions_type_param(&self, t: &Type, generics: &[TypeParam]) -> bool {
+        match t {
+            Type::Named { name, args, .. } => {
+                (args.is_empty() && generics.iter().any(|g| &g.name == name))
+                    || args.iter().any(|a| self.mentions_type_param(a, generics))
+            }
+            Type::Tuple { elems, .. } => {
+                elems.iter().any(|e| self.mentions_type_param(e, generics))
+            }
+            Type::Func { params, ret, .. } => {
+                params.iter().any(|p| self.mentions_type_param(p, generics))
+                    || ret
+                        .as_ref()
+                        .is_some_and(|r| self.mentions_type_param(r, generics))
+            }
+        }
+    }
+
+    /// Emit the concrete interface `generic$args` (#2484): the generic
+    /// interface's methods with its type parameters substituted (and nested
+    /// generic instances renamed), its generic supertypes instantiated the same
+    /// way. Supertype names stay plain names for lowering's slot folding.
+    fn emit_iface_instance(&mut self, generic: &str, args: &[Type]) {
+        let Some(idef) = self.interfaces.get(generic).copied() else {
+            return;
+        };
+        let subst: HashMap<String, Type> = idef
+            .generics
+            .iter()
+            .map(|p| p.name.clone())
+            .zip(args.iter().cloned())
+            .collect();
+        let saved_subst = std::mem::replace(&mut self.cur_subst, subst);
+        let saved_self = self.cur_self.take();
+        let concrete = InterfaceDef {
+            name: self.mangle_name(generic, args),
+            generics: Vec::new(),
+            assoc_types: idef.assoc_types.clone(),
+            supertypes: idef
+                .supertypes
+                .iter()
+                .map(|t| self.rewrite_type(t))
+                .collect(),
+            methods: idef.methods.clone(),
+            span: idef.span,
+        };
+        let out = self.rewrite_interface_nongeneric(&concrete);
+        self.cur_subst = saved_subst;
+        self.cur_self = saved_self;
+        self.spec_ifaces.push(out);
+    }
+
     fn rewrite_interface_nongeneric(&mut self, i: &InterfaceDef) -> InterfaceDef {
         if !i.generics.is_empty() {
             return i.clone();
