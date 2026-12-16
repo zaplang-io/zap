@@ -12,7 +12,7 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::{expect_argc, ModuleCheck, ModuleConst};
 use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
@@ -20,18 +20,24 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
     check,
 };
 
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "argparse",
+    const_ty: |name| match name {
+        "SUPPRESS" | "BooleanOptionalAction" => Some(Ty::Str),
+        _ => None,
+    },
+};
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     Some(match method {
         // The object-model constructor (#997, D-0238): `argparse.ArgumentParser(
-        // prog="", description="")` builds the prelude `struct ArgumentParser` (a
-        // real value, not the global singleton). Both arguments are optional
-        // `str`s (bound by name / defaulted through the seam, D-0204).
+        // prog="", description="", usage="")` builds the prelude object parser.
         "ArgumentParser" => {
-            if args.len() > 2 {
+            if args.len() > 3 {
                 checker.error(
                     ErrorCode::ZAP4025,
                     format!(
-                        "argparse.ArgumentParser() takes 0 to 2 arguments, found {}",
+                        "argparse.ArgumentParser() takes 0 to 3 arguments, found {}",
                         args.len()
                     ),
                     span,

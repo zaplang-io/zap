@@ -73,6 +73,10 @@ collectors; this correction does not add an algorithm or change the runtime ABI.
 
 ## Phase 3 — Signature features (parallel tracks)
 
+- `argparse` compatibility covers positional and intermixed allocation,
+  typed errors, subcommands, help rendering, and argv defaults.
+  [ArgumentParser parity](decisions/stdlib/1907-argparse-parity.md)
+
 Once the IR schema and runtime ABI are frozen, these run concurrently:
 
 - **Regex track** — `m//`, `s//`, `=~`/`!~`, `~=`, match objects (PCRE2). `D-0010`.

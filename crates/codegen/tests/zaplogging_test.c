@@ -43,6 +43,7 @@ enum { ZAP_EXC_BASE = 1, ZAP_EXC_EXCEPTION = 2, ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC
     ZAP_EXC_INVALID_STATE_ERROR = 54,
     ZAP_EXC_BROKEN_EXECUTOR = 55,
     ZAP_EXC_BROKEN_THREAD_POOL = 56,
+    ZAP_EXC_ARGUMENT_ERROR = 57,
 };
 
 typedef struct { int64_t len; int64_t *data; } ZapList;
@@ -620,6 +621,8 @@ int main(void) {
     test_basic_config();
     test_callback_plan();
     assert(strcmp(zap_log_exception_name(ZAP_EXC_ITIMER_ERROR), "ItimerError") == 0);
+    assert(strcmp(zap_log_exception_name(ZAP_EXC_ARGUMENT_ERROR), "ArgumentError") == 0);
+    assert(strcmp(zap_log_exception_name(ZAP_EXC_VALUE_ERROR), "ValueError") == 0);
     assert(strcmp(zap_log_exception_name(INT64_MAX), "Exception") == 0);
     return 0;
 }

@@ -2958,7 +2958,7 @@ fn argparse_parser_ctor_unknown_keyword_rejected() {
 #[test]
 fn argparse_parser_ctor_too_many_args_rejected() {
     assert_code(
-        &prog("    auto p = argparse.ArgumentParser(\"a\", \"b\", \"c\")\n"),
+        &prog("    auto p = argparse.ArgumentParser(\"a\", \"b\", \"c\", \"d\")\n"),
         "ZAP4025",
     );
 }
@@ -3004,6 +3004,117 @@ fn argparse_add_argument_unknown_keyword_rejected() {
         &prog(
             "    auto p = argparse.ArgumentParser(prog=\"demo\")\n    \
              auto a = p.add_argument(\"--internal\", hiden=True)\n",
+        ),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_namespace_bool_getters_bind_name() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    p.add_argument(\"--flag\", type=\"bool\")\n    \
+         auto ns = p.parse_args([\"--flag\", \"TRUE\"])\n    \
+         ns.get_bool(name=\"flag\")\n    ns.get_bool_list(name=\"flag\")\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    auto ns = p.parse_args([])\n    \
+             ns.get_bool(dest=\"flag\")\n",
+        ),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_nested_exclusive_group_accepts_required_keyword() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    auto g = p.add_argument_group(\"input\")\n    \
+         auto mx = g.add_mutually_exclusive_group(required=True)\n    \
+         mx.add_argument(\"file\", nargs=\"?\")\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    auto g = p.add_argument_group(\"input\")\n    \
+             g.add_mutually_exclusive_group(mandatory=True)\n",
+        ),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_known_intermixed_args_binds_argv() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    p.add_argument(\"rest\", nargs=\"*\")\n    \
+         auto result = p.parse_known_intermixed_args(argv=[\"item\"])\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    \
+             p.parse_known_intermixed_args(args=[\"item\"])\n",
+        ),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_subparser_configuration_binds_keywords() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    auto s = p.add_subparsers(prog=\"tool\", help=\"commands\")\n    \
+         s.add_parser(\"run\", parents=[p], prog=\"runner\", description=\"runs\", epilog=\"end\", usage=\"RUN\", add_help=False)\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    \
+             p.add_subparsers().add_parser(\"run\", parent=p)\n",
+        ),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_error_constructs_and_catches_a_value_error() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    try:\n        p.error(message=\"invalid\")\n    \
+         except argparse.ArgumentError as err:\n        ValueError base = err\n",
+    ));
+    assert_code(
+        &prog("    auto p = argparse.ArgumentParser()\n    p.error(detail=\"invalid\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_extended_surface_binds_keyword_arguments() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser(usage=\"%(prog)s [options]\")\n    \
+         p.add_argument(\"--old\", deprecated=True, help=argparse.SUPPRESS)\n    \
+         p.add_argument(\"--flag\", action=argparse.BooleanOptionalAction)\n    \
+         p.parse_args(argv=[])\n    p.parse_known_args()\n    \
+         p.set_usage(text=\"CUSTOM\")\n    p.print_help(file=sys.stderr)\n    \
+         p.print_usage(file=sys.stdout())\n",
+    ));
+    assert_code(
+        &prog("    auto p = argparse.ArgumentParser(usage=7)\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto p = argparse.ArgumentParser()\n    p.print_help(stream=sys.stderr)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn argparse_argument_group_methods_bind_deprecated() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    auto g = p.add_argument_group(\"input\")\n    \
+         g.add_argument(\"file\", deprecated=True)\n    \
+         auto mx = g.add_mutually_exclusive_group()\n    \
+         mx.add_argument(\"--old\", deprecated=True, action=\"store_true\")\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    \
+             p.add_mutually_exclusive_group().add_argument(\"--old\", deprecate=True)\n",
         ),
         "ZAP4023",
     );

@@ -474,6 +474,95 @@ fn run_forwards_native_arguments_and_uses_the_source_as_argv_zero() {
 
 #[cfg(feature = "codegen")]
 #[test]
+fn argparse_defaults_to_process_argv_and_routes_output() {
+    let dir = scratch("argparse_argv");
+    let program = dir.join("cli.zap");
+    std::fs::write(
+        &program,
+        r#"import argparse
+import sys
+
+def main():
+    auto p = argparse.ArgumentParser(usage="%(prog)s ARGS")
+    p.add_argument("--old", action="store_true", deprecated=True, help=argparse.SUPPRESS)
+    p.add_argument("--flag", action=argparse.BooleanOptionalAction)
+    p.add_argument("name", nargs="?")
+    auto ns = p.parse_args()
+    print(ns.get("name"))
+    print(ns.get_bool("flag"))
+    assert not p.parse_args([]).has("name")
+    p.print_usage(file=sys.stderr)
+    auto q = argparse.ArgumentParser(prog="q")
+    q.print_help(file=sys.stderr())
+    auto known = q.parse_known_args()
+    assert known[1] == ["--old", "--old", "--no-flag", "Ada"]
+    auto r = argparse.ArgumentParser(prog="r")
+    r.add_argument("--old", action="store_true")
+    r.add_argument("--flag", action=argparse.BooleanOptionalAction)
+    r.add_argument("names", nargs="*")
+    assert r.parse_intermixed_args().get_list("names") == ["Ada"]
+    auto mixed = r.parse_known_intermixed_args()
+    assert mixed[0].get_list("names") == ["Ada"]
+    assert len(mixed[1]) == 0
+"#,
+    )
+    .unwrap();
+    let out = zap()
+        .current_dir(&dir)
+        .args(["run", "cli.zap", "--", "--old", "--old", "--no-flag", "Ada"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Ada\nFalse\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "cli.zap: warning: option '--old' is deprecated\nusage: cli.zap ARGS\n\
+         usage: q [-h]\n\noptions:\n  -h, --help  show this help message and exit\n"
+    );
+
+    let subcommand = dir.join("subcommand.zap");
+    std::fs::write(
+        &subcommand,
+        r#"import argparse
+
+def main():
+    auto p = argparse.ArgumentParser(prog="tool")
+    auto child = p.add_subparsers(dest="cmd").add_parser("run")
+    auto group = child.add_argument_group("settings")
+    group.add_argument("file", deprecated=True)
+    auto exclusive = group.add_mutually_exclusive_group()
+    exclusive.add_argument("--old", action="store_true", deprecated=True)
+    exclusive.add_argument("--new", action="store_true")
+    auto ns = p.parse_args()
+    assert ns.get("cmd") == "run"
+    assert ns.get("file") == "input"
+    assert ns.get_flag("old")
+"#,
+    )
+    .unwrap();
+    let out = zap()
+        .current_dir(&dir)
+        .args([
+            "run",
+            "subcommand.zap",
+            "--",
+            "run",
+            "--old",
+            "--old",
+            "input",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "tool run: warning: option '--old' is deprecated\n\
+         tool run: warning: argument 'file' is deprecated\n"
+    );
+}
+
+#[cfg(feature = "codegen")]
+#[test]
 fn sys_executable_identifies_the_image_and_version_identifies_the_compiler() {
     let dir = scratch("sys_executable");
     let source = dir.join("identity.zap");
