@@ -53,8 +53,11 @@ fn file_positioning_surface_type_checks() {
         bool r = f.readable()\n    \
         bool w = f.writable()\n    \
         bool c2 = f.closed()\n");
-    // (f.truncate("3") is not rejected yet: a str passes for an Optional[int64]
-    // parameter anywhere — core defect zaplang-io/zap#2468.)
+    // a str is not an Optional[int64] (core fix zaplang-io/zap#2468)
+    rejects(
+        "    auto f = open(\"/tmp/x\")\n    int64 e = f.truncate(\"3\")\n",
+        "ZAP4021",
+    );
     rejects(
         "    auto f = open(\"/tmp/x\")\n    str s = f.seekable()\n",
         "ZAP4001",
