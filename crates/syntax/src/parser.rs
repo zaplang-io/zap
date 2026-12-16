@@ -4898,15 +4898,29 @@ struct Argument:
 struct SubParsers:
     ArgumentParser _p
 
-    def add_parser(self, str name, list[str] aliases=[], str help=\"\") -> ArgumentParser:
-        ArgumentParser child = __argparse_new(name, \"\")
+    def add_parser(self, str name, list[str] aliases=[], str help=\"\", str description=\"\", str epilog=\"\", str prog=\"\", str usage=\"\", bool add_help=True, list[ArgumentParser] parents=[]) -> ArgumentParser:
+        list[str] names = [name]
+        for alias in aliases:
+            if alias in names:
+                raise ValueError(\"conflicting subparser name: \" + repr(alias))
+            names.append(alias)
+        for spelling in names:
+            if spelling == \"\" or self._p._find_sub(spelling) >= 0:
+                raise ValueError(\"conflicting subparser name: \" + repr(spelling))
+        if prog == \"\":
+            prog = self._p._sub_program() + \" \" + name
+        ArgumentParser child = __argparse_new(prog, description)
+        child.epilog = epilog
+        child._usage = usage
+        child.set_add_help(add_help)
+        for parent in parents:
+            child.inherit(parent)
         auto idx = len(self._p._sub_names)
         self._p._sub_names.append(name)
         self._p._sub_help.append(help)
         self._p._sub_parsers.append(child)
-        # Aliases (#1713 G11) select the same child during parse.
-        for al in aliases:
-            self._p._sub_alias_names.append(al)
+        for alias in aliases:
+            self._p._sub_alias_names.append(alias)
             self._p._sub_alias_idx.append(idx)
         return child
 
@@ -4967,6 +4981,7 @@ struct ArgumentParser:
     str description
     # Text shown after the argument help (#1713 G15). Set with `set_epilog`.
     str epilog = \"\"
+    str _usage = \"\"
     list[Argument] _opts = []
     list[Argument] _pos = []
     int64 _next_order = 0
@@ -4985,6 +5000,8 @@ struct ArgumentParser:
     str _sub_title = \"\"
     str _sub_desc = \"\"
     str _sub_metavar = \"\"
+    str _sub_prefix = \"\"
+    str _sub_summary = \"\"
     list[bool] _mx_required = []
     # Construction knobs (#1713 G14). Zap's module-facet constructor takes only
     # `(prog, description)`, so the rest are set with chainable methods
@@ -5198,6 +5215,8 @@ struct ArgumentParser:
         self._sub_title = title
         self._sub_desc = description
         self._sub_metavar = metavar
+        self._sub_prefix = prog
+        self._sub_summary = help
         self._sub_required = required
         return SubParsers(_p=self)
 
@@ -5328,6 +5347,8 @@ struct ArgumentParser:
             self._sub_title = parent._sub_title
             self._sub_desc = parent._sub_desc
             self._sub_metavar = parent._sub_metavar
+            self._sub_prefix = parent._sub_prefix
+            self._sub_summary = parent._sub_summary
         return self
 
     # Argument files contain one argument per line, including blank lines.
@@ -5608,6 +5629,8 @@ struct ArgumentParser:
                     ns._lists[a.dest] = values
         for nm in self._default_names:
             ns._vals[nm] = self._defaults[nm]
+        if self._has_sub and self._sub_dest not in ns._vals:
+            ns._vals[self._sub_dest] = \"\"
 
     # A list-valued store replaces its previous occurrence, including when
     # this occurrence supplies zero values. Append and extend retain the seed.
@@ -6099,6 +6122,8 @@ struct ArgumentParser:
     # so tooling can reuse the synopsis without depending on the help layout.
     # Mirrors Python's `ArgumentParser.format_usage()`; neither parses nor prints.
     def format_usage(self) -> str:
+        if self._usage != \"\":
+            return \"usage: \" + __argparse_interp(self._usage, \"\", self.prog)
         auto u = \"usage:\"
         if self.prog != \"\":
             u = u + \" \" + self.prog
@@ -6110,17 +6135,55 @@ struct ArgumentParser:
         for a in self._opts:
             if not a.hidden:
                 u = u + \" \" + __argparse_usage_opt(a)
-        for a in self._pos:
-            if not a.hidden:
-                u = u + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
-        if self._has_sub:
-            # The subcommand slot shows the configured metavar, else the dest
-            # (kept as the default for golden stability, #1710/#1713 G11).
-            auto sel = self._sub_dest
-            if self._sub_metavar != \"\":
-                sel = self._sub_metavar
-            u = u + \" \" + sel + \" ...\"
+        for slot in range(self._slot_count()):
+            if self._is_sub_slot(slot):
+                u = u + \" \" + self._sub_selector() + \" ...\"
+            else:
+                Argument a = self._positional_at(slot)
+                if not a.hidden:
+                    u = u + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
         return u
+
+    def _sub_program(self) -> str:
+        if self._sub_prefix != \"\":
+            return self._sub_prefix
+        auto prefix = self.prog
+        for index in range(self._sub_index):
+            Argument a = self._pos[index]
+            if not a.hidden:
+                prefix = prefix + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
+        return prefix
+
+    def _sub_selector(self) -> str:
+        if self._sub_metavar != \"\":
+            return self._sub_metavar
+        return __argparse_choice_str(self._sub_choices())
+
+    def _sub_aliases(self, int64 index) -> list[str]:
+        list[str] aliases = []
+        for offset in range(len(self._sub_alias_names)):
+            if self._sub_alias_idx[offset] == index:
+                aliases.append(self._sub_alias_names[offset])
+        return aliases
+
+    def _sub_choices(self) -> list[str]:
+        list[str] names = []
+        for index in range(len(self._sub_names)):
+            names.append(self._sub_names[index])
+            for alias in self._sub_aliases(index):
+                names.append(alias)
+        return names
+
+    def _append_sub_help(self, list[str] lines):
+        lines.append(__argparse_help_row(self._sub_selector(), self._format_text(self._sub_summary)))
+        for index in range(len(self._sub_names)):
+            auto help = self._sub_help[index]
+            if help != \"\":
+                auto label = self._sub_names[index]
+                auto aliases = self._sub_aliases(index)
+                if len(aliases) > 0:
+                    label = label + \" (\" + \", \".join(aliases) + \")\"
+                lines.append(\"  \" + __argparse_help_row(label, self._format_text(help)))
 
     # Render the usage + argument help (deterministic, for goldens/tooling).
     def format_help(self) -> str:
@@ -6141,14 +6204,14 @@ struct ArgumentParser:
         if vis_pos > 0 or (self._has_sub and self._sub_title == \"\"):
             lines.append(\"\")
             lines.append(\"positional arguments:\")
-            for a in self._pos:
-                if not a.hidden:
-                    lines.append(__argparse_help_row(a.metavar, __argparse_interp(a.help, a.default_raw, prog)))
-            # A subparsers block without its own title stays under the
-            # positional section, as before (#1710 golden); a configured title
-            # (#1713 G11) promotes it to its own heading below.
-            if self._has_sub and self._sub_title == \"\":
-                lines.append(__argparse_help_row(self._sub_dest, __argparse_subnames(self)))
+            for slot in range(self._slot_count()):
+                if self._is_sub_slot(slot):
+                    if self._sub_title == \"\":
+                        self._append_sub_help(lines)
+                else:
+                    Argument a = self._positional_at(slot)
+                    if not a.hidden:
+                        lines.append(__argparse_help_row(a.metavar, __argparse_interp(a.help, a.default_raw, prog)))
         lines.append(\"\")
         lines.append(\"options:\")
         if len(self._help_spellings()) > 0:
@@ -6180,7 +6243,7 @@ struct ArgumentParser:
             lines.append(self._sub_title + \":\")
             if self._sub_desc != \"\":
                 lines.append(\"  \" + self._sub_desc)
-            lines.append(__argparse_help_row(self._sub_dest, __argparse_subnames(self)))
+            self._append_sub_help(lines)
         # The epilog closes the message (#1713 G15).
         if self.epilog != \"\":
             lines.append(\"\")
@@ -6412,14 +6475,6 @@ def __argparse_first_in_group(ArgumentParser p, Argument a) -> bool:
 
 # The `{name,alias,...}` choice list for a parser's subcommands (#1713 G11):
 # primary names first, then every alias, in declaration order.
-def __argparse_subnames(ArgumentParser p) -> str:
-    list[str] all = []
-    for nm in p._sub_names:
-        all.append(nm)
-    for al in p._sub_alias_names:
-        all.append(al)
-    return __argparse_choice_str(all)
-
 # Interpolate the two help/description placeholders CPython supports (#1713
 # G16): `%(default)s` and `%(prog)s`. Done by plain substring replacement.
 def __argparse_interp(str text, str default, str prog) -> str:

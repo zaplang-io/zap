@@ -10,10 +10,10 @@ options:
   --verbose  be loud
   --name name  your name
 ---
-usage: git [-h] [--config config] command ...
+usage: git [-h] [--config config] {build,test} ...
 
 positional arguments:
-  command  {build,test}
+  {build,test}
 
 options:
   -h, --help  show this help message and exit

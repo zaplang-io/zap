@@ -13,7 +13,7 @@ options:
 global options:
   --config config  config path
 ---
-usage: build [-h] [--target target]
+usage: git build [-h] [--target target]
 
 options:
   -h, --help  show this help message and exit

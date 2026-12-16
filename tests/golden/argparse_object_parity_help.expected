@@ -24,4 +24,4 @@ network:
 
 commands:
   pick one
-  cmd  {build,test,b}
+  CMD

@@ -3,6 +3,40 @@
 # `%(default)s` / `%(prog)s` help-string placeholders, nargs usage display, an
 # option alias shown with both spellings, an argument-group description (B3),
 # and a titled subparsers section with a metavar, a description, and an alias.
+def child_configuration():
+    auto p = argparse.ArgumentParser(prog="tool")
+    auto children = p.add_subparsers(dest="cmd", help="what to do")
+    auto go = children.add_parser("go", aliases=["g", "start"], help="run it")
+    children.add_parser("stop", help="halt it")
+    assert p.format_usage() == "usage: tool [-h] {go,g,start,stop} ..."
+    assert "{go,g,start,stop}  what to do" in p.format_help()
+    assert "go (g, start)  run it" in p.format_help()
+    assert "stop  halt it" in p.format_help()
+    assert go.format_usage() == "usage: tool go [-h]"
+    auto absent = p.parse_args([])
+    assert absent.get("cmd") == ""
+    assert not absent.has("cmd")
+    assert p.parse_args(["g"]).get("cmd") == "g"
+
+    auto base = argparse.ArgumentParser(prog="base")
+    base.add_argument("--quiet", action="store_true")
+    auto q = argparse.ArgumentParser(prog="q")
+    auto subs = q.add_subparsers(prog="custom", metavar="CMD")
+    auto one = subs.add_parser("one", add_help=False, description="child", epilog="end", parents=[base])
+    assert one.format_usage() == "usage: custom one [--quiet]"
+    assert "child" in one.format_help()
+    assert "end" in one.format_help()
+    assert q.parse_args(["one", "--quiet"]).get_flag("quiet")
+    auto two = subs.add_parser("two", prog="explicit", usage="%(prog)s EXAMPLE")
+    assert two.format_usage() == "usage: explicit EXAMPLE"
+    try:
+        subs.add_parser("three", aliases=["one"])
+        assert False
+    except ValueError:
+        pass
+    assert q.format_usage() == "usage: q [-h] CMD ..."
+
+
 def main():
     auto p = argparse.ArgumentParser(
         prog="prog",
@@ -33,3 +67,4 @@ def main():
     subs.add_parser("build", aliases=["b"])
     subs.add_parser("test")
     print(g.format_help())
+    child_configuration()

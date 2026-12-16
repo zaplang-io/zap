@@ -80,6 +80,16 @@ before allocating their arities. The known form returns unknown tokens in
 their input order. Both intermixed forms reject subparsers and positional
 remainders.
 
+## Subparser configuration (#1917)
+
+The selector displays its metavar or the ordered command names and aliases.
+The help body includes the selector's help and individual commands' help.
+An unselected command has an empty destination string with `has(dest)` false.
+Child program names include the parent's program and the command name by
+default. `add_subparsers(prog=)` changes the common prefix, and
+`add_parser(prog=)` supplies a full override. Child configuration accepts
+`description`, `epilog`, `usage`, `add_help`, and `parents`.
+
 ## Parser configuration and inheritance (#1914)
 
 `inherit(parent)` copies declarations, remaps exclusive-group indices, and

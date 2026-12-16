@@ -3056,6 +3056,21 @@ fn argparse_known_intermixed_args_binds_argv() {
     );
 }
 
+#[test]
+fn argparse_subparser_configuration_binds_keywords() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    auto s = p.add_subparsers(prog=\"tool\", help=\"commands\")\n    \
+         s.add_parser(\"run\", parents=[p], prog=\"runner\", description=\"runs\", epilog=\"end\", usage=\"RUN\", add_help=False)\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    \
+             p.add_subparsers().add_parser(\"run\", parent=p)\n",
+        ),
+        "ZAP4023",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // xml — DOM parse / serialize / construct.
 // ---------------------------------------------------------------------------
