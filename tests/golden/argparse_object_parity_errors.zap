@@ -74,6 +74,46 @@ def mx_conflict():
         print("mx-caught")
 
 
+def invalid_declarations():
+    auto p = argparse.ArgumentParser(prog="p")
+    for tag in ["integer", "Int", "void"]:
+        try:
+            p.add_argument("--opt", type=tag)
+            assert False
+        except ValueError as err:
+            assert "--opt" in str(err)
+    for action in ["stor_true", "--another"]:
+        try:
+            p.add_argument("--opt", action=action)
+            assert False
+        except ValueError as err:
+            assert "--opt" in str(err)
+    for arity in ["0", "-1", "lots", "999999999999999999999999"]:
+        try:
+            p.add_argument("--opt", nargs=arity)
+            assert False
+        except ValueError as err:
+            assert "--opt" in str(err)
+    try:
+        p.add_argument("--opt", action="store_true", nargs="2")
+        assert False
+    except ValueError:
+        pass
+    try:
+        p.add_argument("--opt", action="version")
+        assert False
+    except ValueError:
+        pass
+    p.add_argument("-o", "--opt")
+    for conflict in ["-o", "--opt", "-h", "--help"]:
+        try:
+            p.add_argument(conflict)
+            assert False
+        except ValueError as err:
+            assert conflict in str(err)
+    assert p.parse_args(["--opt", "value"]).get("opt") == "value"
+
+
 def main():
     required_positional_decl()
     required_subparser()
@@ -81,3 +121,4 @@ def main():
     nargs_plus_missing()
     bad_choice_and_type()
     mx_conflict()
+    invalid_declarations()

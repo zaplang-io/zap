@@ -5038,6 +5038,7 @@ struct ArgumentParser:
         # B2 (#1713): `required` is only meaningful for optionals.
         if required and not optional:
             raise ValueError(\"argument \" + name + \": 'required' is only valid for optional arguments\")
+        self._validate_declaration(name, alias, optional, action, kind, nargs, version)
         auto is_flag = action == \"store_true\" or action == \"store_false\"
         auto storev = action == \"store_true\"
         # Does this argument accumulate into a list binding (#1713 G2)?
@@ -5087,6 +5088,50 @@ struct ArgumentParser:
         else:
             self._pos.append(a)
         return a
+
+    def _validate_declaration(self, str name, str alias, bool optional, str action, str kind, str nargs, str version):
+        auto label = \"argument \" + name + \": \"
+        if name == \"\" or (optional and (len(name) == 1 or name == \"--\")):
+            raise ValueError(label + \"invalid argument name\")
+        if alias != \"\" and (not optional or alias == name or len(alias) < 2 or alias == \"--\" or self._prefix_chars.find(alias[:1]) < 0):
+            raise ValueError(label + \"invalid option alias: \" + repr(alias))
+        if kind not in [\"str\", \"int\", \"float\", \"bigint\", \"complex\", \"bool\", \"char\", \"bytes\"]:
+            raise ValueError(label + \"unknown type \" + repr(kind))
+        if action not in [\"store\", \"store_true\", \"store_false\", \"store_const\", \"append\", \"append_const\", \"extend\", \"count\", \"help\", \"version\"]:
+            raise ValueError(label + \"unknown action \" + repr(action))
+        if __argparse_zero_action(action):
+            if not optional:
+                raise ValueError(label + \"zero-arity actions require an option\")
+            if nargs != \"\":
+                raise ValueError(label + \"this action does not accept nargs\")
+        elif nargs not in [\"\", \"?\", \"*\", \"+\", \"...\"]:
+            auto valid = False
+            if nargs.isdigit():
+                try:
+                    valid = int(nargs) > 0
+                except Exception:
+                    pass
+            if not valid:
+                raise ValueError(label + \"invalid nargs value \" + repr(nargs))
+        if action == \"version\" and version == \"\":
+            raise ValueError(label + \"version text is required\")
+        if optional:
+            self._check_option_conflict(name)
+            if alias != \"\":
+                self._check_option_conflict(alias)
+
+    # The automatic help spellings follow the configured prefix characters.
+    def _help_prefix(self) -> str:
+        if self._prefix_chars.find(\"-\") >= 0:
+            return \"-\"
+        return self._prefix_chars[:1]
+
+    def _check_option_conflict(self, str spelling):
+        auto lead = self._help_prefix()
+        if self._add_help and (spelling == lead + \"h\" or spelling == lead + lead + \"help\"):
+            raise ValueError(\"conflicting option string: \" + spelling)
+        if self._find_opt(spelling) >= 0:
+            raise ValueError(\"conflicting option string: \" + spelling)
 
     # Enable git-style subcommands (#1713 G11). The chosen command name is stored
     # under `dest` in the Namespace; each child parser handles the remaining argv.
@@ -5911,6 +5956,10 @@ def __zlib_decompressobj(int64 wbits, bytes zdict) -> Decompress:
         unconsumed_tail=b\"\",
         eof=False,
     )
+
+# Actions that take no following argv value.
+def __argparse_zero_action(str action) -> bool:
+    return action in [\"store_true\", \"store_false\", \"store_const\", \"append_const\", \"count\", \"help\", \"version\"]
 
 # Compute a destination name: strip leading dashes, map \"-\" to \"_\".
 def __argparse_dest(str name) -> str:

@@ -25,3 +25,11 @@ Numeric arities and declaration defaults keep the string spelling
 described above. Use `has(name)` before calling a numeric getter on an
 optional argument with no default. Typed scalar getters retain their return
 types.
+
+## Declarations (#1915)
+
+Invalid names, aliases, action and type tags, arities, missing version text
+and option spelling conflicts raise `ValueError` at registration. Zap
+supports one optional alias as the second argument or as `alias=`. A third
+positional string binds to `action` and must name a supported action. An
+omitted `const_value` uses the empty string, including for constant actions.
