@@ -139,6 +139,29 @@ def long_numbers_main():
             rejected = True
         assert rejected
 
+@derive(Json)
+struct JsonFloatFields:
+    float32 narrow
+    float64 wide
+    list[float64] nested
+    Optional[float64] maybe
+
+def integer_float_fields_main():
+    auto decoded = JsonFloatFields.from_json(
+        "{\"narrow\":17,\"wide\":-9223372036854775808,\"nested\":[0,-17,9223372036854775808,0.125],\"maybe\":3}",
+    )
+    assert decoded.narrow == float32(17.0)
+    assert decoded.wide == -9223372036854775808.0
+    assert decoded.nested == [0.0, -17.0, 9223372036854775808.0, 0.125]
+    assert decoded.maybe.unwrap() == 3.0
+    auto fractional = JsonFloatFields.from_json(
+        "{\"narrow\":-1.25,\"wide\":2.5,\"nested\":[3.5]}",
+    )
+    assert fractional.narrow == float32(-1.25)
+    assert fractional.wide == 2.5
+    assert fractional.nested == [3.5]
+    assert fractional.maybe.is_none()
+
 def main():
     print("== case: num_decimal_exact ==")
     c0_main()
@@ -153,3 +176,4 @@ def main():
     print("== case: num_yaml_bigint ==")
     c5_main()
     long_numbers_main()
+    integer_float_fields_main()

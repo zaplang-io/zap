@@ -64,11 +64,7 @@ def __json_rd_bool(JsonValue v) -> bool:
             return False
 
 def __json_rd_float(JsonValue v) -> float64:
-    match v:
-        case JsonValue.Float(x):
-            return x
-        case _:
-            return 0.0
+    return __json_as_float(v)
 
 def __json_get(dict[str, JsonValue] m, str k) -> JsonValue:
     if k in m:

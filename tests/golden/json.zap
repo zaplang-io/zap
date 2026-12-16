@@ -1047,13 +1047,13 @@ def check_json_formatting():
     assert json.dumps(json.loads("{\"😀\":1,\"é\":2,\"雪\":3}"), sort_keys=True) == "{\"é\":2,\"雪\":3,\"😀\":1}"
 
 def check_json_streams():
-    auto (v, end) = json.raw_decode("\"é😀\" trailing")
+    auto v, end = json.raw_decode("\"é😀\" trailing")
     assert json.dumps(v) == "\"é😀\"" and end == 4
-    auto (a, a_end) = json.raw_decode(s="é😀 {\"a\": 1}\n[2]", idx=3)
+    auto a, a_end = json.raw_decode(s="é😀 {\"a\": 1}\n[2]", idx=3)
     assert json.dumps(a) == "{\"a\":1}" and a_end == 11
-    auto (b, b_end) = json.raw_decode("1e+ tail")
+    auto b, b_end = json.raw_decode("1e+ tail")
     assert json.dumps(b) == "1" and b_end == 1
-    auto (d, d_end) = json.raw_decode("1.20tail", parse_float="decimal")
+    auto d, d_end = json.raw_decode("1.20tail", parse_float="decimal")
     assert json.dumps(d) == "1.20" and d_end == 4
     for invalid in ["", " null", "[1,]", "é1"]:
         try:
@@ -1070,7 +1070,7 @@ def check_json_streams():
     assert json.dumps(json.loads(bom + b"[1]")) == "[1]"
     assert json.dumps(json.loads(bytearray(bom + b"1.6"), parse_float="decimal")) == "1.6"
     auto tokens = json.scan(bytearray(bom + b"1"))
-    auto (token, more) = tokens.__next__()
+    auto token, more = tokens.__next__()
     assert more
     match token:
         case JsonToken.Int(i):
@@ -1090,7 +1090,12 @@ def check_json_streams():
         except json.JSONDecodeError:
             pass
         str large = "é" * 20000
-        json.dump(JsonValue.Object({"payload": JsonValue.Str(large)}), fp, indent=2, ensure_ascii=True)
+        json.dump(
+            JsonValue.Object({"payload": JsonValue.Str(large)}),
+            fp,
+            indent=2,
+            ensure_ascii=True,
+        )
         fp.seek(0)
         assert json.dumps(json.load(fp)) == "{\"payload\":\"" + large + "\"}"
         with open(fp.name, "r") as f:
@@ -1140,6 +1145,7 @@ def check_json_dom():
     assert json.loads("9007199254740993") != json.loads("9007199254740992.0")
     assert json.loads("1.25", parse_float="decimal") == json.loads("1.25")
     assert json.loads("0.1", parse_float="decimal") != json.loads("0.1")
+    assert json.loads("1e-1000000000", parse_float="decimal") != json.loads("1.25")
     assert json.loads("1") != JsonValue.Str("1")
     try:
         value["missing"]
@@ -1191,7 +1197,7 @@ def check_json_native_values():
     Optional[int64] absent = None
     Optional[int64] present = Optional.Some(4)
     assert json.dumps([absent, present]) == "[null,4]"
-    assert json.dumps({"b": [1,2], "a": [3]}, sort_keys=True) == "{\"a\":[3],\"b\":[1,2]}"
+    assert json.dumps({"b": [1, 2], "a": [3]}, sort_keys=True) == "{\"a\":[3],\"b\":[1,2]}"
     auto mixed = (1, "é", (True, [3.5]))
     assert json.dumps(v=mixed, ensure_ascii=True) == "[1,\"\\u00e9\",[true,[3.5]]]"
     list[(int64, str)] pairs = [(1, "a"), (2, "b")]

@@ -3538,7 +3538,7 @@ def __json_as_float(JsonValue v) -> float64:
         case JsonValue.Float(f):
             return f
         case JsonValue.Int(i):
-            return 0.0
+            return float64(i)
         case _:
             return 0.0
 
