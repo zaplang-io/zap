@@ -6035,7 +6035,11 @@ impl Checker {
         for item in &module.items {
             match item {
                 Item::Function(f) => {
+                    let saved_type_params = self.def_type_params.len();
+                    self.def_type_params
+                        .extend(f.generics.iter().map(|g| g.name.clone()));
                     let sig = self.sig_of(f);
+                    self.def_type_params.truncate(saved_type_params);
                     self.sigs.insert(f.name.clone(), sig);
                     // Record the generic surface (#1545) so a call can enforce
                     // type-parameter consistency. The stored `sig` erases type
@@ -6702,8 +6706,8 @@ impl Checker {
                 }
                 other => {
                     // #2215: a bare reference to a type parameter that is in scope
-                    // — either the generic type whose signatures/fields are being
-                    // collected (`def_type_params`), or the enclosing generic
+                    // — either the generic type or function being checked
+                    // (`def_type_params`), or the enclosing generic
                     // type whose method body is being checked
                     // (`enclosing_type_params`) — resolves as the (erased) type
                     // parameter, never against a module-level user type of the
@@ -8528,6 +8532,9 @@ impl Checker {
     }
 
     fn check_function(&mut self, f: &Function, self_ty: Option<&str>, is_internal: bool) {
+        let saved_type_params = self.def_type_params.len();
+        self.def_type_params
+            .extend(f.generics.iter().map(|g| g.name.clone()));
         for p in &f.params {
             if let Some(t) = &p.ty {
                 self.check_numeric_container_type(t);
@@ -8669,6 +8676,7 @@ impl Checker {
             self.check_stmt(st);
         }
         self.ret_ty = saved;
+        self.def_type_params.truncate(saved_type_params);
         self.tyvar_bounds = saved_bounds;
         self.in_generator = saved_in_gen;
         self.in_internal_fn = saved_internal;
@@ -27827,6 +27835,21 @@ def main():
     // error the program never mentions. These tests pin the correct behavior and
     // the controls wall off a regression that would silently reintroduce the
     // shadowing.
+
+    #[test]
+    fn function_type_parameters_shadow_module_types() {
+        for declaration in ["struct T:\n    str label", "enum T:\n    A"] {
+            ok(&format!(
+                "{declaration}\n\n\
+                 def as_float[T](T value) -> float64:\n    return float64(value)\n\n\
+                 def main():\n    print(as_float[int64](3))\n"
+            ));
+        }
+        ok("struct T:\n    str label\n\n\
+            def as_float[T](T value) -> float64:\n    return float64(value)\n\n\
+            def label(T value) -> str:\n    return value.label\n\n\
+            def main():\n    print(as_float[int64](3), label(T(label=\"ok\")))\n");
+    }
 
     #[test]
     fn user_type_named_t_does_not_collide_with_atomic_param() {
