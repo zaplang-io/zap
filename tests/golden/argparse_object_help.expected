@@ -1,4 +1,4 @@
-usage: tool [-h] [--verbose] [--name name] src
+usage: tool [-h] [--verbose] [--name NAME] src
 
 A demo tool.
 
@@ -8,9 +8,9 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --verbose  be loud
-  --name name  your name
+  --name NAME  your name
 ---
-usage: git [-h] [--config config] {build,test} ...
+usage: git [-h] [--config CONFIG] {build,test} ...
 
 positional arguments:
   {build,test}
@@ -19,4 +19,4 @@ options:
   -h, --help  show this help message and exit
 
 global options:
-  --config config  config path
+  --config CONFIG  config path

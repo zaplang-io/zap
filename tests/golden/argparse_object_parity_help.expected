@@ -1,4 +1,4 @@
-usage: prog [-h] [--mode {debug,release}] [--jobs jobs] src [src ...]
+usage: prog [-h] [--mode {debug,release}] [--jobs JOBS] src [src ...]
 
 Do things with prog.
 
@@ -8,11 +8,11 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --mode {debug,release}  build mode
-  --jobs jobs  jobs (default: 4)
+  --jobs JOBS  jobs (default: 4)
 
 See prog --help.
 ---
-usage: git [-h] [--retries retries] [--verbose] CMD ...
+usage: git [-h] [--retries RETRIES] [--verbose] CMD ...
 
 options:
   -h, --help  show this help message and exit
@@ -20,7 +20,7 @@ options:
 
 network:
   connection options
-  --retries retries  retry count
+  --retries RETRIES  retry count
 
 commands:
   pick one

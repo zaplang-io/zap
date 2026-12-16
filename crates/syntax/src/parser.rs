@@ -5115,6 +5115,8 @@ struct ArgumentParser:
         if mv == \"\":
             if len(choices) > 0:
                 mv = __argparse_choice_str(choices)
+            elif optional:
+                mv = dest.upper()
             else:
                 mv = dest
         Argument a = Argument(name=name, alias=alias, dest=dest, metavar=mv, optional=optional, is_flag=is_flag, store_val=storev, kind=kind, default_raw=dflt, required=required, has_choices=len(choices) > 0, choices=choices, help=help, hidden=hidden, mx_group=mx, group_title=group, action=action, nargs=nargs, const_val=const_value, version=version, is_list=islist, order=self._next_order, has_default=default != \"\" or (self._has_argdefault and not is_flag))
@@ -6131,18 +6133,37 @@ struct ArgumentParser:
         auto implicit_help = self._help_spellings()
         if len(implicit_help) > 0:
             u = u + \" [\" + implicit_help[0] + \"]\"
-        # Hidden arguments (#1702) parse normally but never appear in usage.
+        list[int64] rendered_groups = []
         for a in self._opts:
-            if not a.hidden:
-                u = u + \" \" + __argparse_usage_opt(a)
+            u = u + self._usage_argument(a, rendered_groups)
         for slot in range(self._slot_count()):
             if self._is_sub_slot(slot):
                 u = u + \" \" + self._sub_selector() + \" ...\"
             else:
-                Argument a = self._positional_at(slot)
-                if not a.hidden:
-                    u = u + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
+                u = u + self._usage_argument(self._positional_at(slot), rendered_groups)
         return u
+
+    def _usage_argument(self, Argument a, list[int64] rendered) -> str:
+        if a.hidden:
+            return \"\"
+        if a.mx_group < 0:
+            auto body = __argparse_usage_body(a, False)
+            if a.optional and not a.required:
+                return \" [\" + body + \"]\"
+            return \" \" + body
+        if a.mx_group in rendered:
+            return \"\"
+        rendered.append(a.mx_group)
+        list[str] members = []
+        for member in self._ordered_args():
+            if member.mx_group == a.mx_group and not member.hidden:
+                members.append(__argparse_usage_body(member, True))
+        auto body = \" | \".join(members)
+        if not self._mx_required[a.mx_group]:
+            return \" [\" + body + \"]\"
+        if len(members) > 1:
+            return \" (\" + body + \")\"
+        return \" \" + body
 
     def _sub_program(self) -> str:
         if self._sub_prefix != \"\":
@@ -6277,6 +6298,12 @@ struct ArgumentParser:
 # The backing constructor for `argparse.ArgumentParser(prog, description)` (its
 # lowering emits a call to this; see crates/ir/src/lower/modules/argparse.rs).
 def __argparse_new(str prog, str description) -> ArgumentParser:
+    if prog == \"\":
+        auto argv = sys.argv()
+        if len(argv) > 0:
+            prog = os.path_basename(argv[0])
+        else:
+            prog = \"zap\"
     return ArgumentParser(prog=prog, description=description)
 
 # zlib streaming constructors (#2104): build the prelude Compress / Decompress
@@ -6439,16 +6466,15 @@ def __argparse_zero_disp(Argument a) -> bool:
 
 # One option's token in the usage line. A required optional is shown without
 # brackets, as CPython does (#1713).
-def __argparse_usage_opt(Argument a) -> str:
-    auto body = a.name
-    if not __argparse_zero_disp(a):
-        body = a.name + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
-    if a.required:
-        return body
-    return \"[\" + body + \"]\"
+def __argparse_usage_body(Argument a, bool grouped) -> str:
+    if not a.optional:
+        if grouped and a.nargs == \"?\":
+            return a.metavar
+        return __argparse_nargs_disp(a.metavar, a.nargs)
+    if __argparse_zero_disp(a):
+        return a.name
+    return a.name + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
 
-# One option's left column in the help body. Both spellings are shown when the
-# argument has an alias (#1713 G1).
 def __argparse_opt_display(Argument a) -> str:
     auto head = a.name
     if a.alias != \"\":

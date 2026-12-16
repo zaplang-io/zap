@@ -90,6 +90,14 @@ default. `add_subparsers(prog=)` changes the common prefix, and
 `add_parser(prog=)` supplies a full override. Child configuration accepts
 `description`, `epilog`, `usage`, `add_help`, and `parents`.
 
+## Usage synopsis (#1918)
+
+An unspecified program name is the basename of `sys.argv[0]` (or `zap`
+when the process supplied no arguments). Option metavars default to uppercase
+destinations. Explicit metavars and choice sets keep their spelling.
+Mutually exclusive groups appear as `[a | b]` when optional and `(a | b)`
+when required. Suppressed members are omitted.
+
 ## Parser configuration and inheritance (#1914)
 
 `inherit(parent)` copies declarations, remaps exclusive-group indices, and
