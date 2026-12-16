@@ -391,7 +391,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `scheme=` default + `allow_fragments=` #1967/#1968).
         "split" => {
             expect_split(checker, method, args, span);
-            Ty::Named(URL_PARTS.to_string())
+            Ty::Named(URL_PARTS.to_string(), vec![])
         }
         // WHATWG accessor helpers backing `UrlParts.hostname()` / `username()` /
         // `password()` (#1967): single-`str` private primitives. `_lower`,
@@ -410,7 +410,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "url", method, args, 1, span);
             if let Some(arg) = args.first() {
                 let t = checker.infer(&arg.value);
-                if !assignable(&t, &Ty::Named(URL_PARTS.to_string())) && !matches!(t, Ty::Unknown) {
+                if !assignable(&t, &Ty::Named(URL_PARTS.to_string(), vec![]))
+                    && !matches!(t, Ty::Unknown)
+                {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!(
@@ -473,19 +475,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // urldefrag (#1968): str -> the Defrag value struct (url, fragment).
         "defrag" => {
             expect_str(checker, method, args, span);
-            Ty::Named("Defrag".to_string())
+            Ty::Named("Defrag".to_string(), vec![])
         }
         // urlparse (#1968): like split but into ParseResult (adds legacy params).
         "parse" => {
             expect_split(checker, method, args, span);
-            Ty::Named("ParseResult".to_string())
+            Ty::Named("ParseResult".to_string(), vec![])
         }
         // urlunparse (#1968): ParseResult -> str.
         "unparse" => {
             expect_argc(checker, "url", method, args, 1, span);
             if let Some(arg) = args.first() {
                 let t = checker.infer(&arg.value);
-                if !assignable(&t, &Ty::Named("ParseResult".to_string()))
+                if !assignable(&t, &Ty::Named("ParseResult".to_string(), vec![]))
                     && !matches!(t, Ty::Unknown)
                 {
                     checker.error(

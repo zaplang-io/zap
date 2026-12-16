@@ -785,7 +785,7 @@ impl Analysis {
 /// `None` for a type with no user-declared members.
 fn type_base_name(ty: &Ty) -> Option<String> {
     match ty {
-        Ty::Named(n) => Some(n.clone()),
+        Ty::Named(n, _) => Some(n.clone()),
         _ => None,
     }
 }

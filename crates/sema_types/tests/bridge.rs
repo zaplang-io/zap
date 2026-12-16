@@ -103,9 +103,9 @@ fn named_types_pass_through() {
     // A user type, and a mangled generic instance name, both pass through
     // verbatim (sema `Ty::Named` already carries the mangled name for an
     // instance).
-    assert_eq!(bridged(Ty::Named("Box".to_string())), "Box");
+    assert_eq!(bridged(Ty::Named("Box".to_string(), vec![])), "Box");
     assert_eq!(
-        bridged(Ty::Named("Optional$int64".to_string())),
+        bridged(Ty::Named("Optional$int64".to_string(), vec![])),
         "Optional$int64"
     );
 }
@@ -118,18 +118,22 @@ fn synthetic_sigil_names_are_none() {
     // These must NOT bridge, so the sema-driven backfill never monomorphizes a
     // bogus `Foo$$genexpr` instance over them — the argument stays `Unknown`
     // and the generic is rejected with the normal `ZAP6001` (#1190).
-    assert!(Ty::Named("$genexpr".to_string()).to_ast_type().is_none());
-    assert!(Ty::Named("$gen:make".to_string()).to_ast_type().is_none());
-    assert!(Ty::Named("$iface:Display".to_string())
+    assert!(Ty::Named("$genexpr".to_string(), vec![])
+        .to_ast_type()
+        .is_none());
+    assert!(Ty::Named("$gen:make".to_string(), vec![])
+        .to_ast_type()
+        .is_none());
+    assert!(Ty::Named("$iface:Display".to_string(), vec![])
         .to_ast_type()
         .is_none());
     // The guard is a narrow leading-`$` check, so a synthetic type nested inside
     // a composite also makes the whole thing fail closed.
-    assert!(list(Ty::Named("$genexpr".to_string()))
+    assert!(list(Ty::Named("$genexpr".to_string(), vec![]))
         .to_ast_type()
         .is_none());
     assert!(
-        Ty::Tuple(vec![Ty::Int64, Ty::Named("$genexpr".to_string())])
+        Ty::Tuple(vec![Ty::Int64, Ty::Named("$genexpr".to_string(), vec![])])
             .to_ast_type()
             .is_none()
     );
@@ -140,13 +144,13 @@ fn ordinary_and_mangled_named_types_still_bridge() {
     // Regression guard for the #1190 fix: only a *leading* `$` is synthetic.
     // An ordinary user type, and a mangled generic instance whose `$` is in the
     // middle (`Optional$int64`), must still bridge so #1167 inference is intact.
-    assert_eq!(bridged(Ty::Named("Box".to_string())), "Box");
+    assert_eq!(bridged(Ty::Named("Box".to_string(), vec![])), "Box");
     assert_eq!(
-        bridged(Ty::Named("Optional$int64".to_string())),
+        bridged(Ty::Named("Optional$int64".to_string(), vec![])),
         "Optional$int64"
     );
     assert_eq!(
-        bridged(Ty::Named("Optional$$genexpr".to_string())),
+        bridged(Ty::Named("Optional$$genexpr".to_string(), vec![])),
         "Optional$$genexpr",
         "a mangled instance name is not itself a synthetic type — only a \
          *leading* `$` is the synthetic sigil"

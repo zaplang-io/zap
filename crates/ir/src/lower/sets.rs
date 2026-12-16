@@ -1,0 +1,472 @@
+//! Built-in `set[T]` mutation and set-algebra methods (#2480).
+//!
+//! Python's `set` surface beyond `add`/`reserve`: `remove`, `discard`, `pop`,
+//! `clear`, `copy`, the in-place `update` family and the new-set `union` family,
+//! and the `issubset`/`issuperset`/`isdisjoint` predicates. The single-member
+//! primitives are runtime calls (`zap_set_discard_*`, `zap_set_remove_*`,
+//! `zap_set_pop_*`, `zap_set_clear`, `zap_set_copy`); the algebra is composed
+//! here from those plus `add`/`contains` over a `zap_set_items` snapshot. Every
+//! intermediate set is an IR value (rooted on the shadow stack), so no runtime
+//! routine holds a fresh GC object across a user `__hash__`/`__eq__` callback
+//! (the struct / tuple / exception member key functions are honoured because
+//! every probe goes through the same `key_fn_args` path as `add` and `in`).
+//!
+//! A method's `other` operand may be any iterable (Python accepts one); a set of
+//! the same element kind is used as-is, anything else is first collected into a
+//! temporary set of the receiver's element kind. Iterating a snapshot makes the
+//! self-aliased forms (`s.difference_update(s)`, `s ^= s`-style
+//! `s.symmetric_difference_update(s)`) well-defined.
+
+use super::*;
+
+impl<'a> FnLower<'a> {
+    /// Lower `recv.<name>(args)` for the set methods added by #2480, or `None`
+    /// when `name` is not one of them (the caller reports the unknown method).
+    pub(super) fn lower_set_method_2480(
+        &mut self,
+        recv: Value,
+        elem: Elem,
+        name: &str,
+        args: &[ast::Arg],
+    ) -> Result<Option<(Value, Ty)>, LowerError> {
+        if args.iter().any(|a| a.name.is_some()) {
+            return Err(err(format!(
+                "set.{name}() takes no keyword arguments (its arguments are positional-only)"
+            )));
+        }
+        let unit = |s: &mut Self| Ok(Some((s.iconst(NONE_TY, 0), NONE_TY)));
+        match name {
+            "discard" | "remove" => {
+                if args.len() != 1 {
+                    return Err(err(format!("set.{name}(x) takes exactly one argument")));
+                }
+                let v = self.set_probe_arg(&args[0].value, elem, name)?;
+                let kfns = self.key_fn_args(elem)?;
+                let mut cargs = vec![recv, v];
+                cargs.extend_from_slice(&kfns);
+                let func = format!("zap_set_{name}_{}", elem.key_suffix());
+                if name == "remove" {
+                    // A missing member raises a catchable KeyError.
+                    self.throwing_call(None, &func, cargs);
+                } else {
+                    let flag = self.new_value(Ty::I64);
+                    self.key_rt_call(Some(flag), func, cargs, elem);
+                }
+                unit(self)
+            }
+            "pop" => {
+                if !args.is_empty() {
+                    return Err(err("set.pop() takes no arguments"));
+                }
+                let ety = self.elem_ty(elem);
+                let d = self.new_value(ety);
+                // An empty set raises a catchable KeyError.
+                self.throwing_call(
+                    Some(d),
+                    &format!("zap_set_pop_{}", elem.val_suffix()),
+                    vec![recv],
+                );
+                let (v, t) = self.narrow_read_elem(d, elem);
+                Ok(Some((v, t)))
+            }
+            "clear" => {
+                if !args.is_empty() {
+                    return Err(err("set.clear() takes no arguments"));
+                }
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_set_clear".to_string(),
+                    args: vec![recv],
+                });
+                unit(self)
+            }
+            "copy" => {
+                if !args.is_empty() {
+                    return Err(err("set.copy() takes no arguments"));
+                }
+                let c = self.set_copy(recv, elem);
+                Ok(Some((c, Ty::Set(elem))))
+            }
+            // In-place: add every member of each operand.
+            "update" => {
+                for a in args {
+                    self.set_add_all(recv, elem, &a.value)?;
+                }
+                unit(self)
+            }
+            // A new set: the receiver's members plus each operand's.
+            "union" => {
+                let r = self.set_copy(recv, elem);
+                for a in args {
+                    self.set_add_all(r, elem, &a.value)?;
+                }
+                Ok(Some((r, Ty::Set(elem))))
+            }
+            "intersection" | "difference" => {
+                let mut cur = self.set_copy(recv, elem);
+                for a in args {
+                    let other = self.set_operand(&a.value, elem)?;
+                    cur = self.set_filter(cur, elem, other, name == "intersection")?;
+                }
+                Ok(Some((cur, Ty::Set(elem))))
+            }
+            "intersection_update" | "difference_update" => {
+                for a in args {
+                    let other = self.set_operand(&a.value, elem)?;
+                    let keep_present = name == "intersection_update";
+                    // Delete from the receiver every member the predicate drops.
+                    self.set_for_each(recv, elem, |s, e| {
+                        let present = s.set_contains(other, elem, e)?;
+                        let drop = if keep_present {
+                            s.not_i1(present)
+                        } else {
+                            present
+                        };
+                        s.if_then(drop, |s| s.set_discard_word(recv, elem, e))
+                    })?;
+                }
+                unit(self)
+            }
+            "symmetric_difference" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        "set.symmetric_difference(other) takes exactly one argument",
+                    ));
+                }
+                let other = self.set_operand(&args[0].value, elem)?;
+                let r = self.set_filter(recv, elem, other, false)?;
+                self.set_for_each(other, elem, |s, e| {
+                    let present = s.set_contains(recv, elem, e)?;
+                    let missing = s.not_i1(present);
+                    s.if_then(missing, |s| s.set_add_word(r, elem, e))
+                })?;
+                Ok(Some((r, Ty::Set(elem))))
+            }
+            "symmetric_difference_update" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        "set.symmetric_difference_update(other) takes exactly one argument",
+                    ));
+                }
+                let other = self.set_operand(&args[0].value, elem)?;
+                // A snapshot of `other` (taken before the loop mutates the
+                // receiver) makes `s.symmetric_difference_update(s)` empty `s`.
+                self.set_for_each(other, elem, |s, e| {
+                    let present = s.set_contains(recv, elem, e)?;
+                    s.if_else(
+                        present,
+                        |s| s.set_discard_word(recv, elem, e),
+                        |s| s.set_add_word(recv, elem, e),
+                    )
+                })?;
+                unit(self)
+            }
+            "issubset" | "issuperset" | "isdisjoint" => {
+                if args.len() != 1 {
+                    return Err(err(format!("set.{name}(other) takes exactly one argument")));
+                }
+                let other = self.set_operand(&args[0].value, elem)?;
+                let v = match name {
+                    "issubset" => self.set_subset(recv, elem, other)?,
+                    "issuperset" => self.set_subset(other, elem, recv)?,
+                    _ => {
+                        let result = self.alloca(Ty::I1);
+                        let t = self.new_value(Ty::I1);
+                        self.emit(Inst::BConst { dest: t, val: true });
+                        self.store(result, t);
+                        self.set_for_each(other, elem, |s, e| {
+                            let present = s.set_contains(recv, elem, e)?;
+                            s.if_then(present, |s| {
+                                let f = s.new_value(Ty::I1);
+                                s.emit(Inst::BConst {
+                                    dest: f,
+                                    val: false,
+                                });
+                                s.store(result, f);
+                                Ok(())
+                            })
+                        })?;
+                        self.load(result, Ty::I1)
+                    }
+                };
+                Ok(Some((v, Ty::I1)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Lower the member argument of `discard`/`remove` to the probe word, with
+    /// the same element-type check and coercion as `x in s`. A bare `None` takes
+    /// the set's element type as context (`set[Optional[T]]`, #704).
+    fn set_probe_arg(&mut self, e: &Expr, elem: Elem, name: &str) -> Result<Value, LowerError> {
+        if matches!(e, Expr::None(_)) {
+            return self.expr_coerced(e, elem.ty(), zapc_diag::ErrorCode::ZAP4021);
+        }
+        let (v, vt) = self.expr(e)?;
+        if !self.key_member_ok(vt, elem, elem_kind(vt, &self.ctx.nested)?) {
+            return Err(err(format!(
+                "set.{name}() argument has the wrong element type for this set"
+            )));
+        }
+        Ok(self.coerce_probe_key(v, vt, elem))
+    }
+
+    /// `zap_set_copy(s)`: a new set with the same members, typed `set[elem]`.
+    fn set_copy(&mut self, s: Value, elem: Elem) -> Value {
+        let c = self.new_value(Ty::Set(elem));
+        self.emit(Inst::Call {
+            dest: Some(c),
+            func: "zap_set_copy".to_string(),
+            args: vec![s],
+        });
+        c
+    }
+
+    /// A fresh empty `set[elem]`.
+    fn set_new_typed(&mut self, elem: Elem) -> Value {
+        let s = self.new_value(Ty::Set(elem));
+        self.emit(Inst::Call {
+            dest: Some(s),
+            func: "zap_set_new".to_string(),
+            args: vec![],
+        });
+        s
+    }
+
+    /// Add every element of the iterable `e` to set `s` (`update`/`union`).
+    fn set_add_all(&mut self, s: Value, elem: Elem, e: &Expr) -> Result<(), LowerError> {
+        let (v, t) = self.expr(e)?;
+        if let Ty::Set(oe) = t {
+            if oe == elem {
+                return self.set_for_each(v, elem, |l, w| l.set_add_word(s, elem, w));
+            }
+        }
+        self.iterate_value(v, t, |l, x, xt| {
+            if !l.key_member_ok(xt, elem, elem_kind(xt, &l.ctx.nested)?) {
+                return Err(err("set operand element has the wrong type for this set"));
+            }
+            let x = l.coerce_key_member(x, xt, elem);
+            l.set_add_word(s, elem, x)
+        })
+    }
+
+    /// The operand `e` as a `set[elem]`: a set of the same element kind is used
+    /// as-is; any other iterable is collected into a temporary set.
+    fn set_operand(&mut self, e: &Expr, elem: Elem) -> Result<Value, LowerError> {
+        let (v, t) = self.expr(e)?;
+        if let Ty::Set(oe) = t {
+            if oe == elem {
+                return Ok(v);
+            }
+        }
+        let tmp = self.set_new_typed(elem);
+        self.iterate_value(v, t, |l, x, xt| {
+            if !l.key_member_ok(xt, elem, elem_kind(xt, &l.ctx.nested)?) {
+                return Err(err("set operand element has the wrong type for this set"));
+            }
+            let x = l.coerce_key_member(x, xt, elem);
+            l.set_add_word(tmp, elem, x)
+        })?;
+        Ok(tmp)
+    }
+
+    /// A new set of the members of `src` that are (`keep_present`) or are not
+    /// in `other` — `intersection` / `difference`.
+    fn set_filter(
+        &mut self,
+        src: Value,
+        elem: Elem,
+        other: Value,
+        keep_present: bool,
+    ) -> Result<Value, LowerError> {
+        let r = self.set_new_typed(elem);
+        self.set_for_each(src, elem, |s, e| {
+            let present = s.set_contains(other, elem, e)?;
+            let keep = if keep_present {
+                present
+            } else {
+                s.not_i1(present)
+            };
+            s.if_then(keep, |s| s.set_add_word(r, elem, e))
+        })?;
+        Ok(r)
+    }
+
+    /// Run `body` on every member word of set `s`, over a `zap_set_items`
+    /// snapshot taken before the loop (so `body` may mutate `s`). Each member
+    /// word is passed exactly as stored (already boxed), ready for
+    /// `add`/`contains`/`discard` on another set of the same element kind.
+    fn set_for_each(
+        &mut self,
+        s: Value,
+        elem: Elem,
+        mut body: impl FnMut(&mut Self, Value) -> Result<(), LowerError>,
+    ) -> Result<(), LowerError> {
+        let items = self.new_value(Ty::List(elem));
+        self.emit(Inst::Call {
+            dest: Some(items),
+            func: "zap_set_items".to_string(),
+            args: vec![s],
+        });
+        let n = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(n),
+            func: "zap_list_len".to_string(),
+            args: vec![items],
+        });
+        let idx = self.alloca(Ty::I64);
+        let zero = self.iconst(Ty::I64, 0);
+        self.store(idx, zero);
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let end_bb = self.new_block();
+        self.set_term(Term::Br(cond_bb));
+
+        self.position(cond_bb);
+        let cur = self.load(idx, Ty::I64);
+        let in_range = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: in_range,
+            pred: CmpPred::Lt,
+            lhs: cur,
+            rhs: n,
+        });
+        self.set_term(Term::BrIf {
+            cond: in_range,
+            then_bb: body_bb,
+            else_bb: end_bb,
+        });
+
+        self.position(body_bb);
+        let i = self.load(idx, Ty::I64);
+        let ety = self.elem_ty(elem);
+        let e = self.new_value(ety);
+        self.emit(Inst::Call {
+            dest: Some(e),
+            func: format!("zap_list_get_{}", elem.val_suffix()),
+            args: vec![items, i],
+        });
+        body(self, e)?;
+        let cur2 = self.load(idx, Ty::I64);
+        let one = self.iconst(Ty::I64, 1);
+        let next = self.new_value(Ty::I64);
+        self.emit(Inst::Bin {
+            dest: next,
+            op: BinOp::Add,
+            lhs: cur2,
+            rhs: one,
+        });
+        self.store(idx, next);
+        self.set_term(Term::Br(cond_bb));
+
+        self.position(end_bb);
+        Ok(())
+    }
+
+    /// `e ∈ s` as an `i1`, for a stored member word `e`.
+    fn set_contains(&mut self, s: Value, elem: Elem, e: Value) -> Result<Value, LowerError> {
+        let kfns = self.key_fn_args(elem)?;
+        let word = self.new_value(Ty::I64);
+        let mut cargs = vec![s, e];
+        cargs.extend_from_slice(&kfns);
+        self.key_rt_call(
+            Some(word),
+            format!("zap_set_contains_{}", elem.key_suffix()),
+            cargs,
+            elem,
+        );
+        let zero = self.iconst(Ty::I64, 0);
+        let d = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: d,
+            pred: CmpPred::Ne,
+            lhs: word,
+            rhs: zero,
+        });
+        Ok(d)
+    }
+
+    /// Add a stored member word `e` to set `s`.
+    fn set_add_word(&mut self, s: Value, elem: Elem, e: Value) -> Result<(), LowerError> {
+        let kfns = self.key_fn_args(elem)?;
+        let mut cargs = vec![s, e];
+        cargs.extend_from_slice(&kfns);
+        self.key_rt_call(
+            None,
+            format!("zap_set_add_{}", elem.key_suffix()),
+            cargs,
+            elem,
+        );
+        Ok(())
+    }
+
+    /// Discard a stored member word `e` from set `s`.
+    fn set_discard_word(&mut self, s: Value, elem: Elem, e: Value) -> Result<(), LowerError> {
+        let kfns = self.key_fn_args(elem)?;
+        let mut cargs = vec![s, e];
+        cargs.extend_from_slice(&kfns);
+        let flag = self.new_value(Ty::I64);
+        self.key_rt_call(
+            Some(flag),
+            format!("zap_set_discard_{}", elem.key_suffix()),
+            cargs,
+            elem,
+        );
+        Ok(())
+    }
+
+    fn not_i1(&mut self, v: Value) -> Value {
+        let d = self.new_value(Ty::I1);
+        self.emit(Inst::Un {
+            dest: d,
+            op: UnOp::Not,
+            val: v,
+        });
+        d
+    }
+
+    /// `if cond: then` — leaves the builder at the join block.
+    fn if_then(
+        &mut self,
+        cond: Value,
+        then: impl FnOnce(&mut Self) -> Result<(), LowerError>,
+    ) -> Result<(), LowerError> {
+        let then_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond,
+            then_bb,
+            else_bb: join_bb,
+        });
+        self.position(then_bb);
+        then(self)?;
+        self.set_term(Term::Br(join_bb));
+        self.position(join_bb);
+        Ok(())
+    }
+
+    /// `if cond: then else: els` — leaves the builder at the join block.
+    fn if_else(
+        &mut self,
+        cond: Value,
+        then: impl FnOnce(&mut Self) -> Result<(), LowerError>,
+        els: impl FnOnce(&mut Self) -> Result<(), LowerError>,
+    ) -> Result<(), LowerError> {
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond,
+            then_bb,
+            else_bb,
+        });
+        self.position(then_bb);
+        then(self)?;
+        self.set_term(Term::Br(join_bb));
+        self.position(else_bb);
+        els(self)?;
+        self.set_term(Term::Br(join_bb));
+        self.position(join_bb);
+        Ok(())
+    }
+}

@@ -313,7 +313,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             for a in args {
                 checker.infer(&a.value);
             }
-            Some(Ty::Named("Handle".to_string()))
+            Some(Ty::Named("Handle".to_string(), vec![]))
         }
         // ffi.unroot(id) — id is the int64 from a Handle (low-level release).
         "unroot" => {
@@ -491,7 +491,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             // obj: a GC-managed wrapper (reference struct / named type).
             let obj_ty = checker.infer(&args[0].value);
-            if !matches!(obj_ty, Ty::Named(_) | Ty::Unknown) {
+            if !matches!(obj_ty, Ty::Named(_, _) | Ty::Unknown) {
                 checker.error(
                     ErrorCode::ZAP5147,
                     format!(
@@ -974,7 +974,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     checker.infer(&a.value);
                 }
             }
-            Some(Ty::Named("Allocator".to_string()))
+            Some(Ty::Named("Allocator".to_string(), vec![]))
         }
         // Internal accounting accessors behind the `Allocator` methods (FFI-8)
         // and the FFI-11 `CArena` methods (#551, `_arena_alloc_live`/`_count`).

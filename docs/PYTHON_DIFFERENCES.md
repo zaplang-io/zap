@@ -188,7 +188,9 @@ Zap → note*.
 | Inferred binding | `x = 0` | `auto x = 0` | `auto` infers the type; the binding is still statically typed. |
 | Constant | `X = 0` (by convention) | `const int64 X = 0` | `const` is enforced, not a naming convention. |
 | Function-value type | `Callable[[int], int]` | `fn(int64) -> int64` | First-class function types and closures (D-0067). |
-| Transparent type alias | `type Row = tuple[int, str]` | `type Row = (int64, str)` | Same PEP 695 `type X = …` spelling and the generic form `type Pair[T] = (T, T)` (D-0105); the tuple *type* is the parenthesized `(…)` form, and the alias is transparent (same identity, not nominal). Union aliases await anonymous unions (#607). |
+| Transparent type alias | `type Row = tuple[int, str]` | `type Row = (int64, str)` | Same PEP 695 `type X = …` spelling and the generic form `type Pair[T] = (T, T)` (D-0105); the alias is transparent (same identity, not nominal). Union aliases await anonymous unions (#607). |
+| Fixed tuple type | `tuple[str, int]` | `tuple[str, int64]` or `(str, int64)` | Two or more arguments are the fixed tuple, as in Python (#2477); `zap fmt` prints `(str, int64)`. **Differs:** one argument, `tuple[int]`, is the *variadic* tuple in Zap (#1461), not a 1-tuple; Python's `tuple[int, ...]` is accepted as the same type. |
+| Generic class instance | `Box[int]` | `Box[int64]` | Invariant in its arguments, as a type checker treats a generic class: `Box[int64]` is not a `Box[str]` or a `Box[int32]`, and `b.get()` is typed `int64` (#2476). A bare `Box` annotation (or a bare `Box(v=1)` constructor) is a wildcard, like Python's implicit `Box[Any]`. |
 
 ### Imports and modules
 
@@ -764,6 +766,21 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   (`a > b` calls `b.__lt__(a)`) as Python does, before `__cmp__`.
 - The tally type lives in `collections.Counter`. The lock-free integer
   counter lives in `concurrent.Counter`.
+
+### `set` methods (#2480)
+
+- `set` has Python's mutation and set-algebra methods (`remove`, `discard`,
+  `pop`, `clear`, `copy`, `union`, `intersection`, `difference`,
+  `symmetric_difference`, their `_update` forms, `update`, `issubset`,
+  `issuperset`, `isdisjoint`) with any iterable as an operand. Their arguments
+  are positional-only, as in CPython.
+- `remove(x)` raises `KeyError` with `repr(x)` as the message for an int, float
+  or str member; a struct member's message is `<key>`, as for a missing `dict`
+  key. `pop()` on an empty set raises `KeyError('pop from an empty set')`.
+- Which member `pop()` returns is unspecified, as is set iteration order (#1066).
+- The operator forms `a | b`, `a & b`, `a - b`, `a ^ b` and their augmented
+  assignments are not supported yet (#2487); use the named methods. The comparisons
+  `<=`, `<`, `>=`, `>` and `==` work.
 
 ### `net` UDP sockets (#991, decisions/stdlib/991-udp-sockets.md)
 

@@ -22,8 +22,8 @@ pub(crate) fn attribute(name: &str) -> Option<Ty> {
         // #1805 / #1811: stream OBJECTS, not raw `bytes` handles. stdin is a
         // `LineReader` (iterable, `read` / `readline`); stdout / stderr are
         // `StdStream`s (`write` / `flush` / `fileno`, a TextWriter).
-        "stdin" => Ty::Named("LineReader".to_string()),
-        "stdout" | "stderr" => Ty::Named("StdStream".to_string()),
+        "stdin" => Ty::Named("LineReader".to_string(), vec![]),
+        "stdout" | "stderr" => Ty::Named("StdStream".to_string(), vec![]),
         _ => return None,
     })
 }
@@ -35,7 +35,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         return None;
     }
     let std = Ty::IoHandle(zapc_sema_types::IoHandleKind::Std);
-    let stream = Ty::Named("StdStream".to_string());
+    let stream = Ty::Named("StdStream".to_string(), vec![]);
     Some(match method {
         "argv" | "platform" | "stdin" | "stdout" | "stderr" => {
             expect_argc(checker, "sys", method, args, 0, span);

@@ -3801,6 +3801,34 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             Some(i.into()),
         );
         self.declare_rt("zap_set_items", &[p.into()], Some(p.into()));
+        // set mutation (#2480): discard returns 1 when the member was present;
+        // remove/pop raise a catchable KeyError (the caller `invoke`s them);
+        // clear drops every member; copy is a new set with the same members.
+        self.declare_rt("zap_set_discard_i64", &[p.into(), i.into()], Some(i.into()));
+        self.declare_rt("zap_set_discard_str", &[p.into(), p.into()], Some(i.into()));
+        self.declare_rt(
+            "zap_set_discard_f64",
+            &[p.into(), f64t.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_set_discard_fn",
+            &[p.into(), p.into(), p.into(), p.into()],
+            Some(i.into()),
+        );
+        self.declare_rt("zap_set_remove_i64", &[p.into(), i.into()], None);
+        self.declare_rt("zap_set_remove_str", &[p.into(), p.into()], None);
+        self.declare_rt("zap_set_remove_f64", &[p.into(), f64t.into()], None);
+        self.declare_rt(
+            "zap_set_remove_fn",
+            &[p.into(), p.into(), p.into(), p.into()],
+            None,
+        );
+        self.declare_rt("zap_set_pop_i64", &[p.into()], Some(i.into()));
+        self.declare_rt("zap_set_pop_ptr", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_set_pop_f64", &[p.into()], Some(f64t.into()));
+        self.declare_rt("zap_set_clear", &[p.into()], None);
+        self.declare_rt("zap_set_copy", &[p.into()], Some(p.into()));
         // heap (ticket #76, D-0057): a binary min-heap priority queue over a
         // growable GC array. `zap_heap_new(kind, dir)` picks the element word
         // representation (0 = i64, 1 = str, selecting the typed push/pop/peek

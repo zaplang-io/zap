@@ -30,18 +30,18 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 };
 
 fn generator_ty() -> Ty {
-    Ty::Named("$random_generator".into())
+    Ty::Named("$random_generator".into(), vec![])
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
         "Random" => {
             check_seed(checker, method, args, span);
-            return Some(Ty::Named("$random_instance".into()));
+            return Some(Ty::Named("$random_instance".into(), vec![]));
         }
         "SystemRandom" => {
             expect_argc(checker, "random", method, args, 0, span);
-            return Some(Ty::Named("$random_system".into()));
+            return Some(Ty::Named("$random_system".into(), vec![]));
         }
         "default_rng" => {
             check_seam_arity(checker, "random", method, args.len(), 0, 1, span);
@@ -79,12 +79,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
 }
 
 pub(crate) fn is_random_instance(ty: &Ty) -> bool {
-    matches!(ty, Ty::Named(name) if matches!(name.as_str(), "$random_instance" | "$random_system"))
+    matches!(ty, Ty::Named(name, _) if matches!(name.as_str(), "$random_instance" | "$random_system"))
 }
 
 pub(crate) fn is_opaque_handle(ty: &Ty) -> bool {
     is_random_instance(ty)
-        || matches!(ty, Ty::Named(name) if matches!(name.as_str(), "$random_generator" | "$random_state"))
+        || matches!(ty, Ty::Named(name, _) if matches!(name.as_str(), "$random_generator" | "$random_state"))
 }
 
 pub(crate) fn check_random_method(
@@ -294,7 +294,7 @@ fn check_sampling(checker: &mut Checker, method: &str, args: &[Arg], span: Span)
 }
 
 fn state_ty() -> Ty {
-    Ty::Named("$random_state".into())
+    Ty::Named("$random_state".into(), vec![])
 }
 
 fn check_seed(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {

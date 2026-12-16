@@ -86,7 +86,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     }
                 }
             }
-            Some(Ty::Named("JsonValue".to_string()))
+            Some(Ty::Named("JsonValue".to_string(), vec![]))
         }
         // json.scan(s: str|bytes) -> JsonScanner (a pull Iterator[JsonToken]).
         "scan" => {
@@ -99,7 +99,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             } else {
                 expect_strbytes(checker, "scan", &args[0]);
             }
-            Some(Ty::Named("JsonScanner".to_string()))
+            Some(Ty::Named("JsonScanner".to_string(), vec![]))
         }
         // json.dumps(v: JsonValue) -> str (compact serialization).
         "dumps" => {
@@ -111,7 +111,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 );
             } else {
                 let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Named("JsonValue".to_string())) {
+                if !assignable(&t, &Ty::Named("JsonValue".to_string(), vec![])) {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!("json.dumps() expects a JsonValue, found {}", t.display()),

@@ -51,7 +51,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             } else {
                 expect_strbytes(checker, "load", &args[0]);
             }
-            Some(Ty::Named("JsonValue".to_string()))
+            Some(Ty::Named("JsonValue".to_string(), vec![]))
         }
         // yaml.dump(v: JsonValue) -> str (block-style serialization).
         "dump" => {
@@ -63,7 +63,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 );
             } else {
                 let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Named("JsonValue".to_string())) {
+                if !assignable(&t, &Ty::Named("JsonValue".to_string(), vec![])) {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!("yaml.dump() expects a JsonValue, found {}", t.display()),

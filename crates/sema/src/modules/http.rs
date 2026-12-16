@@ -332,7 +332,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // http.parse_set_cookie(value) -> Cookie (#989)
         "parse_set_cookie" => {
             check_http(checker, method, args, 1, &[Str], span);
-            Ty::Named("Cookie".to_string())
+            Ty::Named("Cookie".to_string(), vec![])
         }
         // http.url(host, port, path) -> "http://host:port/path"
         "url" => {

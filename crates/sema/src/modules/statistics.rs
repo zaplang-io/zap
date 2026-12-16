@@ -125,7 +125,7 @@ const FIXED_INTS: &[Ty] = &[
 ];
 
 fn named(name: &str) -> Ty {
-    Ty::Named(name.to_string())
+    Ty::Named(name.to_string(), vec![])
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {

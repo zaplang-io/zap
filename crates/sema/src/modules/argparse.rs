@@ -56,7 +56,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     );
                 }
             }
-            Ty::Named("ArgumentParser".to_string())
+            Ty::Named("ArgumentParser".to_string(), vec![])
         }
         // Parser metadata (shown in --help).
         "set_prog" | "set_description" => {

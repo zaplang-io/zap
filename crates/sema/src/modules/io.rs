@@ -32,7 +32,7 @@ const SBUF: Ty = Ty::IoHandle(IoHandleKind::StringBuffer);
 const BBUF: Ty = Ty::IoHandle(IoHandleKind::BytesBuffer);
 
 fn named(name: &str) -> Ty {
-    Ty::Named(name.to_string())
+    Ty::Named(name.to_string(), vec![])
 }
 
 /// A reader argument (#1805): the opaque `io.Reader` handle, or a `LineReader`

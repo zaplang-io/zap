@@ -55,7 +55,7 @@ fn const_ty(name: &str) -> Option<Ty> {
 
 /// The prelude `Uuid` value struct type.
 fn uuid_ty() -> Ty {
-    Ty::Named("Uuid".to_string())
+    Ty::Named("Uuid".to_string(), vec![])
 }
 
 /// A `str`/`bytes` value (they share the `ZapStr` runtime layout). Used by

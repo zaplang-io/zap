@@ -18,7 +18,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // gc.stats() -> MemStats: heap/live/free bytes, GC count, #coroutines.
         "stats" => {
             expect_argc(checker, "gc", "stats", args, 0, span);
-            Some(Ty::Named("MemStats".to_string()))
+            Some(Ty::Named("MemStats".to_string(), vec![]))
         }
         // gc.disable(): turn OFF automatic collection process-wide (#2082). An
         // explicit gc.collect() still collects; a hard memory limit still aborts.

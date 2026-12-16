@@ -78,23 +78,23 @@ fn expect1(
 }
 
 fn is_datetime(t: &Ty) -> bool {
-    matches!(t, Ty::Named(n) if n == DATETIME)
+    matches!(t, Ty::Named(n, _) if n == DATETIME)
 }
 
 fn is_timezone(t: &Ty) -> bool {
-    matches!(t, Ty::Named(n) if n == TIMEZONE)
+    matches!(t, Ty::Named(n, _) if n == TIMEZONE)
 }
 
 fn is_date(t: &Ty) -> bool {
-    matches!(t, Ty::Named(n) if n == DATE)
+    matches!(t, Ty::Named(n, _) if n == DATE)
 }
 
 fn is_time(t: &Ty) -> bool {
-    matches!(t, Ty::Named(n) if n == TIME)
+    matches!(t, Ty::Named(n, _) if n == TIME)
 }
 
 fn is_duration(t: &Ty) -> bool {
-    matches!(t, Ty::Named(n) if n == DURATION)
+    matches!(t, Ty::Named(n, _) if n == DURATION)
 }
 
 /// Require exactly `n` integer arguments (the `date`/`time` constructors), each
@@ -323,12 +323,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 "an int or float timestamp",
                 |t| t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat),
             );
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // Current civil time.
         "now" | "now_local" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // DateTime -> Unix timestamp (seconds since the epoch).
         "to_timestamp" => {
@@ -362,13 +362,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect1(checker, method, args, span, "a str", |t| {
                 matches!(t, Ty::Str)
             });
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // (str, strftime format) -> DateTime (UTC). The inverse of `strftime`;
         // parses the AWS SigV4 / iso8601 / rfc822 forms (#338).
         "strptime" => {
             check_strptime(checker, args, span);
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // Date arithmetic + comparisons + field helpers (#974, D-0221; the
         // duration is now a `Duration`, #1047/D-0227).
@@ -406,7 +406,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     );
                 }
             }
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // (DateTime, DateTime): diff -> Duration (a - b, #1047); the comparisons
         // -> bool.
@@ -439,7 +439,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 }
             }
             Some(if method == "diff" {
-                Ty::Named(DURATION.to_string())
+                Ty::Named(DURATION.to_string(), vec![])
             } else {
                 Ty::Bool
             })
@@ -459,14 +459,14 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect1(checker, method, args, span, "a str zone name", |t| {
                 matches!(t, Ty::Str)
             });
-            Some(Ty::Named(TIMEZONE.to_string()))
+            Some(Ty::Named(TIMEZONE.to_string(), vec![]))
         }
         // local_zone() -> TimeZone (#1171): the host system's configured zone as
         // a named handle. No arguments; raises at runtime if the host zone cannot
         // be resolved to a bundled IANA key.
         "local_zone" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(TIMEZONE.to_string()))
+            Some(Ty::Named(TIMEZONE.to_string(), vec![]))
         }
         // fixed_offset(minutes, name="") -> TimeZone: a constant-offset zone,
         // with an optional name (#1752, CPython `timezone(td, name)`). `minutes`
@@ -524,24 +524,24 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     span,
                 );
             }
-            Some(Ty::Named(TIMEZONE.to_string()))
+            Some(Ty::Named(TIMEZONE.to_string(), vec![]))
         }
         // utc() -> TimeZone: the UTC constant (CPython timezone.utc / UTC) (#1752).
         "utc" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(TIMEZONE.to_string()))
+            Some(Ty::Named(TIMEZONE.to_string(), vec![]))
         }
         // to_local(dt) -> DateTime: convert to the host local zone (CPython
         // `dt.astimezone()` with no argument) (#1752).
         "to_local" => {
             expect1(checker, method, args, span, "a DateTime", is_datetime);
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // now_in(tz) -> DateTime: the current instant as an aware value in `tz`
         // (CPython `datetime.now(tz)`) (#1752).
         "now_in" => {
             expect1(checker, method, args, span, "a TimeZone", is_timezone);
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // from_timestamp_in(ts, tz) -> DateTime: an aware value in `tz` from a
         // Unix timestamp (CPython `datetime.fromtimestamp(ts, tz)`) (#1752).
@@ -587,7 +587,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     );
                 }
             }
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // astimezone(dt, tz) -> DateTime: convert an instant into `tz`'s wall
         // clock, attaching its offset (an aware DateTime).
@@ -628,7 +628,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     );
                 }
             }
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // isoformat(x) -> str. Overloaded on the argument type (#1046): a
         // DateTime renders RFC-3339 (offset suffix when aware), a Date renders
@@ -737,7 +737,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // not the trailing-only seam binder (D-0204), which rejects the interior
         // holes an all-optional surface needs.
         "replace" => {
-            let mut ret = Ty::Named(DATETIME.to_string());
+            let mut ret = Ty::Named(DATETIME.to_string(), vec![]);
             if args.is_empty() {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -768,11 +768,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     );
                 }
                 ret = if is_d {
-                    Ty::Named(DATE.to_string())
+                    Ty::Named(DATE.to_string(), vec![])
                 } else if is_t {
-                    Ty::Named(TIME.to_string())
+                    Ty::Named(TIME.to_string(), vec![])
                 } else {
-                    Ty::Named(DATETIME.to_string())
+                    Ty::Named(DATETIME.to_string(), vec![])
                 };
                 // Date has no time fields / fraction; Time has no date fields.
                 let allow_date = is_dt || is_d || matches!(dt, Ty::Unknown);
@@ -847,7 +847,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // Fields are range-validated at runtime (#1746, supersedes D-0226).
         "date" => {
             expect_ints(checker, method, args, span, 3);
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         // time(hour=0, minute=0, second=0, microsecond=0, nanosecond=0) -> Time
         // (#1046/#1751): CPython `time()` — all civil fields optional (default 0),
@@ -861,7 +861,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 &["hour", "minute", "second"],
                 0,
             );
-            Some(Ty::Named(TIME.to_string()))
+            Some(Ty::Named(TIME.to_string(), vec![]))
         }
         // datetime(year, month, day, hour=0, minute=0, second=0, microsecond=0,
         // nanosecond=0) -> DateTime (#1751): CPython `datetime(...)` — a NAIVE
@@ -876,17 +876,17 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 &["year", "month", "day", "hour", "minute", "second"],
                 3,
             );
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // to_date(dt) -> Date / to_time(dt) -> Time: the civil date / time-of-day
         // of a DateTime (Python `dt.date()` / `dt.time()`).
         "to_date" => {
             expect1(checker, method, args, span, "a DateTime", is_datetime);
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         "to_time" => {
             expect1(checker, method, args, span, "a DateTime", is_datetime);
-            Some(Ty::Named(TIME.to_string()))
+            Some(Ty::Named(TIME.to_string(), vec![]))
         }
         // combine(date, time) -> DateTime: a naive DateTime from a Date + Time
         // (Python `datetime.combine`).
@@ -918,12 +918,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     );
                 }
             }
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // date_today() -> Date: the current local calendar date.
         "date_today" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         // (Date) -> int64 field helpers (#1055): weekday (Mon=0), isoweekday
         // (Mon=1), day_of_year (1..=366) — the Date analogues of the DateTime
@@ -937,7 +937,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect1(checker, method, args, span, "a str", |t| {
                 matches!(t, Ty::Str)
             });
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // parse_date(s) -> Date / parse_time(s) -> Time (#1744): strict ISO-8601
         // `fromisoformat` equivalents for the standalone civil types; raise a
@@ -946,20 +946,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect1(checker, method, args, span, "a str", |t| {
                 matches!(t, Ty::Str)
             });
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         "parse_time" => {
             expect1(checker, method, args, span, "a str", |t| {
                 matches!(t, Ty::Str)
             });
-            Some(Ty::Named(TIME.to_string()))
+            Some(Ty::Named(TIME.to_string(), vec![]))
         }
         // --- #1751: name-parity constructors, calendar methods, constants ---
         // today() / utcnow() -> DateTime: the current civil time (UTC naive, per
         // D-0056 — `now_local()` is the aware-local variant). Name parity.
         "today" | "utcnow" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // utcfromtimestamp(ts) -> DateTime: name parity with `from_timestamp`.
         "utcfromtimestamp" => {
@@ -971,7 +971,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 "an int or float timestamp",
                 |t| t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat),
             );
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // date_from_timestamp(ts) -> Date (CPython `date.fromtimestamp`).
         "date_from_timestamp" => {
@@ -983,7 +983,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 "an int or float timestamp",
                 |t| t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat),
             );
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         // to_ordinal(x) -> int (proleptic Gregorian ordinal, 0001-01-01 == 1),
         // CPython `.toordinal()`. Accepts a Date or DateTime.
@@ -998,7 +998,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect1(checker, method, args, span, "an int ordinal", |t| {
                 t.is_int()
             });
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         // isocalendar(x) -> (iso_year, iso_week, iso_weekday), CPython
         // `.isocalendar()`. Accepts a Date or DateTime.
@@ -1012,7 +1012,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `date.fromisocalendar`).
         "from_isocalendar" => {
             expect_ints(checker, method, args, span, 3);
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         // Constants (CPython `MINYEAR`/`MAXYEAR`/`min`/`max`/`resolution`),
         // exposed as zero-arg module functions.
@@ -1022,19 +1022,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         "min" | "max" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         "date_min" | "date_max" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         "time_min" | "time_max" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(TIME.to_string()))
+            Some(Ty::Named(TIME.to_string(), vec![]))
         }
         "resolution" => {
             expect_argc(checker, "datetime", method, args, 0, span);
-            Some(Ty::Named(DURATION.to_string()))
+            Some(Ty::Named(DURATION.to_string(), vec![]))
         }
         // resolve(tz, year, month, day, hour, minute, second, fold=0,
         // nanosecond=0) -> DateTime (#1149, #1361): localize a wall clock into
@@ -1144,7 +1144,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     }
                 }
             }
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // is_ambiguous(dt) / is_imaginary(dt) -> bool (#1149): does dt's wall
         // clock occur twice (fall-back) / never (spring-forward) in its retained
@@ -1158,7 +1158,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // returned unchanged (dateutil `resolve_imaginary`).
         "resolve_imaginary" => {
             expect1(checker, method, args, span, "a DateTime", is_datetime);
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(Ty::Named(DATETIME.to_string(), vec![]))
         }
         // zone_abbreviation(dt) -> Optional[str] (#1345): the IANA abbreviation
         // of dt's retained named zone at its instant (e.g. `EDT`/`EST`, `CET`/
@@ -1251,7 +1251,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     );
                 }
             }
-            Some(Ty::Named(DATE.to_string()))
+            Some(Ty::Named(DATE.to_string(), vec![]))
         }
         "_date_diff" => {
             if args.len() != 2 {
@@ -1281,7 +1281,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     }
                 }
             }
-            Some(Ty::Named(DURATION.to_string()))
+            Some(Ty::Named(DURATION.to_string(), vec![]))
         }
         _ => None,
     }

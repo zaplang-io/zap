@@ -13,7 +13,7 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 };
 
 pub(crate) fn is_handle(checker: &Checker, ty: &Ty) -> bool {
-    matches!(ty, Ty::Named(name) if zapc_syntax::seam::is_sync_type(name)
+    matches!(ty, Ty::Named(name, _) if zapc_syntax::seam::is_sync_type(name)
         && checker.structs.get(name).is_some_and(|info| info.is_prelude))
 }
 
@@ -29,7 +29,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     let (public, operands, returns): (&str, &[Operand], Option<Ty>) = match method {
         "rwmutex" | "RWMutex" => ("RWMutex", &[], None),
         "_rw_rlock" | "_rw_runlock" | "_rw_wlock" | "_rw_wunlock" => {
-            ("", &[Handle("SyncRWMutex")], Some(Ty::Unit))
+            ("", &[Handle("$SyncRWMutex")], Some(Ty::Unit))
         }
         "mutex" | "Mutex" => ("Mutex", &[], None),
         "waitgroup" | "WaitGroup" => ("WaitGroup", &[], None),
@@ -38,34 +38,34 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "event" | "Event" => ("Event", &[], None),
         "semaphore" | "Semaphore" => ("Semaphore", &[Count], None),
         "condition" | "Condition" => ("Condition", &[], None),
-        "_mutex_release" => ("", &[Handle("SyncMutex")], Some(Ty::Unit)),
-        "_mutex_locked" => ("", &[Handle("SyncMutex")], Some(Ty::Bool)),
-        "_rlock_locked" => ("", &[Handle("SyncRLock")], Some(Ty::Bool)),
-        "_rlock_timeout" => ("", &[Handle("SyncRLock"), Seconds], Some(Ty::Bool)),
-        "_sem_release" => ("", &[Handle("SyncSemaphore"), Count], Some(Ty::Unit)),
-        "wait_timeout" => ("", &[Handle("SyncWaitGroup"), Seconds], Some(Ty::Bool)),
+        "_mutex_release" => ("", &[Handle("$SyncMutex")], Some(Ty::Unit)),
+        "_mutex_locked" => ("", &[Handle("$SyncMutex")], Some(Ty::Bool)),
+        "_rlock_locked" => ("", &[Handle("$SyncRLock")], Some(Ty::Bool)),
+        "_rlock_timeout" => ("", &[Handle("$SyncRLock"), Seconds], Some(Ty::Bool)),
+        "_sem_release" => ("", &[Handle("$SyncSemaphore"), Count], Some(Ty::Unit)),
+        "wait_timeout" => ("", &[Handle("$SyncWaitGroup"), Seconds], Some(Ty::Bool)),
         "_cond_acquire_timeout" | "_cond_wait_timeout" => {
-            ("", &[Handle("SyncCondition"), Seconds], Some(Ty::Bool))
+            ("", &[Handle("$SyncCondition"), Seconds], Some(Ty::Bool))
         }
-        "lock" | "unlock" => ("", &[Handle("SyncMutex")], Some(Ty::Unit)),
-        "trylock" => ("", &[Handle("SyncMutex")], Some(Ty::Bool)),
-        "lock_timeout" => ("", &[Handle("SyncMutex"), Seconds], Some(Ty::Bool)),
-        "add" => ("", &[Handle("SyncWaitGroup"), Count], Some(Ty::Unit)),
-        "done" | "wait" => ("", &[Handle("SyncWaitGroup")], Some(Ty::Unit)),
-        "once_begin" => ("", &[Handle("SyncOnce")], Some(Ty::Bool)),
-        "once_do" => ("", &[Handle("SyncOnce"), Callback], Some(Ty::Unit)),
-        "once_end" | "once_abort" => ("", &[Handle("SyncOnce")], Some(Ty::Unit)),
-        "rlock_lock" | "rlock_unlock" => ("", &[Handle("SyncRLock")], Some(Ty::Unit)),
-        "rlock_trylock" => ("", &[Handle("SyncRLock")], Some(Ty::Bool)),
-        "event_set" | "event_clear" | "event_wait" => ("", &[Handle("SyncEvent")], Some(Ty::Unit)),
-        "event_is_set" => ("", &[Handle("SyncEvent")], Some(Ty::Bool)),
-        "event_wait_timeout" => ("", &[Handle("SyncEvent"), Seconds], Some(Ty::Bool)),
-        "sem_acquire" | "sem_release" => ("", &[Handle("SyncSemaphore")], Some(Ty::Unit)),
-        "sem_acquire_timeout" => ("", &[Handle("SyncSemaphore"), Seconds], Some(Ty::Bool)),
+        "lock" | "unlock" => ("", &[Handle("$SyncMutex")], Some(Ty::Unit)),
+        "trylock" => ("", &[Handle("$SyncMutex")], Some(Ty::Bool)),
+        "lock_timeout" => ("", &[Handle("$SyncMutex"), Seconds], Some(Ty::Bool)),
+        "add" => ("", &[Handle("$SyncWaitGroup"), Count], Some(Ty::Unit)),
+        "done" | "wait" => ("", &[Handle("$SyncWaitGroup")], Some(Ty::Unit)),
+        "once_begin" => ("", &[Handle("$SyncOnce")], Some(Ty::Bool)),
+        "once_do" => ("", &[Handle("$SyncOnce"), Callback], Some(Ty::Unit)),
+        "once_end" | "once_abort" => ("", &[Handle("$SyncOnce")], Some(Ty::Unit)),
+        "rlock_lock" | "rlock_unlock" => ("", &[Handle("$SyncRLock")], Some(Ty::Unit)),
+        "rlock_trylock" => ("", &[Handle("$SyncRLock")], Some(Ty::Bool)),
+        "event_set" | "event_clear" | "event_wait" => ("", &[Handle("$SyncEvent")], Some(Ty::Unit)),
+        "event_is_set" => ("", &[Handle("$SyncEvent")], Some(Ty::Bool)),
+        "event_wait_timeout" => ("", &[Handle("$SyncEvent"), Seconds], Some(Ty::Bool)),
+        "sem_acquire" | "sem_release" => ("", &[Handle("$SyncSemaphore")], Some(Ty::Unit)),
+        "sem_acquire_timeout" => ("", &[Handle("$SyncSemaphore"), Seconds], Some(Ty::Bool)),
         "cond_acquire" | "cond_release" | "cond_wait" | "cond_notify_all" => {
-            ("", &[Handle("SyncCondition")], Some(Ty::Unit))
+            ("", &[Handle("$SyncCondition")], Some(Ty::Unit))
         }
-        "cond_notify" => ("", &[Handle("SyncCondition"), Count], Some(Ty::Unit)),
+        "cond_notify" => ("", &[Handle("$SyncCondition"), Count], Some(Ty::Unit)),
         _ => return None,
     };
     check_seam_arity(
@@ -96,7 +96,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         };
         let (valid, expected) = match operand {
             Handle(name) => (
-                matches!(&ty, Ty::Named(actual) if actual == name) && is_handle(checker, &ty),
+                matches!(&ty, Ty::Named(actual, _) if actual == name) && is_handle(checker, &ty),
                 format!("sync.{}", name.trim_start_matches("Sync")),
             ),
             Count => (
@@ -135,7 +135,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     }
     let name =
         zapc_syntax::seam::sync_type(&format!("sync.{public}")).expect("registered sync type");
-    let ty = Ty::Named(name.into());
+    let ty = Ty::Named(name.into(), vec![]);
     if is_handle(checker, &ty) {
         Some(ty)
     } else {
