@@ -1,0 +1,11 @@
+# Direct UCRT64 packages the Windows CI jobs need (zaplang-io/zap#2497).
+# The lock (msys2-ucrt64.lock) holds these plus their full dependency closure.
+# Edit this list, then regenerate the lock with the "Windows toolchain lock"
+# workflow (see README.md).
+mingw-w64-ucrt-x86_64-gcc
+mingw-w64-ucrt-x86_64-gc
+mingw-w64-ucrt-x86_64-pcre2
+mingw-w64-ucrt-x86_64-zlib
+mingw-w64-ucrt-x86_64-bzip2
+mingw-w64-ucrt-x86_64-xz
+mingw-w64-ucrt-x86_64-openssl
