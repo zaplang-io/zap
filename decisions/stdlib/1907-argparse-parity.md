@@ -26,6 +26,14 @@ described above. Use `has(name)` before calling a numeric getter on an
 optional argument with no default. Typed scalar getters retain their return
 types.
 
+## Mutually exclusive groups (#1913)
+
+Arguments in a group conflict when two distinct members consume input.
+Repeated occurrences and aliases of the same member are allowed. An optional
+positional can participate. Required group members are rejected at declaration.
+An argument group can contain a mutually exclusive group while retaining its
+members in the same help section.
+
 ## Declarations (#1915)
 
 Invalid names, aliases, action and type tags, arities, missing version text

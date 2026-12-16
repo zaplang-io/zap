@@ -114,6 +114,38 @@ def invalid_declarations():
     assert p.parse_args(["--opt", "value"]).get("opt") == "value"
 
 
+def exclusive_members():
+    auto p = argparse.ArgumentParser(prog="p")
+    auto io = p.add_argument_group("input")
+    auto g = io.add_mutually_exclusive_group(required=True)
+    g.add_argument("file", nargs="?")
+    g.add_argument("--stdin", action="store_true")
+    assert p.parse_args(["in.txt"]).get("file") == "in.txt"
+    assert p.parse_args(["--stdin", "--stdin"]).get_flag("stdin")
+    for argv in [[], ["in.txt", "--stdin"], ["--stdin", "in.txt"]]:
+        auto caught = False
+        try:
+            p.parse_args(argv)
+        except Exception:
+            caught = True
+        assert caught
+    try:
+        g.add_argument("--required", required=True)
+        assert False
+    except ValueError:
+        pass
+    try:
+        g.add_argument("required", nargs="+")
+        assert False
+    except ValueError:
+        pass
+    auto q = argparse.ArgumentParser(prog="q")
+    auto m = q.add_mutually_exclusive_group()
+    m.add_argument("-v", "--verbose", action="count")
+    m.add_argument("-q", action="store_true")
+    assert q.parse_args(["-vv", "--verbose"]).get_count("verbose") == 3
+
+
 def main():
     required_positional_decl()
     required_subparser()
@@ -122,3 +154,4 @@ def main():
     bad_choice_and_type()
     mx_conflict()
     invalid_declarations()
+    exclusive_members()

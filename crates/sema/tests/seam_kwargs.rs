@@ -3025,6 +3025,22 @@ fn argparse_namespace_bool_getters_bind_name() {
     );
 }
 
+#[test]
+fn argparse_nested_exclusive_group_accepts_required_keyword() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    auto g = p.add_argument_group(\"input\")\n    \
+         auto mx = g.add_mutually_exclusive_group(required=True)\n    \
+         mx.add_argument(\"file\", nargs=\"?\")\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    auto g = p.add_argument_group(\"input\")\n    \
+             g.add_mutually_exclusive_group(mandatory=True)\n",
+        ),
+        "ZAP4023",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // xml — DOM parse / serialize / construct.
 // ---------------------------------------------------------------------------

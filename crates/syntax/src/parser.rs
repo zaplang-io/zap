@@ -4915,6 +4915,9 @@ struct ArgumentGroup:
     str _title
     str _desc = \"\"
 
+    def add_mutually_exclusive_group(self, bool required=False) -> MutuallyExclusiveGroup:
+        return self._p._add_exclusive_group(required, self._title)
+
     def add_argument(self, str name, str alias=\"\", str action=\"store\", str type=\"str\", str default=\"\", bool required=False, list[str] choices=[], str help=\"\", str metavar=\"\", bool hidden=False, str nargs=\"\", str const_value=\"\", str dest=\"\", str version=\"\") -> Argument:
         return self._p._add(name, alias, action, type, default, required, choices, help, metavar, hidden, -1, self._title, nargs, const_value, dest, version)
 
@@ -4923,9 +4926,10 @@ struct ArgumentGroup:
 struct MutuallyExclusiveGroup:
     ArgumentParser _p
     int64 _idx
+    str _title = \"\"
 
     def add_argument(self, str name, str alias=\"\", str action=\"store\", str type=\"str\", str default=\"\", bool required=False, list[str] choices=[], str help=\"\", str metavar=\"\", bool hidden=False, str nargs=\"\", str const_value=\"\", str dest=\"\", str version=\"\") -> Argument:
-        return self._p._add(name, alias, action, type, default, required, choices, help, metavar, hidden, self._idx, \"\", nargs, const_value, dest, version)
+        return self._p._add(name, alias, action, type, default, required, choices, help, metavar, hidden, self._idx, self._title, nargs, const_value, dest, version)
 
 # The result of `ArgumentParser.completion_context` (#1712): a read-only view of
 # what the cursor word is completing in a partial command line, with no parsing
@@ -5036,6 +5040,8 @@ struct ArgumentParser:
                 src = alias
             dest = __argparse_dest(src)
         # B2 (#1713): `required` is only meaningful for optionals.
+        if mx >= 0 and (required or (not optional and nargs not in [\"?\", \"*\", \"...\"])):
+            raise ValueError(\"argument \" + name + \": mutually exclusive arguments must be optional\")
         if required and not optional:
             raise ValueError(\"argument \" + name + \": 'required' is only valid for optional arguments\")
         self._validate_declaration(name, alias, optional, action, kind, nargs, version)
@@ -5166,9 +5172,12 @@ struct ArgumentParser:
     # A mutually-exclusive set; supplying more than one member raises, and when
     # `required` is set, omitting all of them raises.
     def add_mutually_exclusive_group(self, bool required=False) -> MutuallyExclusiveGroup:
+        return self._add_exclusive_group(required, \"\")
+
+    def _add_exclusive_group(self, bool required, str title) -> MutuallyExclusiveGroup:
         auto idx = len(self._mx_required)
         self._mx_required.append(required)
-        return MutuallyExclusiveGroup(_p=self, _idx=idx)
+        return MutuallyExclusiveGroup(_p=self, _idx=idx, _title=title)
 
     # Construction knobs (#1713 G14), set after construction because Zap's
     # module-facet `argparse.ArgumentParser(...)` takes only `(prog,
@@ -5553,12 +5562,13 @@ struct ArgumentParser:
             return False
         return True
 
-    # Record a mutually-exclusive hit, raising on a second member.
-    def _mx_mark(self, Argument a, str name, list[bool] mx_seen):
+    # Reusing the same declaration, even under a different alias, is allowed.
+    def _mx_mark(self, Argument a, str name, list[int64] mx_seen):
         if a.mx_group >= 0:
-            if mx_seen[a.mx_group]:
+            auto other = mx_seen[a.mx_group]
+            if other >= 0 and other != a.order:
                 raise \"argument \" + name + \": not allowed with another argument in the same group\"
-            mx_seen[a.mx_group] = True
+            mx_seen[a.mx_group] = a.order
 
     # Fire a zero-arity action onto the namespace (#1713 G4).
     def _bind_zero(self, Namespace ns, Argument a):
@@ -5680,7 +5690,7 @@ struct ArgumentParser:
 
     # Consume one option token (long or short, #1713 G1/G4/G5/G13); returns the
     # index after it. Unknown options go to `extras` when `known` is set.
-    def _consume_opt(self, Namespace ns, list[str] argv, int64 i, list[bool] mx_seen, list[str] extras, bool known) -> int64:
+    def _consume_opt(self, Namespace ns, list[str] argv, int64 i, list[int64] mx_seen, list[str] extras, bool known) -> int64:
         auto tok = argv[i]
         auto lead = tok[:1]
         auto islong = len(tok) >= 2 and tok[1:2] == lead
@@ -5750,9 +5760,9 @@ struct ArgumentParser:
     # positionals and optionals). Runs the required checks at the end unless help
     # or the version action fired.
     def _parse_into(self, Namespace ns, list[str] argv, int64 start, list[str] extras, bool known, bool intermixed):
-        list[bool] mx_seen = []
+        list[int64] mx_seen = []
         for r in self._mx_required:
-            mx_seen.append(False)
+            mx_seen.append(-1)
         auto pos_i = 0
         auto i = start
         auto n = len(argv)
@@ -5789,7 +5799,10 @@ struct ArgumentParser:
                             raise \"unrecognized arguments: \" + tok
                     else:
                         Argument a = self._pos[pos_i]
-                        i = self._take_positional(ns, argv, i, a, end_of_opts)
+                        auto next_i = self._take_positional(ns, argv, i, a, end_of_opts)
+                        if next_i > i:
+                            self._mx_mark(a, a.name, mx_seen)
+                        i = next_i
                         pos_i = pos_i + 1
         if not ns._help and not ns._version:
             self._check_required(ns, pos_i, mx_seen)
@@ -5806,7 +5819,7 @@ struct ArgumentParser:
     # Enforce unmet positionals, required optionals, required mutually-exclusive
     # groups, and a required subparser (all as catchable raises). A `*`/`?`/`...`
     # positional is not required (#1713 G2/G11).
-    def _check_required(self, Namespace ns, int64 pos_consumed, list[bool] mx_seen):
+    def _check_required(self, Namespace ns, int64 pos_consumed, list[int64] mx_seen):
         auto k = pos_consumed
         while k < len(self._pos):
             Argument miss = self._pos[k]
@@ -5818,7 +5831,7 @@ struct ArgumentParser:
                 raise \"the following arguments are required: \" + a.name
         auto gi = 0
         for req in self._mx_required:
-            if req and not mx_seen[gi]:
+            if req and mx_seen[gi] < 0:
                 raise \"one of the arguments in mutually exclusive group is required\"
             gi = gi + 1
         if self._has_sub and self._sub_required and not ns.has(self._sub_dest):
