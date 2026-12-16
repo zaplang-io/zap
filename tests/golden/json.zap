@@ -931,13 +931,25 @@ def c15_main():
     except json.JSONDecodeError as e:
         assert e.msg == "JSON nesting exceeds 128"
         assert e.pos == 128
-    try:
-        json.loads(bytes([34, 255, 34]))
-        assert False
-    except json.JSONDecodeError as e:
-        assert e.msg == "Invalid UTF-8"
-        assert e.pos == 1
-        assert e.doc == "\"�\""
+    # Invalid UTF-8 byte input raises UnicodeDecodeError, as CPython's decode
+    # step does, with CPython's message.
+    for raw, text in [(bytes([34, 255, 34]), "'utf-8' codec can't decode byte 0xff in position 1: invalid start byte"), (bytes([91, 34, 195, 34, 93]), "'utf-8' codec can't decode byte 0xc3 in position 2: invalid continuation byte"), (bytes([34, 226, 130]), "'utf-8' codec can't decode bytes in position 1-2: unexpected end of data"), (bytes([34, 226]), "'utf-8' codec can't decode byte 0xe2 in position 1: unexpected end of data")]:
+        try:
+            json.loads(raw)
+            assert False
+        except UnicodeDecodeError as e:
+            assert str(e) == text
+    # Messages and character positions match CPython 3.13 (`msg`, `pos`,
+    # `lineno`, `colno`).
+    for source, message, pos, lineno, colno in [("[1,]", "Illegal trailing comma before end of array", 2, 1, 3), ("{\"a\":1,}", "Illegal trailing comma before end of object", 6, 1, 7), ("{", "Expecting property name enclosed in double quotes", 1, 1, 2), ("\"abc", "Unterminated string starting at", 0, 1, 1), ("\"a\\qb\"", "Invalid \\escape", 2, 1, 3), ("\"\\u12\"", "Invalid \\uXXXX escape", 2, 1, 3), ("\"\\ud800\\u12\"", "Invalid \\uXXXX escape", 8, 1, 9), ("\"a" + str(chr(1)) + "\"", "Invalid control character at", 2, 1, 3), ("-", "Expecting value", 0, 1, 1), ("-a", "Expecting value", 0, 1, 1), ("1.", "Extra data", 1, 1, 2), ("1e", "Extra data", 1, 1, 2), ("01", "Extra data", 1, 1, 2), ("[1.]", "Expecting ',' delimiter", 2, 1, 3), ("{\"a\" 1}", "Expecting ':' delimiter", 5, 1, 6), ("{\"a\":1 \"b\":2}", "Expecting ',' delimiter", 7, 1, 8), ("[1,,2]", "Expecting value", 3, 1, 4), (" ", "Expecting value", 1, 1, 2), ("", "Expecting value", 0, 1, 1), ("nul", "Expecting value", 0, 1, 1), ("[\"é😀\",\n  [1 2]]", "Expecting ',' delimiter", 12, 2, 6), (str(chr(65279)) + "{}", "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0, 1, 1)]:
+        try:
+            json.loads(source)
+            assert False
+        except json.JSONDecodeError as e:
+            assert e.msg == message
+            assert e.pos == pos and e.lineno == lineno and e.colno == colno
+            assert e.doc == source
+            assert str(e) == message + ": line " + str(lineno) + " column " + str(colno) + " (char " + str(pos) + ")"
     try:
         json.loads("[")
         assert False
@@ -1216,7 +1228,153 @@ def check_json_native_values():
     except ValueError:
         pass
 
+@derive(Json)
+struct OrderedJsonRecord:
+    str zeta
+    int64 alpha
+    str middle
+    Optional[float64] score
+
+@derive(Json)
+struct JsonTreeNode:
+    str name
+    list[JsonTreeNode] children
+
+def expect_value_error(str label, str expected, str got):
+    assert got == expected, label
+
+def check_json_native_order_and_literals():
+    # A derived record keeps declaration order through dumps, with and without
+    # formatting; sort_keys orders it.
+    auto record = OrderedJsonRecord(
+        zeta="z",
+        alpha=1,
+        middle="é",
+        score=Optional.Some(2.5),
+    )
+    assert record.to_json() == "{\"zeta\":\"z\",\"alpha\":1,\"middle\":\"é\",\"score\":2.5}"
+    assert json.dumps(record) == record.to_json()
+    assert json.dumps(record, ensure_ascii=True) == "{\"zeta\":\"z\",\"alpha\":1,\"middle\":\"\\u00e9\",\"score\":2.5}"
+    assert json.dumps(record, indent=1) == "{\n \"zeta\": \"z\",\n \"alpha\": 1,\n \"middle\": \"é\",\n \"score\": 2.5\n}"
+    assert json.dumps(record, sort_keys=True) == "{\"alpha\":1,\"middle\":\"é\",\"score\":2.5,\"zeta\":\"z\"}"
+    assert json.dumps([record, record], separators=(",", ":")) == "[" + record.to_json() + "," + record.to_json() + "]"
+    # Literals passed directly keep source order and need no element type.
+    assert json.dumps({"b": 1, "a": [None, 2.5]}) == "{\"b\":1,\"a\":[null,2.5]}"
+    assert json.dumps([[]]) == "[[]]"
+    assert json.dumps([[], [1]]) == "[[],[1]]"
+    assert json.dumps({"a": []}) == "{\"a\":[]}"
+    assert json.dumps({"a": {}}) == "{\"a\":{}}"
+    assert json.dumps([None]) == "[null]"
+    assert json.dumps((1, None)) == "[1,null]"
+    assert json.dumps([1, 2.5]) == "[1,2.5]"
+    assert json.dumps({"z": (True, [None])}, indent=2) == "{\n  \"z\": [\n    true,\n    [\n      null\n    ]\n  ]\n}"
+    # A closure result and other call results are typed values.
+    fn(int64) -> list[int64] wrap = lambda x: [x, x]
+    assert json.dumps(wrap(3)) == "[3,3]"
+    # Exact number text survives rendering.
+    assert json.dumps(json.loads("[1.20, 3]", parse_float="decimal"), indent=1) == "[\n 1.20,\n 3\n]"
+    assert json.dumps([decimal.Decimal("1.20")], indent=0) == "[\n1.20\n]"
+    assert json.dumps([1e16, -0.0, 0.1]) == "[1e+16,-0.0,0.1]"
+
+    # A record graph that refers to itself raises instead of overflowing the
+    # native stack, through to_json and through dumps.
+    auto node = JsonTreeNode(name="root", children=[])
+    node.children.append(node)
+    str message = "json.dumps: nesting exceeds 128 or the value contains a circular reference"
+    for attempt in range(2):
+        try:
+            if attempt == 0:
+                node.to_json()
+            else:
+                json.dumps(node, indent=2)
+            assert False
+        except ValueError as e:
+            expect_value_error("cyclic record", message, str(e))
+    # Exactly 128 levels encode; one more raises.
+    auto leaf = JsonTreeNode(name="leaf", children=[])
+    auto top = leaf
+    for i in range(63):
+        top = JsonTreeNode(name="n", children=[top])
+    assert json.loads(top.to_json())["name"].as_str() == "n"
+    assert json.dumps(top) == top.to_json()
+    auto deeper = JsonTreeNode(name="n", children=[top])
+    try:
+        deeper.to_json()
+        assert False
+    except ValueError as e:
+        expect_value_error("deep record", message, str(e))
+    try:
+        json.dumps([[deeper]])
+        assert False
+    except ValueError:
+        pass
+    # A record inside a native container is held to the same limit.
+    try:
+        json.dumps([top])
+        assert False
+    except ValueError as e:
+        expect_value_error(
+            "record in list",
+            "json.dumps: JSON nesting exceeds 128",
+            str(e),
+        )
+
+def check_json_display_and_membership():
+    # str() is a display form: it never raises for non-finite numbers or cycles.
+    assert str(JsonValue.Float(float("nan"))) == "NaN"
+    assert str(JsonValue.Array([JsonValue.Float(float("inf")), JsonValue.Float(float("-inf"))])) == "[Infinity,-Infinity]"
+    list[JsonValue] items = [JsonValue.Int(bigint(1))]
+    auto loop = JsonValue.Array(items)
+    items.append(loop)
+    assert str(loop) == "[1,[...]]"
+    dict[str, JsonValue] fields = {}
+    auto cyclic = JsonValue.Object(fields)
+    fields["self"] = cyclic
+    assert str(cyclic) == "{\"self\":{...}}"
+    assert f"{cyclic}" == "{\"self\":{...}}"
+    # Cyclic values compare without looping.
+    assert loop == loop and cyclic == cyclic
+    assert loop != cyclic
+    # Deep values compare without exhausting the native stack.
+    auto a = JsonValue.Null
+    auto b = JsonValue.Null
+    for i in range(20000):
+        a = JsonValue.Array([a])
+        b = JsonValue.Array([b])
+    assert a == b
+    b = JsonValue.Array([JsonValue.Int(bigint(1))])
+    assert a != b
+    # Membership in an object is false for a needle that is not a string.
+    auto obj = json.loads("{\"a\": 1, \"1\": 2}")
+    assert JsonValue.Int(bigint(1)) not in obj
+    assert JsonValue.Str("1") in obj and "a" in obj
+    # Any integer index that fits int64 works.
+    auto arr = json.loads("[10, 20, 30]")
+    assert arr[uint8(1)].as_int() == bigint(20)
+    assert arr[int16(-1)].as_int() == bigint(30)
+    assert arr[uint32(0)].as_int() == bigint(10)
+
+def check_json_raw_decode_lines():
+    # A JSON Lines buffer decoded with repeated raw_decode calls.
+    list[str] lines = []
+    for i in range(500):
+        lines.append("{\"i\": " + str(i) + ", \"s\": \"é😀\"}")
+    str buffer = "\n".join(lines)
+    int64 at = 0
+    int64 count = 0
+    while at < len(buffer):
+        auto value, end = json.raw_decode(buffer, at)
+        assert value["i"].as_int() == bigint(count)
+        count += 1
+        at = end
+        while at < len(buffer) and str(buffer[at]) == "\n":
+            at += 1
+    assert count == 500
+
 def main():
+    check_json_native_order_and_literals()
+    check_json_display_and_membership()
+    check_json_raw_decode_lines()
     check_json_native_values()
     check_json_dom()
     check_json_streams()

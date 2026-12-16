@@ -112,7 +112,7 @@ fn lower(
         )));
     }
     if method == "dump" {
-        let (value, _) = lowerer.expr(&args[0].value)?;
+        let value = lower_json_value(lowerer, &args[0].value)?;
         let (fp, ty) = lowerer.expr(&args[1].value)?;
         let func = match ty {
             Ty::Struct(sid) if lowerer.ctx.ids.get("File") == Some(&sid) => "__json_write_file",
@@ -124,7 +124,7 @@ fn lower(
         return Ok(Some(call_void(lowerer, func, vec![fp, text], true)));
     }
     if method == "dumps" {
-        let (value, _) = lowerer.expr(&args[0].value)?;
+        let value = lower_json_value(lowerer, &args[0].value)?;
         let result = lower_dump(lowerer, value, &args[1..])?;
         return Ok(Some(result));
     }
@@ -162,12 +162,46 @@ fn lower(
     }))
 }
 
+/// What `json.dump` / `json.dumps` serializes: a `JsonValue` for the DOM
+/// writer, or the `__JsonText` the monomorphizer built for a native value.
+#[derive(Clone, Copy)]
+enum DumpInput {
+    Dom(Value),
+    Text(Value),
+}
+
+/// Lower the value argument of `json.dump` / `json.dumps`. The monomorphizer
+/// has already encoded every statically typed native value as `__JsonText`, so
+/// the value must now be that or a `JsonValue`. A value whose type the
+/// monomorphizer could not determine is rejected here rather than passed to
+/// the writer as the wrong object.
+fn lower_json_value(lowerer: &mut FnLower, expr: &ast::Expr) -> Result<DumpInput, LowerError> {
+    let (value, ty) = lowerer.expr(expr)?;
+    let json_value = lowerer.ctx.ids.get("JsonValue").copied();
+    let json_text = lowerer.ctx.ids.get("__JsonText").copied();
+    match ty {
+        Ty::Struct(sid) if Some(sid) == json_value => Ok(DumpInput::Dom(value)),
+        Ty::Struct(sid) if Some(sid) == json_text => Ok(DumpInput::Text(value)),
+        _ => {
+            let mut e = err(
+                "json.dumps: cannot determine the static type of this value; assign it to a typed variable first",
+            );
+            e.span = Some(crate::lower::expr_span(expr));
+            Err(e)
+        }
+    }
+}
+
 fn lower_dump(
     lowerer: &mut FnLower,
-    value: Value,
+    input: DumpInput,
     args: &[ast::Arg],
 ) -> Result<(Value, Ty), LowerError> {
-    if args.is_empty() {
+    let (value, writer) = match input {
+        DumpInput::Dom(value) => (value, "__json_dumps_fmt"),
+        DumpInput::Text(value) => (value, "__json_dumps_text"),
+    };
+    if args.is_empty() && matches!(input, DumpInput::Dom(_)) {
         return Ok(call_ret(
             lowerer,
             "__json_dumps",
@@ -226,7 +260,7 @@ fn lower_dump(
     let pretty = lowerer.iconst(Ty::I1, i64::from(pretty));
     Ok(call_ret(
         lowerer,
-        "__json_dumps_fmt",
+        writer,
         vec![value, pretty, indent, item, key, sort, ascii],
         Ty::Ptr,
         true,

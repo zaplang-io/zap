@@ -3151,18 +3151,31 @@ enum JsonValue:
                         return True
                 return False
             case JsonValue.Object(fields):
-                return needle.as_str() in fields
+                # Only a string can be a key; anything else is absent, as in
+                # Python's `1 in {\"a\": 1}`.
+                match needle:
+                    case JsonValue.Str(key):
+                        return key in fields
+                    case _:
+                        return False
             case JsonValue.Str(text):
                 return needle.as_str() in text
             case _:
                 raise TypeError(\"JSON membership requires an array, object, or string\")
 
     def __eq__(self, JsonValue other) -> bool:
-        list[(int64, int64)] path = []
-        return __json_equal(self, other, path)
+        return __json_equal(self, other)
 
+    # `str`, `print` and interpolation never raise for an in-memory value:
+    # non-finite numbers use Python's spellings (`NaN`, `Infinity`,
+    # `-Infinity`) and a container met again on its own path prints as
+    # `[...]` / `{...}`, like Python's repr of a recursive list.
     def __str__(self) -> str:
-        return __json_dumps_fmt(self, False, \"\", \",\", \":\", True, False)
+        list[str] parts = []
+        list[int64] path = []
+        auto fmt = __JsonFormat(False, \"\", \",\", \":\", True, False, True)
+        __json_dump(self, parts, path, fmt)
+        return json._join(parts)
 
 struct JsonValueIterator:
     list[JsonValue] _items
@@ -3224,7 +3237,51 @@ def __json_equal_int(bigint i, JsonValue other) -> bool:
         case _:
             return False
 
-def __json_equal(JsonValue a, JsonValue b, list[(int64, int64)] path) -> bool:
+def __json_equal(JsonValue a, JsonValue b) -> bool:
+    # Iterative, so deep values do not exhaust the native stack. A pair of
+    # containers already being compared is assumed equal when met again, so
+    # cyclic values compare without looping.
+    list[JsonValue] left = [a]
+    list[JsonValue] right = [b]
+    set[str] seen = set[str]()
+    while len(left) > 0:
+        auto x = left.pop()
+        auto y = right.pop()
+        match x:
+            case JsonValue.Array(xs):
+                match y:
+                    case JsonValue.Array(ys):
+                        if len(xs) != len(ys):
+                            return False
+                        str pair = str(id(xs)) + \":\" + str(id(ys))
+                        if pair not in seen:
+                            seen.add(pair)
+                            for i in range(len(xs)):
+                                left.append(xs[i])
+                                right.append(ys[i])
+                    case _:
+                        return False
+            case JsonValue.Object(xs):
+                match y:
+                    case JsonValue.Object(ys):
+                        if len(xs) != len(ys):
+                            return False
+                        str pair = str(id(xs)) + \":\" + str(id(ys))
+                        if pair not in seen:
+                            seen.add(pair)
+                            for k in xs:
+                                if k not in ys:
+                                    return False
+                                left.append(xs[k])
+                                right.append(ys[k])
+                    case _:
+                        return False
+            case _:
+                if not __json_scalar_equal(x, y):
+                    return False
+    return True
+
+def __json_scalar_equal(JsonValue a, JsonValue b) -> bool:
     match a:
         case JsonValue.Null:
             match b:
@@ -3256,41 +3313,8 @@ def __json_equal(JsonValue a, JsonValue b, list[(int64, int64)] path) -> bool:
                     return x == y
                 case _:
                     return False
-        case JsonValue.Array(xs):
-            match b:
-                case JsonValue.Array(ys):
-                    if len(xs) != len(ys):
-                        return False
-                    auto pair = (id(xs), id(ys))
-                    if pair in path:
-                        return True
-                    path.append(pair)
-                    for i in range(len(xs)):
-                        if not __json_equal(xs[i], ys[i], path):
-                            path.pop()
-                            return False
-                    path.pop()
-                    return True
-                case _:
-                    return False
-        case JsonValue.Object(xs):
-            match b:
-                case JsonValue.Object(ys):
-                    if len(xs) != len(ys):
-                        return False
-                    auto pair = (id(xs), id(ys))
-                    if pair in path:
-                        return True
-                    path.append(pair)
-                    for k in xs:
-                        if k not in ys or not __json_equal(xs[k], ys[k], path):
-                            path.pop()
-                            return False
-                    path.pop()
-                    return True
-                case _:
-                    return False
-
+        case _:
+            return False
 # `exact` selects how a fraction/exponent literal is carried (#1806): False keeps
 # a lossy `Float(float64)` (the default), True reads it into an exact
 # `Decimal(Decimal)`. An INTEGER literal is ALWAYS an arbitrary-precision
@@ -3399,12 +3423,17 @@ def __json_write_temp(TempFile fp, str text):
 def __json_write_buffer(Writer fp, str text):
     fp.write(text)
 
-def __json_push_container(list[int64] path, int64 container):
+# Enter a container; False means it is already open on the path and the
+# lenient `str` form prints it as `[...]` / `{...}`.
+def __json_push_container(list[int64] path, int64 container, bool lenient) -> bool:
     if container in path:
+        if lenient:
+            return False
         raise ValueError(\"json.dumps: circular reference\")
     if len(path) == 128:
         raise ValueError(\"json.dumps: nesting exceeds 128\")
     path.append(container)
+    return True
 
 struct __JsonFormat:
     bool pretty
@@ -3413,6 +3442,7 @@ struct __JsonFormat:
     str key
     bool sort_keys
     bool ensure_ascii
+    bool lenient
 
 def __json_dump_line(list[str] out, __JsonFormat fmt, int64 depth):
     if fmt.pretty:
@@ -3430,17 +3460,29 @@ def __json_dump(JsonValue v, list[str] out, list[int64] path, __JsonFormat fmt):
         case JsonValue.Int(i):
             out.append(str(i))
         case JsonValue.Float(f):
-            if not math.isfinite(f):
+            if math.isnan(f) and fmt.lenient:
+                out.append(\"NaN\")
+            elif math.isinf(f) and fmt.lenient:
+                out.append(\"-Infinity\" if f < 0.0 else \"Infinity\")
+            elif not math.isfinite(f):
                 raise ValueError(\"json.dumps: float value must be finite\")
-            out.append(json._f64_str(f))
+            else:
+                out.append(json._f64_str(f))
         case JsonValue.Decimal(d):
-            if not d.is_finite():
+            if d.is_nan() and fmt.lenient:
+                out.append(\"NaN\")
+            elif not d.is_finite() and fmt.lenient:
+                out.append(\"-Infinity\" if d.is_signed() else \"Infinity\")
+            elif not d.is_finite():
                 raise ValueError(\"json.dumps: decimal value must be finite\")
-            out.append(__dec_to_str(d))
+            else:
+                out.append(__dec_to_str(d))
         case JsonValue.Str(s):
             out.append(json._escape_fmt(s, fmt.ensure_ascii))
         case JsonValue.Array(items):
-            __json_push_container(path, id(items))
+            if not __json_push_container(path, id(items), fmt.lenient):
+                out.append(\"[...]\")
+                return
             out.append(\"[\")
             auto first = True
             for x in items:
@@ -3455,7 +3497,9 @@ def __json_dump(JsonValue v, list[str] out, list[int64] path, __JsonFormat fmt):
             out.append(\"]\")
             path.pop()
         case JsonValue.Object(fields):
-            __json_push_container(path, id(fields))
+            if not __json_push_container(path, id(fields), fmt.lenient):
+                out.append(\"{...}\")
+                return
             out.append(\"{\")
             auto first = True
             list[str] ks = json._obj_keys(fields)
@@ -3478,50 +3522,150 @@ def __json_dump(JsonValue v, list[str] out, list[int64] path, __JsonFormat fmt):
 def __json_dumps_fmt(JsonValue v, bool pretty, str indent, str item_separator, str key_separator, bool sort_keys, bool ensure_ascii) -> str:
     list[str] parts = []
     list[int64] path = []
-    auto fmt = __JsonFormat(pretty, indent, item_separator, key_separator, sort_keys, ensure_ascii)
+    auto fmt = __JsonFormat(pretty, indent, item_separator, key_separator, sort_keys, ensure_ascii, False)
     __json_dump(v, parts, path, fmt)
     return json._join(parts)
 
 def __json_dumps(JsonValue v) -> str:
     return __json_dumps_fmt(v, False, \"\", \",\", \":\", False, False)
 
-# Native encoding adapts the statically known input to the same DOM writer.
-# The monomorphizer expands a fixed tuple by position because its types can vary.
-def __json_native[T](T value) -> JsonValue:
+# Native values (#1810) encode to compact JSON text in the order their own
+# encoder writes it: a record's `to_json` keeps declaration order, a list keeps
+# element order. `__json_dumps_text` then re-renders that text with the
+# formatting options, so a native value never passes through the unordered DOM
+# dictionary unless `sort_keys` asks for an order. The monomorphizer expands a
+# fixed tuple by position because its element types can differ.
+struct __JsonText:
+    str text
+
+def __json_text_array(list[str] items) -> str:
+    return \"[\" + \",\".join(items) + \"]\"
+
+def __json_text_object(list[str] keys, list[str] values) -> str:
+    list[str] parts = []
+    for i in range(len(keys)):
+        parts.append(json._escape(keys[i]) + \":\" + values[i])
+    return \"{\" + \",\".join(parts) + \"}\"
+
+def __json_native[T](T value) -> str:
     if reflect.type_info(T).name == \"JsonValue\":
-        return value
+        return __json_dumps(value)
     elif reflect.type_info(T).name == \"str\":
-        return JsonValue.Str(value)
+        return json._escape(value)
     elif reflect.type_info(T).name == \"char\":
-        return JsonValue.Str(str(value))
+        return json._escape(str(value))
     elif reflect.type_info(T).name == \"bool\":
-        return JsonValue.Bool(value)
+        if value:
+            return \"true\"
+        return \"false\"
     elif reflect.type_info(T).name == \"float64\" or reflect.type_info(T).name == \"float32\":
-        return JsonValue.Float(float64(value))
+        float64 f = float64(value)
+        if not math.isfinite(f):
+            raise ValueError(\"json.dumps: float value must be finite\")
+        return json._f64_str(f)
     elif reflect.type_info(T).name == \"Decimal\":
-        return JsonValue.Decimal(value)
+        if not value.is_finite():
+            raise ValueError(\"json.dumps: decimal value must be finite\")
+        return __dec_to_str(value)
     elif reflect.type_info(T).name == \"int64\" or reflect.type_info(T).name == \"int32\" or reflect.type_info(T).name == \"int16\" or reflect.type_info(T).name == \"int8\":
-        return JsonValue.Int(bigint(value))
+        return str(value)
     elif reflect.type_info(T).name == \"uint64\" or reflect.type_info(T).name == \"uint32\" or reflect.type_info(T).name == \"uint16\" or reflect.type_info(T).name == \"uint8\" or reflect.type_info(T).name == \"usize\":
-        return JsonValue.Int(bigint(value))
+        return str(value)
     elif reflect.type_info(T).name == \"bigint\":
-        return JsonValue.Int(value)
+        return str(value)
     elif reflect.type_info(T).kind.name == \"optional\":
         if value.is_some():
             return __json_native[reflect.type_info(T).inner](value.unwrap())
-        return JsonValue.Null
+        return \"null\"
     elif reflect.type_info(T).kind.name == \"list\" or reflect.type_info(T).kind.name == \"tuple\":
-        list[JsonValue] items = []
+        list[str] items = []
         for item in value:
             items.append(__json_native[reflect.type_info(T).elem](item))
-        return JsonValue.Array(items)
+        return __json_text_array(items)
     elif reflect.type_info(T).kind.name == \"dict\":
-        dict[str, JsonValue] items = {}
+        list[str] keys = []
+        list[str] values = []
         for k, v in value.items():
-            items[k] = __json_native[reflect.type_info(T).value](v)
-        return JsonValue.Object(items)
+            keys.append(k)
+            values.append(__json_native[reflect.type_info(T).value](v))
+        return __json_text_object(keys, values)
     else:
-        return json.loads(value.to_json())
+        return value.to_json()
+
+# Render one value from a validated token stream with the formatting options.
+# Numbers keep their exact source text; strings are re-escaped.
+def __json_render(bytes c, int64 k, __JsonFormat fmt, int64 depth, list[str] out):
+    if k == 1:
+        out.append(\"null\")
+    elif k == 2:
+        out.append(\"true\")
+    elif k == 3:
+        out.append(\"false\")
+    elif k == 4 or k == 5:
+        out.append(json._lex_num(c))
+    elif k == 6:
+        out.append(json._escape_fmt(json._lex_str(c), fmt.ensure_ascii))
+    elif k == 9:
+        out.append(\"[\")
+        auto first = True
+        auto t = json._lex_next(c)
+        while t != 10:
+            if first:
+                first = False
+            else:
+                out.append(fmt.item)
+            __json_dump_line(out, fmt, depth + 1)
+            __json_render(c, t, fmt, depth + 1, out)
+            t = json._lex_next(c)
+            if t == 12:
+                t = json._lex_next(c)
+        if not first:
+            __json_dump_line(out, fmt, depth)
+        out.append(\"]\")
+    elif k == 7:
+        list[str] keys = []
+        dict[str, str] texts = {}
+        auto t = json._lex_next(c)
+        while t == 6:
+            str key = json._lex_str(c)
+            json._lex_next(c)
+            list[str] member = []
+            __json_render(c, json._lex_next(c), fmt, depth + 1, member)
+            if key not in texts:
+                keys.append(key)
+            texts[key] = json._join(member)
+            t = json._lex_next(c)
+            if t == 12:
+                t = json._lex_next(c)
+        if fmt.sort_keys:
+            keys.sort()
+        out.append(\"{\")
+        auto first = True
+        for key in keys:
+            if first:
+                first = False
+            else:
+                out.append(fmt.item)
+            __json_dump_line(out, fmt, depth + 1)
+            out.append(json._escape_fmt(key, fmt.ensure_ascii))
+            out.append(fmt.key)
+            out.append(texts[key])
+        if not first:
+            __json_dump_line(out, fmt, depth)
+        out.append(\"}\")
+
+def __json_dumps_text(__JsonText value, bool pretty, str indent, str item_separator, str key_separator, bool sort_keys, bool ensure_ascii) -> str:
+    auto fmt = __JsonFormat(pretty, indent, item_separator, key_separator, sort_keys, ensure_ascii, False)
+    bytes c = b\"\"
+    try:
+        c = json._lex_new(value.text)
+    except json.JSONDecodeError as e:
+        # Only a value nested past the decoder limit, or a hand-written
+        # `to_json` that returns invalid JSON, reaches here.
+        raise ValueError(\"json.dumps: \" + e.msg)
+    list[str] out = []
+    __json_render(c, json._lex_next(c), fmt, 0, out)
+    return json._join(out)
 
 def __json_indent(int64 width) -> str:
     return \" \" * max(0, width)

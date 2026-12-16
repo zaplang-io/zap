@@ -10,7 +10,12 @@ domain: stdlib
 # Native values in JSON serialization
 
 `json.dumps` and `json.dump` accept native statically typed values as
-well as `JsonValue`. The supported types are booleans, strings and
+well as `JsonValue`. A native value is encoded to compact JSON text in its
+own order, then rendered with the formatting options; it does not pass
+through the unordered DOM dictionary. A record's fields keep declaration
+order and a dictionary or list literal passed directly keeps source
+order, including `None` elements, nested empty literals and mixed number
+literals. `sort_keys=True` sorts every object. The supported types are booleans, strings and
 characters, integer and float widths, `bigint`, `Decimal`, `Optional`,
 lists, tuples, dictionaries with string keys, and values with the
 `@derive(Json)` encoder. The encoder uses the same formatting options

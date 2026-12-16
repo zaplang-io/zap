@@ -86,18 +86,37 @@ void zap_panic(void *exc) {
     fprintf(stderr, "FATAL: uncaught zap_panic\n");
     abort();
 }
+static int64_t panic_type = -1;
+static char panic_text[256];
 void zap_panic_typed(int64_t type_id, void *message) {
-    (void)type_id;
+    const ZapStr *text = (const ZapStr *)message;
+    panic_type = type_id;
+    snprintf(panic_text, sizeof panic_text, "%.*s", (int)text->len, text->data);
     zap_panic(message);
 }
 
-/* All test inputs are ASCII, so validity is driven entirely by the JSON grammar
- * check in the fragment; report UTF-8 as valid. */
+/* Strict UTF-8 check with the runtime's contract (bytes.inc.c): returns 0 and
+ * sets *bad to the start of the first ill-formed sequence. */
 int zap_utf8_valid(const unsigned char *d, int64_t n, int64_t *bad) {
-    (void)d;
-    (void)n;
-    if (bad) *bad = -1;
-    return 1;
+    int64_t i = 0;
+    while (i < n) {
+        unsigned char c = d[i];
+        int w = c < 0x80 ? 1 : (c >= 0xc2 && c <= 0xdf) ? 2
+            : (c >= 0xe0 && c <= 0xef) ? 3 : (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
+        if (w == 0 || i + w > n) break;
+        unsigned char lo = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80;
+        unsigned char hi = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+        int ok = 1;
+        for (int k = 1; k < w && ok; k++) {
+            unsigned char cc = d[i + k];
+            ok = k == 1 ? (cc >= lo && cc <= hi) : (cc & 0xc0) == 0x80;
+        }
+        if (!ok) break;
+        i += w;
+    }
+    if (i == n) return 1;
+    if (bad) *bad = i;
+    return 0;
 }
 int zap_utf8_encode(int32_t cp, char *out) {
     (void)cp;
@@ -130,7 +149,7 @@ _Noreturn static void zap_oom(const char *detail) {
     abort();
 }
 
-enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_JSON_DECODE_ERROR = 58 };
+enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_UNICODE_DECODE_ERROR = 51, ZAP_EXC_JSON_DECODE_ERROR = 58 };
 typedef struct {
     int64_t type_id;
     void *message;
@@ -283,6 +302,17 @@ static void expect_reject(const char *doc) {
     CHECK(!ok, msg);
 }
 
+static void expect_utf8_error(const char *doc, const char *msg) {
+    int64_t kind = 0, ival = 0;
+    char num[32];
+    caught = NULL;
+    panic_type = -1;
+    panic_text[0] = 0;
+    CHECK(!lex_first(doc, &kind, num, sizeof num, &ival), "invalid UTF-8 rejected");
+    CHECK(panic_type == ZAP_EXC_UNICODE_DECODE_ERROR, "UnicodeDecodeError raised");
+    CHECK(strcmp(panic_text, msg) == 0, "UnicodeDecodeError message");
+}
+
 static void expect_error(const char *doc, const char *msg, int64_t pos,
                          int64_t line, int64_t col) {
     int64_t kind = 0, ival = 0;
@@ -293,6 +323,10 @@ static void expect_error(const char *doc, const char *msg, int64_t pos,
     if (!caught) return;
     CHECK(strcmp(((ZapStr *)zap_json_error_msg(caught))->data, msg) == 0, "error message");
     CHECK(strcmp(((ZapStr *)zap_json_error_doc(caught))->data, doc) == 0, "error document");
+    if (zap_json_error_pos(caught) != pos) {
+        fprintf(stderr, "  %s: offset %lld, expected %lld\n", doc,
+                (long long)zap_json_error_pos(caught), (long long)pos);
+    }
     CHECK(zap_json_error_pos(caught) == pos, "error character offset");
     CHECK(zap_json_error_lineno(caught) == line, "error line");
     CHECK(zap_json_error_colno(caught) == col, "error column");
@@ -348,9 +382,54 @@ int main(void) {
 
     expect_error("[1 2]", "Expecting ',' delimiter", 3, 1, 4);
     expect_error("[\n\"é😀\" 2]", "Expecting ',' delimiter", 7, 2, 6);
-    expect_error("\"\\q\"", "Invalid escape", 1, 1, 2);
+    expect_error("\"\\q\"", "Invalid \\escape", 1, 1, 2);
     expect_error("\"\\ud800\"", "Invalid Unicode surrogate", 1, 1, 2);
     expect_error("null true", "Extra data", 5, 1, 6);
+
+    /* Messages and positions match CPython 3.13's json module. */
+    expect_error("[1,]", "Illegal trailing comma before end of array", 2, 1, 3);
+    expect_error("[1e5, ]", "Illegal trailing comma before end of array", 4, 1, 5);
+    expect_error("{\"a\":1,}", "Illegal trailing comma before end of object", 6, 1, 7);
+    expect_error("{", "Expecting property name enclosed in double quotes", 1, 1, 2);
+    expect_error("{,}", "Expecting property name enclosed in double quotes", 1, 1, 2);
+    expect_error("\"abc", "Unterminated string starting at", 0, 1, 1);
+    expect_error("[\"a\\", "Unterminated string starting at", 1, 1, 2);
+    expect_error("\"a\\qb\"", "Invalid \\escape", 2, 1, 3);
+    expect_error("\"\\u12\"", "Invalid \\uXXXX escape", 2, 1, 3);
+    expect_error("\"a\\uZZZZ\"", "Invalid \\uXXXX escape", 3, 1, 4);
+    expect_error("\"\\ud800\\u12\"", "Invalid \\uXXXX escape", 8, 1, 9);
+    expect_error("\"a\001\"", "Invalid control character at", 2, 1, 3);
+    expect_error("-", "Expecting value", 0, 1, 1);
+    expect_error("-a", "Expecting value", 0, 1, 1);
+    expect_error("[-]", "Expecting value", 1, 1, 2);
+    expect_error("1.", "Extra data", 1, 1, 2);
+    expect_error("1e", "Extra data", 1, 1, 2);
+    expect_error("1e+", "Extra data", 1, 1, 2);
+    expect_error("1.5e-x", "Extra data", 3, 1, 4);
+    expect_error("01", "Extra data", 1, 1, 2);
+    expect_error("[1.]", "Expecting ',' delimiter", 2, 1, 3);
+    expect_error("{\"a\":1.}", "Expecting ',' delimiter", 6, 1, 7);
+    expect_error("{\"a\" 1}", "Expecting ':' delimiter", 5, 1, 6);
+    expect_error("{\"a\":1 \"b\":2}", "Expecting ',' delimiter", 7, 1, 8);
+    expect_error("[1,,2]", "Expecting value", 3, 1, 4);
+    expect_error(" ", "Expecting value", 1, 1, 2);
+    expect_error("", "Expecting value", 0, 1, 1);
+    expect_error("nul", "Expecting value", 0, 1, 1);
+    expect_error("{\"a\":1}x", "Extra data", 7, 1, 8);
+    expect_error("\xef\xbb\xbf{}", "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0, 1, 1);
+
+    /* Invalid UTF-8 byte input raises UnicodeDecodeError with CPython's text. */
+    expect_utf8_error("\"\xff\"", "'utf-8' codec can't decode byte 0xff in position 1: invalid start byte");
+    expect_utf8_error("[\"\xc3\"]", "'utf-8' codec can't decode byte 0xc3 in position 2: invalid continuation byte");
+    expect_utf8_error("\"\xe0\x80\x80\"", "'utf-8' codec can't decode byte 0xe0 in position 1: invalid continuation byte");
+    expect_utf8_error("\"\xed\xa0\x80\"", "'utf-8' codec can't decode byte 0xed in position 1: invalid continuation byte");
+    expect_utf8_error("\"\xe2\x82", "'utf-8' codec can't decode bytes in position 1-2: unexpected end of data");
+    expect_utf8_error("\"\xe2\x82" "A\"", "'utf-8' codec can't decode bytes in position 1-2: invalid continuation byte");
+    expect_utf8_error("\"\xe2", "'utf-8' codec can't decode byte 0xe2 in position 1: unexpected end of data");
+    expect_utf8_error("\"\xf0\x9f\x98", "'utf-8' codec can't decode bytes in position 1-3: unexpected end of data");
+    expect_utf8_error("\"\xf0\x9f\x98" "A\"", "'utf-8' codec can't decode bytes in position 1-3: invalid continuation byte");
+    expect_utf8_error("\"\xf4\x90\x80\x80\"", "'utf-8' codec can't decode byte 0xf4 in position 1: invalid continuation byte");
+    expect_utf8_error("\"\xc0\xaf\"", "'utf-8' codec can't decode byte 0xc0 in position 1: invalid start byte");
 
     const char *unicode = "é😀\177\001\n\"\\";
     void *source = zap_str_new(unicode, (int64_t)strlen(unicode));
@@ -371,11 +450,32 @@ int main(void) {
     h = zap_json_lex_prefix(zap_str_new("1. tail", 7), 0);
     CHECK(zap_json_lex_end(h) == 1 && zap_json_lex_next(h) == ZAP_JTOK_INT,
           "invalid fraction suffix is outside the numeric prefix");
+    /* Character offsets past the 8-byte counting blocks, with multibyte text
+     * before the start index and inside the document. */
+    const char *wide = "xxxxxxxxxxxxxxxxxxxx\xc3\xa9\xf0\x9f\x98\x80 [\"\xc3\xa9\"] tail";
+    h = zap_json_lex_prefix(zap_str_new(wide, (int64_t)strlen(wide)), 23);
+    CHECK(zap_json_lex_end(h) == 28, "prefix end after multibyte text");
+    CHECK(zap_json_lex_next(h) == ZAP_JTOK_LBRACKET, "prefix starts after multibyte text");
+    caught = NULL;
+    jx_in_try = 1;
+    if (setjmp(jx_jmp) == 0) {
+        zap_json_lex_prefix(zap_str_new("ab", 2), 5);
+        CHECK(0, "a start index past the end is rejected");
+    }
+    jx_in_try = 0;
+    CHECK(caught && zap_json_error_pos(caught) == 5, "past-the-end index is the error position");
+    caught = NULL;
+    jx_in_try = 1;
+    if (setjmp(jx_jmp) == 0) {
+        zap_json_lex_prefix(zap_str_new("[1] ", 4), 4);
+        CHECK(0, "a start index at the end is rejected");
+    }
+    jx_in_try = 0;
+    CHECK(caught && zap_json_error_pos(caught) == 4, "end index is the error position");
     ZapStr *with_bom = zap_str_new("\xef\xbb\xbf{}", 5);
     ZapStr *bom_removed = zap_json_byte_input(with_bom);
     CHECK(bom_removed->len == 2 && strcmp(bom_removed->data, "{}") == 0, "byte BOM stripped");
     CHECK(zap_json_byte_input(bom_removed) == bom_removed, "plain byte input preserved");
-    expect_error("\xef\xbb\xbf{}", "Expecting value", 0, 1, 1);
 
     if (failures == 0) {
         printf("zapjson_test: all number-token checks passed\n");

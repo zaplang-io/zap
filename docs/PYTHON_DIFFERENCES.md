@@ -712,7 +712,10 @@ See the [native encoding decision](../decisions/stdlib/1810-json-native-values.m
 Decoded values have a fixed `JsonValue` type. Accessors return the
 requested Zap type or raise `TypeError`. Object keys and string
 characters iterate as `JsonValue.Str`. `str(value)` produces compact
-JSON with sorted keys. See the [DOM operations decision](../decisions/stdlib/1812-json-dom-operations.md).
+JSON with sorted keys. Membership in an object is `False` for a needle
+that is not a string, as `1 in {"a": 1}` is in Python. An index may be
+`str` or any integer type whose values fit `int64`; convert a `uint64`,
+`usize` or `bigint` index with `int64(...)`. See the [DOM operations decision](../decisions/stdlib/1812-json-dom-operations.md).
 
 ### JSON streams and input encoding (#1813)
 
@@ -720,7 +723,10 @@ JSON with sorted keys. See the [DOM operations decision](../decisions/stdlib/181
 EOF. `json.dump(v, fp, ...)` writes to a text stream and leaves its
 lifetime to the caller. Zap exposes prefix decoding as
 `json.raw_decode(s, idx=0, *, parse_float="float")`, returning the DOM and
-exclusive character offset without consuming trailing whitespace.
+exclusive character offset without consuming trailing whitespace. A Zap
+string has no character index, so finding `idx` scans the bytes before
+it (eight at a time); the rest of each call touches only the decoded
+document.
 
 String input rejects an initial BOM. Bytes and bytearray input accept an
 optional UTF-8 BOM. UTF-16 and UTF-32 data require explicit conversion
@@ -731,20 +737,48 @@ before passing it to JSON. See the
 
 Zap defaults to compact UTF-8. Set `ensure_ascii=True` for ASCII output and
 use `separators=(", ", ": ")` to match Python's default spacing. Absent
-`sort_keys=True`, object order follows the DOM dictionary. See the
+`sort_keys=True`, a `JsonValue` object follows the DOM dictionary, whose
+order is unspecified. A native value keeps its own order, as in Python: a
+`@derive(Json)` record writes fields in declaration order and a dictionary
+literal passed directly writes keys in source order. See the
 [formatting decision](../decisions/stdlib/1808-json-formatting.md).
+
+### JSON serialization limits (#1802)
+
+- **Non-finite numbers raise.** `json.dumps` raises `ValueError` for NaN and
+  either infinity, which is Python's `allow_nan=False` behavior. Python's
+  default writes the non-JSON tokens `NaN` and `Infinity`; Zap's decoder
+  rejects them (#630), so its encoder does not write them. There is no
+  `allow_nan` keyword.
+- **Nesting is limited to 128 containers** on both sides. Encoding a deeper
+  value raises `ValueError`; Python recurses until `RecursionError`.
+- **Cycles raise `ValueError`** for the DOM (`circular reference`, as with
+  Python's `check_circular=True`) and for a `@derive(Json)` record graph that
+  refers to itself, which ends at the nesting limit.
+- **`str(value)` never raises** for a `JsonValue`: it writes `NaN`,
+  `Infinity` and `-Infinity`, and a container met again inside itself as
+  `[...]` or `{...}`, like Python's repr of a recursive list.
 
 ### JSON decoding errors (#1804)
 
-`json.loads` and `json.scan` raise `json.JSONDecodeError` (also available as
-`JSONDecodeError`), a subclass of `ValueError`. Its `msg`, `doc`, `pos`,
-`lineno`, and `colno` report the reason, document, zero-based character
-offset, one-based line, and one-based column. Invalid UTF-8 byte input
-reports its first invalid sequence and represents malformed sequences in
-`doc` as replacement characters. Syntax, escaping, Unicode surrogates, and
-excess nesting have distinct messages. YAML syntax errors detected by the
-YAML parser still raise `Exception`. Validation of its generated JSON uses
-the JSON error type and reports positions in the generated document.
+`json.loads` and `json.scan` raise `json.JSONDecodeError`, a subclass of
+`ValueError`. Its `msg`, `doc`, `pos`, `lineno`, and `colno` report the
+reason, document, zero-based character offset, one-based line, and
+one-based column. Messages and positions match CPython 3.13, including
+`Illegal trailing comma before end of array` and `Unexpected UTF-8 BOM
+(decode using utf-8-sig)` for a `str` that starts with a BOM. Differences:
+
+- Byte input that is not UTF-8 raises `UnicodeDecodeError` with CPython's
+  message, as in Python. Encoded surrogates (`ED A0 80`) are invalid UTF-8
+  in Zap; CPython decodes them with `surrogatepass`.
+- Unpaired surrogate escapes (`"\ud800"`) raise
+  `Invalid Unicode surrogate`, because a Zap `str` holds only Unicode scalar
+  values. CPython decodes them to a lone surrogate.
+- Nesting beyond 128 containers raises `JSON nesting exceeds 128`.
+
+YAML syntax errors detected by the YAML parser still raise `Exception`.
+Validation of its generated JSON uses the JSON error type and reports
+positions in the generated document.
 
 ### `json` numbers (#1806, #1797)
 

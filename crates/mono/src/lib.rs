@@ -1206,25 +1206,87 @@ fn opt_type_eq(a: Option<&Type>, b: Option<&Type>) -> bool {
     }
 }
 
-fn json_variant(name: &str, value: Option<Expr>, span: Span) -> Expr {
-    let callee = Expr::Attr {
-        base: Box::new(Expr::Name("JsonValue".to_string(), span)),
-        name: name.to_string(),
-        span,
-    };
-    if let Some(value) = value {
-        Expr::Call {
-            callee: Box::new(callee),
-            args: vec![Arg {
-                name: None,
-                value,
-                spread: ArgSpread::None,
-                span,
-            }],
-            span,
+fn is_json_dump_callee(callee: &Expr, env: &Env) -> bool {
+    matches!(callee, Expr::Attr { base, name, .. }
+        if matches!(base.as_ref(), Expr::Name(module, _) if module == "json" && env.lookup(module).is_none())
+            && matches!(name.as_str(), "dump" | "dumps"))
+}
+
+/// The index of the value argument of `json.dump` / `json.dumps`: the one named
+/// `v`, else the first positional argument.
+fn json_value_arg(args: &[Arg]) -> Option<usize> {
+    args.iter()
+        .position(|a| a.name.as_deref() == Some("v"))
+        .or_else(|| args.iter().position(|a| a.name.is_none()))
+        .filter(|&i| args[i].name.is_some() || i == 0)
+}
+
+/// Wrap encoded JSON text for the formatter (`__JsonText(text)`).
+fn json_text(text: Expr, span: Span) -> Expr {
+    positional_call("__JsonText", text, span)
+}
+
+/// Encode a `None`, list, tuple or dict literal as JSON text in source order,
+/// wrapped for the formatter. A non-literal element is encoded by the generic
+/// `__json_native`, whose type argument is inferred from the element, so a
+/// nested empty literal or a `None` element needs no element type. Spreads keep
+/// the literal as it was.
+fn json_literal(expr: &Expr) -> Option<Expr> {
+    json_literal_text(expr).map(|text| json_text(text, expr_span(expr)))
+}
+
+fn json_literal_text(expr: &Expr) -> Option<Expr> {
+    fn leaf(expr: &Expr) -> Expr {
+        json_literal_text(expr)
+            .unwrap_or_else(|| positional_call("__json_native", expr.clone(), expr_span(expr)))
+    }
+    match expr {
+        Expr::None(at) => Some(Expr::Str {
+            value: "null".to_string(),
+            raw: false,
+            bytes: false,
+            fstring: false,
+            span: *at,
+            fstring_fields: Vec::new(),
+        }),
+        Expr::List(items, at) | Expr::Tuple(items, at) => {
+            if items.iter().any(|e| matches!(e, Expr::Starred { .. })) {
+                return None;
+            }
+            let items = items.iter().map(leaf).collect();
+            Some(positional_call(
+                "__json_text_array",
+                Expr::List(items, *at),
+                *at,
+            ))
         }
-    } else {
-        callee
+        Expr::Dict(entries, at) => {
+            let mut keys = Vec::with_capacity(entries.len());
+            let mut values = Vec::with_capacity(entries.len());
+            for entry in entries {
+                match entry {
+                    DictItem::Pair(k, v) => {
+                        keys.push(k.clone());
+                        values.push(leaf(v));
+                    }
+                    DictItem::Spread(_) => return None,
+                }
+            }
+            Some(Expr::Call {
+                callee: Box::new(Expr::Name("__json_text_object".to_string(), *at)),
+                args: [Expr::List(keys, *at), Expr::List(values, *at)]
+                    .into_iter()
+                    .map(|value| Arg {
+                        name: None,
+                        value,
+                        spread: ArgSpread::None,
+                        span: *at,
+                    })
+                    .collect(),
+                span: *at,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -2804,7 +2866,11 @@ impl<'a> Mono<'a> {
             .collect();
         let mut f = template.clone();
         f.body.stmts = vec![Stmt::Return {
-            value: Some(json_variant("Array", Some(Expr::List(items, span)), span)),
+            value: Some(positional_call(
+                "__json_text_array",
+                Expr::List(items, span),
+                span,
+            )),
             span,
         }];
         f
@@ -6062,6 +6128,27 @@ impl Mono<'_> {
                 );
             }
         }
+        // `json.dumps` / `json.dump` of a container or `None` literal: build the
+        // DOM structurally so nested empty literals, `None` elements and mixed
+        // number literals need no element type, and let each non-literal leaf
+        // infer its own `__json_native[T]` adapter (#1810).
+        let json_literal_args;
+        let args = if is_json_dump_callee(callee, env) {
+            match json_value_arg(args) {
+                Some(i) => match json_literal(&args[i].value) {
+                    Some(dom) => {
+                        let mut rebuilt = args.to_vec();
+                        rebuilt[i].value = dom;
+                        json_literal_args = rebuilt;
+                        &json_literal_args[..]
+                    }
+                    None => args,
+                },
+                None => args,
+            }
+        } else {
+            args
+        };
         // Rewrite the arguments once; keep their inferred types for unification.
         // Each argument is rewritten with the callee's declared parameter/field
         // type as its expected-type sink (#1342), so a payload-less
@@ -6126,24 +6213,18 @@ impl Mono<'_> {
                 let at = nargs[i].span;
                 let value = &mut nargs[i].value;
                 let cty = &argpairs[i].1;
-                match (cty, &*value) {
-                    (_, Expr::None(at)) => *value = json_variant("Null", None, *at),
-                    (_, Expr::List(items, at)) if items.is_empty() => {
-                        *value = json_variant("Array", Some(value.clone()), *at);
-                    }
-                    (_, Expr::Dict(items, at)) if items.is_empty() => {
-                        *value = json_variant("Object", Some(value.clone()), *at);
-                    }
-                    (CTy::Ty(Type::Named { name, .. }), _) if name == "JsonValue" => {}
-                    (CTy::Ty(ty), _) => {
+                // A `JsonValue` goes to the DOM writer and literal text built
+                // above is already wrapped; any other statically typed value is
+                // encoded by its `__json_native[T]` instance. A value of unknown
+                // type is left for the lowerer, which rejects it.
+                match cty {
+                    CTy::Ty(Type::Named { name, .. })
+                        if name == "JsonValue" || name == "__JsonText" => {}
+                    CTy::Ty(ty) => {
                         let instance = self.request_func("__json_native", std::slice::from_ref(ty));
-                        *value = positional_call(&instance, value.clone(), at);
+                        *value = json_text(positional_call(&instance, value.clone(), at), at);
                     }
-                    (CTy::Unknown, _) => {
-                        // Earlier type errors keep their own diagnostics. If this is
-                        // a DOM expression the lowerer still sees its original type.
-                    }
-                    (CTy::NoneLit, _) => unreachable!("None literal has no other AST form"),
+                    CTy::Unknown | CTy::NoneLit => {}
                 }
             }
         }
@@ -6566,6 +6647,13 @@ impl Mono<'_> {
                 CTy::Ty(self.named(g, Vec::new()))
             } else if let Some(Some(rt)) = self.func_ret.get(g) {
                 CTy::Ty(self.apply_subst(&rt.clone()))
+            } else if let Some(CTy::Ty(Type::Func { ret, .. })) = env.lookup(g) {
+                // Calling a function-typed local (a closure or function value)
+                // yields its declared return type.
+                match ret {
+                    Some(rt) => CTy::Ty(self.apply_subst(&rt)),
+                    None => CTy::Unknown,
+                }
             } else if !self.func_ret.contains_key(g) && env.lookup(g).is_none() {
                 // A built-in conversion / query whose result type does not depend
                 // on its argument, so a lambda body such as `str(x)` or `len(xs)`

@@ -88,7 +88,7 @@ impl<'a> FnLower<'a> {
         if type_id == 58 {
             let [msg, doc, pos] = args else {
                 return Err(err(
-                    "JSONDecodeError() takes a message, document, and position",
+                    "json.JSONDecodeError() takes a message, document, and position",
                 ));
             };
             let (msg, _) = self.expr(&msg.value)?;
@@ -306,7 +306,7 @@ impl<'a> FnLower<'a> {
                 }
             }
         }
-        if matches!(class, "JSONDecodeError" | "json.JSONDecodeError") {
+        if class == "json.JSONDecodeError" {
             let (getter, ty) = match name {
                 "msg" => ("zap_json_error_msg", Ty::Ptr),
                 "doc" => ("zap_json_error_doc", Ty::Ptr),
@@ -484,7 +484,7 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "concurrent.BrokenExecutor",
     "concurrent.BrokenThreadPool",
     "argparse.ArgumentError",
-    "JSONDecodeError",
+    "json.JSONDecodeError",
 ];
 
 /// The direct parent class of a built-in exception (by name), mirroring the
@@ -522,7 +522,6 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "crypto.InvalidTag"
         | "StatisticsError"
         | "argparse.ArgumentError"
-        | "JSONDecodeError"
         | "json.JSONDecodeError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation" => "ValueError",

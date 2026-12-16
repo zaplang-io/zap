@@ -51,6 +51,7 @@ typedef struct {
                         * rewritten by a moving collection. MUST stay first. */
     int64_t pos;
     int64_t end;       /* exclusive limit of the validated document or prefix */
+    int64_t end_chars; /* `end` as a character offset (json.raw_decode) */
     int64_t kind;      /* current token kind (ZAP_JTOK_*) */
     int64_t ival;      /* ZAP_JTOK_INT value */
     int64_t soff;      /* ZAP_JTOK_STR: offset of raw content (inside the quotes)
@@ -85,7 +86,6 @@ typedef struct {
     int64_t len;
     int64_t pos;
     const char *msg;
-    int prefix;
 } ZapJsonCheck;
 
 static int zap_json_invalid(ZapJsonCheck *s, const char *message, int64_t pos) {
@@ -120,23 +120,24 @@ static int zap_json_hex4(const unsigned char *d, int64_t n, unsigned *out) {
 
 static int zap_json_check_string(ZapJsonCheck *s) {
     if (s->pos >= s->len || s->data[s->pos] != '"') {
-        return zap_json_invalid(s, "Expecting property name in double quotes", s->pos);
+        return zap_json_invalid(s, "Expecting property name enclosed in double quotes", s->pos);
     }
     int64_t start = s->pos++;
     while (s->pos < s->len) {
         unsigned c = s->data[s->pos++];
         if (c == '"') return 1;
-        if (c < 0x20) return zap_json_invalid(s, "Invalid control character", s->pos - 1);
+        if (c < 0x20) return zap_json_invalid(s, "Invalid control character at", s->pos - 1);
         if (c != '\\') continue;
         int64_t escape = s->pos - 1;
-        if (s->pos == s->len) return zap_json_invalid(s, "Unterminated string", start);
+        if (s->pos == s->len) return zap_json_invalid(s, "Unterminated string starting at", start);
         c = s->data[s->pos++];
         if (c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' ||
             c == 'n' || c == 'r' || c == 't') continue;
-        if (c != 'u') return zap_json_invalid(s, "Invalid escape", escape);
+        if (c != 'u') return zap_json_invalid(s, "Invalid \\escape", escape);
         unsigned cp;
         if (!zap_json_hex4(s->data + s->pos, s->len - s->pos, &cp)) {
-            return zap_json_invalid(s, "Invalid Unicode escape", escape);
+            /* CPython points at the 'u'. */
+            return zap_json_invalid(s, "Invalid \\uXXXX escape", escape + 1);
         }
         s->pos += 4;
         if (cp >= 0xDC00 && cp <= 0xDFFF) {
@@ -144,6 +145,11 @@ static int zap_json_check_string(ZapJsonCheck *s) {
         }
         if (cp >= 0xD800 && cp <= 0xDBFF) {
             unsigned low;
+            if (s->len - s->pos >= 2 && s->data[s->pos] == '\\' &&
+                s->data[s->pos + 1] == 'u' &&
+                !zap_json_hex4(s->data + s->pos + 2, s->len - s->pos - 2, &low)) {
+                return zap_json_invalid(s, "Invalid \\uXXXX escape", s->pos + 1);
+            }
             if (s->len - s->pos < 6 || s->data[s->pos] != '\\' ||
                 s->data[s->pos + 1] != 'u' ||
                 !zap_json_hex4(s->data + s->pos + 2, s->len - s->pos - 2, &low) ||
@@ -153,7 +159,7 @@ static int zap_json_check_string(ZapJsonCheck *s) {
             s->pos += 6;
         }
     }
-    return zap_json_invalid(s, "Unterminated string", start);
+    return zap_json_invalid(s, "Unterminated string starting at", start);
 }
 
 static int zap_json_check_value(ZapJsonCheck *s, int depth) {
@@ -189,9 +195,15 @@ static int zap_json_check_value(ZapJsonCheck *s, int depth) {
             if (s->pos == s->len || s->data[s->pos] != ',') {
                 return zap_json_invalid(s, "Expecting ',' delimiter", s->pos);
             }
-            s->pos++;
+            int64_t comma = s->pos++;
             zap_json_check_ws(s);
-            /* No empty slot or trailing comma: next iteration requires value/key. */
+            /* No empty slot or trailing comma: next iteration requires value/key.
+             * CPython 3.13 names a trailing comma and points at it. */
+            if (s->pos < s->len && s->data[s->pos] == close) {
+                return zap_json_invalid(s, object
+                    ? "Illegal trailing comma before end of object"
+                    : "Illegal trailing comma before end of array", comma);
+            }
         }
     }
     const char *literal = NULL;
@@ -208,34 +220,31 @@ static int zap_json_check_value(ZapJsonCheck *s, int depth) {
         return 1;
     }
     /* number = -? (0 | [1-9][0-9]*) (.[0-9]+)? ([eE][+-]?[0-9]+)? */
+    /* A number that is not followed by its fraction or exponent digits ends
+     * before the '.' or 'e', as CPython's number pattern does: the caller then
+     * reports the following text ("Extra data", "Expecting ',' delimiter"). */
+    int64_t number = s->pos;
     if (c == '-') s->pos++;
-    if (s->pos == s->len) return zap_json_invalid(s, "Expecting value", s->pos);
+    if (s->pos == s->len) return zap_json_invalid(s, "Expecting value", number);
     c = s->data[s->pos];
     if (c == '0') s->pos++;
     else {
-        if (c < '1' || c > '9') return zap_json_invalid(s, "Expecting value", s->pos);
+        if (c < '1' || c > '9') return zap_json_invalid(s, "Expecting value", number);
         do { s->pos++; }
         while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9');
     }
-    if (s->pos < s->len && s->data[s->pos] == '.') {
-        if (s->prefix && depth == 0 && (s->pos + 1 == s->len ||
-            s->data[s->pos + 1] < '0' || s->data[s->pos + 1] > '9')) return 1;
+    if (s->pos + 1 < s->len && s->data[s->pos] == '.' &&
+        s->data[s->pos + 1] >= '0' && s->data[s->pos + 1] <= '9') {
         s->pos++;
-        int64_t start = s->pos;
         while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9') s->pos++;
-        if (s->pos == start) return zap_json_invalid(s, "Expecting digit", s->pos);
     }
     if (s->pos < s->len && (s->data[s->pos] == 'e' || s->data[s->pos] == 'E')) {
-        int64_t exp = s->pos++;
-        if (s->pos < s->len && (s->data[s->pos] == '+' || s->data[s->pos] == '-')) s->pos++;
-        if (s->prefix && depth == 0 && (s->pos == s->len ||
-            s->data[s->pos] < '0' || s->data[s->pos] > '9')) {
-            s->pos = exp;
-            return 1;
+        int64_t digits = s->pos + 1;
+        if (digits < s->len && (s->data[digits] == '+' || s->data[digits] == '-')) digits++;
+        if (digits < s->len && s->data[digits] >= '0' && s->data[digits] <= '9') {
+            s->pos = digits;
+            while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9') s->pos++;
         }
-        int64_t start = s->pos;
-        while (s->pos < s->len && s->data[s->pos] >= '0' && s->data[s->pos] <= '9') s->pos++;
-        if (s->pos == start) return zap_json_invalid(s, "Expecting digit", s->pos);
     }
     return 1;
 }
@@ -297,17 +306,84 @@ int64_t zap_json_error_pos(void *exc) { return ((ZapJsonError *)zap_exception_pa
 int64_t zap_json_error_lineno(void *exc) { return ((ZapJsonError *)zap_exception_payload(exc))->lineno; }
 int64_t zap_json_error_colno(void *exc) { return ((ZapJsonError *)zap_exception_payload(exc))->colno; }
 
-static int64_t zap_json_char_pos(const unsigned char *data, int64_t offset) {
-    int64_t pos = 0;
-    for (int64_t i = 0; i < offset; i++) pos += zap_json_char_start(data[i]);
-    return pos;
+/* Characters in data[from, to): every byte that is not a UTF-8 continuation
+ * byte starts one. Eight bytes at a time; a continuation byte has its top two
+ * bits equal to 10. */
+static int64_t zap_json_count_chars(const unsigned char *data, int64_t from, int64_t to) {
+    int64_t count = 0;
+    int64_t i = from;
+    for (; i + 8 <= to; i += 8) {
+        uint64_t w;
+        memcpy(&w, data + i, sizeof w);
+        uint64_t cont = w & ~(w << 1) & 0x8080808080808080ULL;
+        count += 8 - __builtin_popcountll(cont);
+    }
+    for (; i < to; i++) count += zap_json_char_start(data[i]);
+    return count;
 }
 
-static void zap_json_raise_error(void *src, const ZapJsonCheck *s, int bad_utf8) {
+static int64_t zap_json_char_pos(const unsigned char *data, int64_t offset) {
+    return zap_json_count_chars(data, 0, offset);
+}
+
+/* The byte offset of character `chars`, or -1 past the end. */
+static int64_t zap_json_byte_offset(const unsigned char *data, int64_t len, int64_t chars) {
+    int64_t i = 0;
+    int64_t seen = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, data + i, sizeof w);
+        uint64_t cont = w & ~(w << 1) & 0x8080808080808080ULL;
+        int64_t starts = 8 - __builtin_popcountll(cont);
+        if (seen + starts > chars) break;
+        seen += starts;
+        i += 8;
+    }
+    for (; i < len; i++) {
+        if (zap_json_char_start(data[i])) {
+            if (seen == chars) return i;
+            seen++;
+        }
+    }
+    return seen == chars ? len : -1;
+}
+
+/* CPython's UnicodeDecodeError text for the invalid UTF-8 sequence that
+ * starts at byte `bad`: a byte that cannot start a sequence, a sequence cut
+ * off by the end of the input, or a byte that cannot continue it. Like
+ * CPython, a message covering more than one byte names the byte range of the
+ * valid start of the sequence instead of one byte value. */
+static void zap_json_raise_utf8(const unsigned char *data, int64_t len, int64_t bad) {
+    unsigned char c = data[bad];
+    int width = (c >= 0xc2 && c <= 0xdf) ? 2 : (c >= 0xe0 && c <= 0xef) ? 3
+        : (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
+    const char *reason = "invalid start byte";
+    int64_t end = bad + 1;
+    if (width > 0) {
+        unsigned char lo = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80;
+        unsigned char hi = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+        if (end < len && data[end] >= lo && data[end] <= hi) {
+            end++;
+            while (end < len && end < bad + width && (data[end] & 0xc0) == 0x80) end++;
+        }
+        reason = end == len && end < bad + width ? "unexpected end of data"
+            : "invalid continuation byte";
+    }
+    char message[128];
+    int n = end - bad > 1
+        ? snprintf(message, sizeof message,
+                   "'utf-8' codec can't decode bytes in position %lld-%lld: %s",
+                   (long long)bad, (long long)(end - 1), reason)
+        : snprintf(message, sizeof message,
+                   "'utf-8' codec can't decode byte 0x%02x in position %lld: %s",
+                   c, (long long)bad, reason);
+    zap_panic_typed(ZAP_EXC_UNICODE_DECODE_ERROR, zap_str_new(message, n));
+}
+
+static void zap_json_raise_error(void *src, const ZapJsonCheck *s) {
     int64_t pos = zap_json_char_pos(s->data, s->pos);
-    void *doc = bad_utf8 ? zap_utf8_decode_replace(s->data, s->len) : src;
     void *msg = zap_str_new(s->msg, (int64_t)strlen(s->msg));
-    zap_raise(zap_json_error_new(msg, doc, pos));
+    zap_raise(zap_json_error_new(msg, src, pos));
 }
 
 static int zap_json_is_ws(char c) {
@@ -322,36 +398,43 @@ void *zap_json_byte_input(void *src) {
 
 static void *zap_json_open(void *s, int prefix, int64_t idx) {
     ZapStr *z = (ZapStr *)s;
-    ZapJsonCheck check = { (const unsigned char *)z->data, z->len, 0, NULL, prefix };
+    ZapJsonCheck check = { (const unsigned char *)z->data, z->len, 0, NULL };
     int64_t bad;
-    if (!zap_utf8_valid(check.data, check.len, &bad)) {
-        zap_json_invalid(&check, "Invalid UTF-8", bad);
-        zap_json_raise_error(s, &check, 1);
-    }
     int64_t start = 0;
     if (prefix) {
+        /* raw_decode reads only the document at `idx`: validate and count just
+         * that span, so a loop over many documents in one string does not
+         * rescan the whole string on every call. */
         if (idx < 0) {
             const char *msg = "json.raw_decode: idx must be non-negative";
             zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
         }
-        int64_t chars = 0;
-        while (start < check.len && chars < idx) {
-            start += zap_utf8_width(check.data[start]);
-            chars++;
-        }
-        if (chars < idx) zap_raise(zap_json_error_new(zap_str_new("Expecting value", 15), s, idx));
+        start = zap_json_byte_offset(check.data, check.len, idx);
+        if (start < 0) zap_raise(zap_json_error_new(zap_str_new("Expecting value", 15), s, idx));
         check.pos = start;
         if (start < check.len && zap_json_is_ws(z->data[start])) {
             zap_json_invalid(&check, "Expecting value", start);
-            zap_json_raise_error(s, &check, 0);
+            zap_json_raise_error(s, &check);
         }
-    }
-    if (!zap_json_check_value(&check, 0)) zap_json_raise_error(s, &check, 0);
-    if (!prefix) {
+        int ok = zap_json_check_value(&check, 0);
+        int64_t stop = ok ? check.pos : check.len;
+        if (!zap_utf8_valid(check.data + start, stop - start, &bad)) {
+            zap_json_raise_utf8(check.data, check.len, start + bad);
+        }
+        if (!ok) zap_json_raise_error(s, &check);
+    } else {
+        if (!zap_utf8_valid(check.data, check.len, &bad)) {
+            zap_json_raise_utf8(check.data, check.len, bad);
+        }
+        if (check.len >= 3 && memcmp(check.data, "\xef\xbb\xbf", 3) == 0) {
+            zap_json_invalid(&check, "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0);
+            zap_json_raise_error(s, &check);
+        }
+        if (!zap_json_check_value(&check, 0)) zap_json_raise_error(s, &check);
         zap_json_check_ws(&check);
         if (check.pos != check.len) {
             zap_json_invalid(&check, "Extra data", check.pos);
-            zap_json_raise_error(s, &check, 0);
+            zap_json_raise_error(s, &check);
         }
     }
     /* zap_obj (unlike the old zap_buf leaf) gives the cursor a traced `src`
@@ -362,6 +445,7 @@ static void *zap_json_open(void *s, int prefix, int64_t idx) {
     lx->src = s;
     lx->pos = start;
     lx->end = check.pos;
+    lx->end_chars = prefix ? idx + zap_json_count_chars(check.data, start, check.pos) : 0;
     lx->kind = ZAP_JTOK_END;
     lx->ival = 0;
     lx->soff = 0;
@@ -376,11 +460,7 @@ void *zap_json_lex_new(void *s) { return zap_json_open(s, 0, 0); }
 
 void *zap_json_lex_prefix(void *s, int64_t idx) { return zap_json_open(s, 1, idx); }
 
-int64_t zap_json_lex_end(void *h) {
-    const ZapJsonLex *lx = (const ZapJsonLex *)h;
-    const ZapStr *src = (const ZapStr *)lx->src;
-    return zap_json_char_pos((const unsigned char *)src->data, lx->end);
-}
+int64_t zap_json_lex_end(void *h) { return ((const ZapJsonLex *)h)->end_chars; }
 
 /* Advance to and classify the next token; returns (and stores) its kind. */
 int64_t zap_json_lex_next(void *h) {

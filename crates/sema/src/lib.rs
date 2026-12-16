@@ -1213,7 +1213,6 @@ const BUILTINS: &[&str] = &[
     "StatisticsError",
     "statistics.StatisticsError",
     "argparse.ArgumentError",
-    "JSONDecodeError",
     "json.JSONDecodeError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
@@ -1400,7 +1399,7 @@ fn is_exception_type(name: &str) -> bool {
             | "StatisticsError"
             | "statistics.StatisticsError"
             | "argparse.ArgumentError"
-            | "JSONDecodeError" | "json.JSONDecodeError"
+            | "json.JSONDecodeError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -1473,7 +1472,6 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "StatisticsError"
         | "statistics.StatisticsError"
         | "argparse.ArgumentError"
-        | "JSONDecodeError"
         | "json.JSONDecodeError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation"
@@ -9549,11 +9547,7 @@ impl Checker {
                     if let Some(b) = &ex.binding {
                         let bound_ty = match &ex.ty {
                             Some(Type::Named { name, .. })
-                                if !ex.is_star
-                                    && matches!(
-                                        name.as_str(),
-                                        "JSONDecodeError" | "json.JSONDecodeError"
-                                    ) =>
+                                if !ex.is_star && name == "json.JSONDecodeError" =>
                             {
                                 Ty::Named(name.clone())
                             }
@@ -10860,10 +10854,28 @@ impl Checker {
                 }
                 let index_ty = self.infer(index);
                 if self.is_json_value(&b) {
-                    if !assignable(&index_ty, &Ty::Str) && !assignable(&index_ty, &Ty::Int64) {
+                    // Any integer whose values all fit `int64` (the index the
+                    // DOM takes) is accepted; `uint64`, `usize` and `bigint`
+                    // could wrap, so they need an explicit `int64(...)`.
+                    let fits_int64 = matches!(
+                        index_ty,
+                        Ty::Int64
+                            | Ty::Int32
+                            | Ty::Int16
+                            | Ty::Int8
+                            | Ty::Uint32
+                            | Ty::Uint16
+                            | Ty::Uint8
+                            | Ty::UntypedInt
+                            | Ty::Unknown
+                    );
+                    if !assignable(&index_ty, &Ty::Str) && !fits_int64 {
                         self.error(
                             ErrorCode::ZAP4024,
-                            "JsonValue indexing expects str or int64",
+                            format!(
+                                "JsonValue indexing expects str or an integer that fits int64, found {}",
+                                index_ty.display()
+                            ),
                             *span,
                         );
                     }
@@ -11230,8 +11242,7 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
-                if matches!(&b, Ty::Named(class) if matches!(class.as_str(), "JSONDecodeError" | "json.JSONDecodeError"))
-                {
+                if matches!(&b, Ty::Named(class) if class == "json.JSONDecodeError") {
                     match name.as_str() {
                         "msg" | "doc" => return Ty::Str,
                         "pos" | "lineno" | "colno" => return Ty::Int64,
@@ -13188,7 +13199,7 @@ impl Checker {
     }
 
     fn check_builtin_exception_constructor(&mut self, name: &str, args: &[Arg], span: Span) {
-        if matches!(name, "JSONDecodeError" | "json.JSONDecodeError") {
+        if name == "json.JSONDecodeError" {
             if args.len() != 3 || args.iter().any(|arg| arg.name.is_some()) {
                 self.error(
                     ErrorCode::ZAP4025,
@@ -27835,6 +27846,52 @@ def main():
     // error the program never mentions. These tests pin the correct behavior and
     // the controls wall off a regression that would silently reintroduce the
     // shadowing.
+
+    #[test]
+    fn json_decode_error_is_module_qualified() {
+        // Python names the class `json.JSONDecodeError`; there is no global
+        // `JSONDecodeError`.
+        ok("def main():\n    try:\n        json.loads(\"[\")\n    except json.JSONDecodeError as e:\n        print(e.pos, e.lineno, e.colno, e.msg, e.doc)\n");
+        ok("def main():\n    raise json.JSONDecodeError(\"m\", \"d\", 0)\n");
+        assert!(has_code(
+            "def main():\n    try:\n        json.loads(\"[\")\n    except JSONDecodeError:\n        pass\n",
+            ErrorCode::ZAP3001,
+        ));
+        assert!(has_code(
+            "def main():\n    raise json.JSONDecodeError(\"m\", \"d\")\n",
+            ErrorCode::ZAP4025,
+        ));
+    }
+
+    #[test]
+    fn json_value_index_accepts_integers_that_fit_int64() {
+        for index in [
+            "0",
+            "int8(0)",
+            "int16(0)",
+            "int32(0)",
+            "int64(0)",
+            "uint8(0)",
+            "uint16(0)",
+            "uint32(0)",
+            "\"k\"",
+        ] {
+            ok(&format!(
+                "def main():\n    auto v = json.loads(\"[1]\")\n    print(v[{index}])\n"
+            ));
+        }
+        for index in ["uint64(0)", "usize(0)", "bigint(0)", "1.5", "True"] {
+            assert!(
+                has_code(
+                    &format!(
+                        "def main():\n    auto v = json.loads(\"[1]\")\n    print(v[{index}])\n"
+                    ),
+                    ErrorCode::ZAP4024,
+                ),
+                "{index} must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn function_type_parameters_shadow_module_types() {

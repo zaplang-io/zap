@@ -81,7 +81,15 @@ def __json_get(dict[str, JsonValue] m, str k) -> JsonValue:
 # scalar instantiation never synthesizes a container op, and — crucially (#2233) —
 # the `Optional`-only `is_some` / `unwrap` / `Some` / `None` of the `optional` arm
 # are synthesized ONLY when `T` is actually an `Optional`.
-def __json_enc[T](T x, str tsfmt) -> str:
+# The encoder counts the JSON containers it has opened (`depth`). Like the JSON
+# writer and reader it allows 128 levels; past that it raises ValueError
+# instead of exhausting the native stack, which is also how a record graph that
+# refers to itself ends (#1802).
+def __json_enc_level(int64 depth):
+    if depth >= 128:
+        raise ValueError("json.dumps: nesting exceeds 128 or the value contains a circular reference")
+
+def __json_enc[T](T x, str tsfmt, int64 depth) -> str:
     if reflect.type_info(T).name == "int64":
         # Every integer width serializes as its exact decimal text (#1806). Going
         # through `str(x)` renders each width with its own signedness directly —
@@ -137,20 +145,22 @@ def __json_enc[T](T x, str tsfmt) -> str:
         if reflect.type_info(T).inner.kind.name == "optional":
             comptime.error("@derive(Json): unsupported Optional payload (nested Optional[Optional[T]])")
         if x.is_some():
-            return __json_enc[reflect.type_info(T).inner](x.unwrap(), tsfmt)
+            return __json_enc[reflect.type_info(T).inner](x.unwrap(), tsfmt, depth)
         else:
             # Element position (`list[Optional[T]]`): `None` is a JSON `null`. The
             # field-level `None` (which omits the key) is the field loop's job.
             return "null"
     elif reflect.type_info(T).kind.name == "list":
+        __json_enc_level(depth)
         list[str] parts = []
         for y in x:
-            parts.append(__json_enc[reflect.type_info(T).elem](y, "epoch"))
+            parts.append(__json_enc[reflect.type_info(T).elem](y, "epoch", depth + 1))
         return "[" + ",".join(parts) + "]"
     elif reflect.type_info(T).kind.name == "dict":
+        __json_enc_level(depth)
         list[str] entries = []
         for k, v in x.items():
-            entries.append(json.dumps(JsonValue.Str(k)) + ":" + __json_enc[reflect.type_info(T).value](v, "epoch"))
+            entries.append(json.dumps(JsonValue.Str(k)) + ":" + __json_enc[reflect.type_info(T).value](v, "epoch", depth + 1))
         return "{" + ",".join(entries) + "}"
     else:
         # A nested derived struct / enum: through its own generator. Two shapes have
@@ -161,7 +171,7 @@ def __json_enc[T](T x, str tsfmt) -> str:
         # codec (a core mono limit on tuple type-args), so a tuple field fails to
         # compile with a type error rather than a one-line message — a follow-up once
         # tuple type-args monomorphize; both occur in zero generated clients.
-        return __derive_json_to[T](x)
+        return __derive_json_to_at[T](x, depth)
 
 def __json_dec[T](JsonValue v, str tsfmt) -> T:
     if reflect.type_info(T).name == "int64":
@@ -238,6 +248,10 @@ def __json_dec[T](JsonValue v, str tsfmt) -> T:
 # is reading the `@json(timestamp=…)` attribute and threading it in as `tsfmt`.
 @derivable(__JsonDeriveEncode)
 def __derive_json_to[T](T value) -> str:
+    return __derive_json_to_at[T](value, 0)
+
+# The generator body, at a container depth (see `__json_enc_level`).
+def __derive_json_to_at[T](T value, int64 depth) -> str:
     if reflect.type_info(T).kind.name == "enum":
         str out = "null"
         match value:
@@ -248,6 +262,7 @@ def __derive_json_to[T](T value) -> str:
                     out = json.dumps(JsonValue.Str(reflect.field(payload, comptime 0)))
         return out
     else:
+        __json_enc_level(depth)
         list[str] parts = []
         comptime for f in reflect.type_info(T).fields:
             # The per-field `DateTime` wire form, read once and threaded into the
@@ -273,9 +288,9 @@ def __derive_json_to[T](T value) -> str:
                 else:
                     auto ov = reflect.field(value, comptime f.index)
                     if ov.is_some():
-                        parts.append("\"" + f.name + "\":" + __json_enc[f.ty.inner](ov.unwrap(), tsfmt))
+                        parts.append("\"" + f.name + "\":" + __json_enc[f.ty.inner](ov.unwrap(), tsfmt, depth + 1))
             else:
-                parts.append("\"" + f.name + "\":" + __json_enc[f.ty](reflect.field(value, comptime f.index), tsfmt))
+                parts.append("\"" + f.name + "\":" + __json_enc[f.ty](reflect.field(value, comptime f.index), tsfmt, depth + 1))
         return "{" + ",".join(parts) + "}"
 
 # --- Decode: a JSON document to a struct (zero-construct + per-field set), or an
