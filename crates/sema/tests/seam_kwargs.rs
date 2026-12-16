@@ -7732,3 +7732,31 @@ fn open_builtin_rejects_bad_arguments() {
         "ZAP4024",
     );
 }
+
+#[test]
+fn json_dump_format_options_are_keyword_only_and_type_checked() {
+    for call in [
+        "json.dumps(ensure_ascii=True, v=JsonValue.Null)",
+        "json.dumps(JsonValue.Null, sort_keys=True, indent=\"\\t\")",
+        "json.dumps(JsonValue.Null, separators=(\",\", \":\"), indent=2)",
+        "json.dumps(JsonValue.Null, separators=None, indent=None)",
+    ] {
+        assert_ok(&prog(&format!("    str rendered = {call}\n")));
+    }
+    for call in [
+        "json.dumps(JsonValue.Null, indent=[])",
+        "json.dumps(JsonValue.Null, separators=(\",\", 1))",
+        "json.dumps(JsonValue.Null, ensure_ascii=\"yes\")",
+        "json.dumps(JsonValue.Null, sort_keys=1)",
+    ] {
+        assert_code(&prog(&format!("    str rendered = {call}\n")), "ZAP4024");
+    }
+    assert_code(
+        &prog("    str s = json.dumps(JsonValue.Null, 2)\n"),
+        "ZAP4025",
+    );
+    assert_code(
+        &prog("    str s = json.dumps(JsonValue.Null, padding=2)\n"),
+        "ZAP4023",
+    );
+}

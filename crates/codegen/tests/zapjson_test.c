@@ -156,6 +156,18 @@ static void *zap_utf8_decode_replace(const unsigned char *data, int64_t n) {
     return zap_str_new((const char *)data, n);
 }
 
+static int zap_utf8_width(unsigned char c) {
+    if (c < 0x80) return 1;
+    if (c < 0xe0) return 2;
+    if (c < 0xf0) return 3;
+    return 4;
+}
+static int32_t zap_utf8_decode(const unsigned char *d, int64_t off, int w) {
+    int32_t cp = d[off] & (0x7f >> w);
+    for (int j = 1; j < w; j++) cp = (cp << 6) | (d[off + j] & 0x3f);
+    return cp;
+}
+
 #include "../src/runtime/json.inc.c"
 
 /* --- token kinds (mirror the enum in the fragment) --- */
@@ -339,6 +351,15 @@ int main(void) {
     expect_error("\"\\q\"", "Invalid escape", 1, 1, 2);
     expect_error("\"\\ud800\"", "Invalid Unicode surrogate", 1, 1, 2);
     expect_error("null true", "Extra data", 5, 1, 6);
+
+    const char *unicode = "é😀\177\001\n\"\\";
+    void *source = zap_str_new(unicode, (int64_t)strlen(unicode));
+    ZapStr *ascii = zap_json_escape_fmt(source, 1);
+    CHECK(strcmp(ascii->data, "\"\\u00e9\\ud83d\\ude00\\u007f\\u0001\\n\\\"\\\\\"") == 0,
+          "ASCII string escaping uses Unicode scalars and surrogate pairs");
+    ZapStr *utf8 = zap_json_escape_fmt(source, 0);
+    CHECK(strcmp(utf8->data, "\"é😀\177\\u0001\\n\\\"\\\\\"") == 0,
+          "default string escaping preserves Unicode and DEL");
 
     if (failures == 0) {
         printf("zapjson_test: all number-token checks passed\n");

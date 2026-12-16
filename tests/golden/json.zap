@@ -1034,7 +1034,20 @@ def check_json_dump_guards():
     expect_json_dump_error(JsonValue.Array([leaf]), "json.dumps: nesting exceeds 128")
     assert json.dumps(JsonValue.Float(-0.0)) == "-0.0"
 
+def check_json_formatting():
+    auto v = json.loads("{\"é\":[\"😀\",{},[]],\"A\":1}")
+    assert json.dumps(v, sort_keys=True, ensure_ascii=True) == "{\"A\":1,\"\\u00e9\":[\"\\ud83d\\ude00\",{},[]]}"
+    assert json.dumps(v, sort_keys=True, indent=0) == "{\n\"A\": 1,\n\"é\": [\n\"😀\",\n{},\n[]\n]\n}"
+    assert json.dumps(json.loads("[[1],[]]"), indent=2) == "[\n  [\n    1\n  ],\n  []\n]"
+    assert json.dumps(json.loads("{\"a\":[1,2]}"), indent="\t", separators=(", ", ": ")) == "{\n\t\"a\": [\n\t\t1, \n\t\t2\n\t]\n}"
+    assert json.dumps(json.loads("[1,2]"), indent=-3) == "[\n1,\n2\n]"
+    assert json.dumps(json.loads("[1,2]"), indent="") == "[\n1,\n2\n]"
+    assert json.dumps(json.loads("[1,2]"), indent=None, separators=None) == "[1,2]"
+    assert json.dumps(JsonValue.Str(str(chr(127)) + str(chr(1))), ensure_ascii=True) == "\"\\u007f\\u0001\""
+    assert json.dumps(json.loads("{\"😀\":1,\"é\":2,\"雪\":3}"), sort_keys=True) == "{\"é\":2,\"雪\":3,\"😀\":1}"
+
 def main():
+    check_json_formatting()
     check_json_dump_guards()
     print("== case: json_aws_blob ==")
     c0_main()

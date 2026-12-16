@@ -379,7 +379,11 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // so `json.loads(s)` stays a one-argument call.
     ("json", "loads", &["s", "parse_float"]),
     ("json", "scan", &["s"]),
-    ("json", "dumps", &["v"]),
+    (
+        "json",
+        "dumps",
+        &["v", "indent", "separators", "sort_keys", "ensure_ascii"],
+    ),
     ("yaml", "load", &["s"]),
     ("yaml", "dump", &["v"]),
     // ---- logging (ticket #101): level-tagged record emitters ----
@@ -1655,6 +1659,9 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    ("json", "dumps", "indent", SeamDefault::None),
+    ("json", "dumps", "separators", SeamDefault::None),
+    ("json", "dumps", "sort_keys", SeamDefault::Bool(false)),
     ("fractions", "Fraction", "numerator", SeamDefault::Int("0")),
     // hmac.new(key, msg=None, digestmod) (#1947): `msg` is an interior optional,
     // so `hmac.new(key, digestmod="sha256")` fills it with an empty initial
@@ -2243,6 +2250,7 @@ pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<Sea
 /// Index where a method's keyword-only tail begins, if any.
 pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
+        ("json", "dumps") => Some(1),
         ("base64", "a85encode" | "a85decode") => Some(1),
         ("gzip", "open") => Some(3),
         ("random", "sample" | "choices") | ("gzip", "compress") => Some(2),

@@ -41,6 +41,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // formatting reuses the core zap_i64_to_str / zap_f64_to_str declarations.
     cg.declare_rt("zap_dict_keys", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_json_escape", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_json_escape_fmt", &[p.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_json_join", &[p.into()], Some(p.into()));
     // @derive(Json) `to_json` codec: JSON boolean literal.
     cg.declare_rt("zap_json_bool_str", &[i.into()], Some(p.into()));

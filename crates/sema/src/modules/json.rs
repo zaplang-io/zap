@@ -36,6 +36,41 @@ fn expect_strbytes(checker: &mut Checker, func: &str, arg: &Arg) {
     }
 }
 
+fn check_type(checker: &mut Checker, arg: &Arg, name: &str, types: &[Ty]) {
+    let actual = checker.infer(&arg.value);
+    if !types.iter().any(|ty| assignable(&actual, ty)) {
+        let expected = types
+            .iter()
+            .map(Ty::display)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!("json {name} expects {expected}, found {}", actual.display()),
+            expr_span(&arg.value),
+        );
+    }
+}
+
+fn check_format(checker: &mut Checker, args: &[Arg]) {
+    for (index, arg) in args.iter().enumerate() {
+        match index {
+            0 if matches!(arg.value, zapc_syntax::ast::Expr::None(_)) => {}
+            0 => check_type(checker, arg, "indent", &[Ty::Str, Ty::Int64]),
+            1 if matches!(arg.value, zapc_syntax::ast::Expr::None(_)) => {}
+            1 => check_type(
+                checker,
+                arg,
+                "separators",
+                &[Ty::Tuple(vec![Ty::Str, Ty::Str])],
+            ),
+            2 => check_type(checker, arg, "sort_keys", &[Ty::Bool]),
+            3 => check_type(checker, arg, "ensure_ascii", &[Ty::Bool]),
+            _ => unreachable!(),
+        }
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     // The underscore-prefixed primitives (`_lex_*`, `_escape`, `_i64_str`,
     // `_f64_str`, `_obj_keys`, `_join`) are the internal tokenizer/serializer
@@ -101,31 +136,29 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Named("JsonScanner".to_string(), vec![]))
         }
-        // json.dumps(v: JsonValue) -> str (compact serialization).
         "dumps" => {
-            if args.len() != 1 {
+            if args.is_empty() || args.len() > 5 {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("json.dumps(v) takes 1 argument, found {}", args.len()),
+                    "json.dumps() takes one value and up to four keyword options".to_string(),
                     span,
                 );
             } else {
-                let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Named("JsonValue".to_string(), vec![])) {
-                    checker.error(
-                        ErrorCode::ZAP4024,
-                        format!("json.dumps() expects a JsonValue, found {}", t.display()),
-                        expr_span(&args[0].value),
-                    );
-                }
+                check_type(
+                    checker,
+                    &args[0],
+                    "value",
+                    &[Ty::Named("JsonValue".to_string(), vec![])],
+                );
+                check_format(checker, &args[1..]);
             }
             Some(Ty::Str)
         }
         // Internal serializer helpers (driven by the prelude writer).
         // json._escape(s: str) -> str (quoted + JSON-escaped).
-        "_escape" => {
-            if args.len() == 1 {
-                checker.infer(&args[0].value);
+        "_escape" | "_escape_fmt" => {
+            for arg in args {
+                checker.infer(&arg.value);
             }
             Some(Ty::Str)
         }

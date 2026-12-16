@@ -3117,7 +3117,19 @@ def __json_push_container(list[int64] path, int64 container):
         raise ValueError(\"json.dumps: nesting exceeds 128\")
     path.append(container)
 
-def __json_dump(JsonValue v, list[str] out, list[int64] path):
+struct __JsonFormat:
+    bool pretty
+    str indent
+    str item
+    str key
+    bool sort_keys
+    bool ensure_ascii
+
+def __json_dump_line(list[str] out, __JsonFormat fmt, int64 depth):
+    if fmt.pretty:
+        out.append(\"\\n\" + fmt.indent * depth)
+
+def __json_dump(JsonValue v, list[str] out, list[int64] path, __JsonFormat fmt):
     match v:
         case JsonValue.Null:
             out.append(\"null\")
@@ -3137,7 +3149,7 @@ def __json_dump(JsonValue v, list[str] out, list[int64] path):
                 raise ValueError(\"json.dumps: decimal value must be finite\")
             out.append(__dec_to_str(d))
         case JsonValue.Str(s):
-            out.append(json._escape(s))
+            out.append(json._escape_fmt(s, fmt.ensure_ascii))
         case JsonValue.Array(items):
             __json_push_container(path, id(items))
             out.append(\"[\")
@@ -3146,8 +3158,11 @@ def __json_dump(JsonValue v, list[str] out, list[int64] path):
                 if first:
                     first = False
                 else:
-                    out.append(\",\")
-                __json_dump(x, out, path)
+                    out.append(fmt.item)
+                __json_dump_line(out, fmt, len(path))
+                __json_dump(x, out, path, fmt)
+            if not first:
+                __json_dump_line(out, fmt, len(path) - 1)
             out.append(\"]\")
             path.pop()
         case JsonValue.Object(fields):
@@ -3155,22 +3170,34 @@ def __json_dump(JsonValue v, list[str] out, list[int64] path):
             out.append(\"{\")
             auto first = True
             list[str] ks = json._obj_keys(fields)
+            if fmt.sort_keys:
+                ks.sort()
             for key in ks:
                 if first:
                     first = False
                 else:
-                    out.append(\",\")
-                out.append(json._escape(key))
-                out.append(\":\")
-                __json_dump(fields[key], out, path)
+                    out.append(fmt.item)
+                __json_dump_line(out, fmt, len(path))
+                out.append(json._escape_fmt(key, fmt.ensure_ascii))
+                out.append(fmt.key)
+                __json_dump(fields[key], out, path, fmt)
+            if not first:
+                __json_dump_line(out, fmt, len(path) - 1)
             out.append(\"}\")
             path.pop()
 
-def __json_dumps(JsonValue v) -> str:
+def __json_dumps_fmt(JsonValue v, bool pretty, str indent, str item_separator, str key_separator, bool sort_keys, bool ensure_ascii) -> str:
     list[str] parts = []
     list[int64] path = []
-    __json_dump(v, parts, path)
+    auto fmt = __JsonFormat(pretty, indent, item_separator, key_separator, sort_keys, ensure_ascii)
+    __json_dump(v, parts, path, fmt)
     return json._join(parts)
+
+def __json_dumps(JsonValue v) -> str:
+    return __json_dumps_fmt(v, False, \"\", \",\", \":\", False, False)
+
+def __json_indent(int64 width) -> str:
+    return \" \" * max(0, width)
 
 def __json_as_int(JsonValue v) -> int64:
     match v:

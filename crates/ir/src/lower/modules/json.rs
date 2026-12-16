@@ -72,10 +72,13 @@ fn lower(
         });
         return Ok(Some((d, Ty::Struct(sid))));
     }
+    if method == "dumps" {
+        let (value, _) = lowerer.expr(&args[0].value)?;
+        let result = lower_dump(lowerer, value, &args[1..])?;
+        return Ok(Some(result));
+    }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        // json.dumps(v) -> str: call the prelude serializer.
-        "dumps" => call_ret(lowerer, "__json_dumps", a, Ty::Ptr, true),
         // Tokenizer cursor primitives.
         // The lexer cursor handle is an opaque GC pointer sema types as `bytes`;
         // the IR agrees (`Ty::Bytes`) for sema/IR type consistency now that
@@ -88,10 +91,91 @@ fn lower(
         "_lex_num" => call_ret(lowerer, "zap_json_lex_num", a, Ty::Ptr, false),
         // dumps helpers.
         "_escape" => call_ret(lowerer, "zap_json_escape", a, Ty::Ptr, false),
+        "_escape_fmt" => {
+            let ascii = lowerer.coerce(a[1], Ty::I1, Ty::I64);
+            call_ret(
+                lowerer,
+                "zap_json_escape_fmt",
+                vec![a[0], ascii],
+                Ty::Ptr,
+                false,
+            )
+        }
         "_i64_str" => call_ret(lowerer, "zap_i64_to_str", a, Ty::Ptr, false),
         "_f64_str" => call_ret(lowerer, "zap_f64_to_str", a, Ty::Ptr, false),
         "_obj_keys" => call_ret(lowerer, "zap_dict_keys", a, Ty::List(Elem::Ptr), false),
         "_join" => call_ret(lowerer, "zap_json_join", a, Ty::Ptr, false),
         _ => return Ok(None),
     }))
+}
+
+fn lower_dump(
+    lowerer: &mut FnLower,
+    value: Value,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    if args.is_empty() {
+        return Ok(call_ret(
+            lowerer,
+            "__json_dumps",
+            vec![value],
+            Ty::Ptr,
+            true,
+        ));
+    }
+    let arg = |i| {
+        args.get(i)
+            .filter(|a: &&ast::Arg| !matches!(a.value, ast::Expr::None(_)))
+    };
+    let (pretty, indent) = match arg(0) {
+        None => (false, lowerer.strconst("")),
+        Some(indent) => {
+            let (v, ty) = lowerer.expr(&indent.value)?;
+            let text = if ty == Ty::Ptr {
+                v
+            } else {
+                let width = lowerer.widen_int_to_i64(v, &ty);
+                call_ret(lowerer, "__json_indent", vec![width], Ty::Ptr, true).0
+            };
+            (true, text)
+        }
+    };
+    let (item, key) = match arg(1) {
+        None => (
+            lowerer.strconst(","),
+            lowerer.strconst(if pretty { ": " } else { ":" }),
+        ),
+        Some(separators) => {
+            let (base, Ty::Struct(sid)) = lowerer.expr(&separators.value)? else {
+                return Err(err("json separators must be a pair of strings"));
+            };
+            let item = lowerer.new_value(Ty::Ptr);
+            let key = lowerer.new_value(Ty::Ptr);
+            for (idx, dest) in [(0, item), (1, key)] {
+                lowerer.emit(Inst::FieldGet {
+                    dest,
+                    base,
+                    sid,
+                    idx,
+                });
+            }
+            (item, key)
+        }
+    };
+    let sort = match arg(2) {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => lowerer.iconst(Ty::I1, 0),
+    };
+    let ascii = match arg(3) {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => lowerer.iconst(Ty::I1, 0),
+    };
+    let pretty = lowerer.iconst(Ty::I1, i64::from(pretty));
+    Ok(call_ret(
+        lowerer,
+        "__json_dumps_fmt",
+        vec![value, pretty, indent, item, key, sort, ascii],
+        Ty::Ptr,
+        true,
+    ))
 }

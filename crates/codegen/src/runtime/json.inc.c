@@ -582,15 +582,25 @@ void *zap_dict_keys(void *dp) {
     return out;
 }
 
+static int zap_json_hex_escape(char *out, unsigned value) {
+    static const char hex[] = "0123456789abcdef";
+    out[0] = '\\';
+    out[1] = 'u';
+    for (int i = 5; i >= 2; i--) {
+        out[i] = hex[value & 0xf];
+        value >>= 4;
+    }
+    return 6;
+}
+
 /* JSON-escape a string and wrap it in double quotes (RFC 8259 §7). */
-void *zap_json_escape(void *sp) {
+void *zap_json_escape_fmt(void *sp, int64_t ascii) {
     ZapStr *s = (ZapStr *)sp;
     int64_t n = s->len;
     const char *in = s->data;
     /* worst case per byte: \u00XX (6); plus the two surrounding quotes. */
     char *out = (char *)zap_buf(n * 6 + 2);
     int64_t o = 0;
-    static const char hex[] = "0123456789abcdef";
     out[o++] = '"';
     for (int64_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)in[i];
@@ -603,13 +613,21 @@ void *zap_json_escape(void *sp) {
         case '\b': out[o++] = '\\'; out[o++] = 'b'; break;
         case '\f': out[o++] = '\\'; out[o++] = 'f'; break;
         default:
-            if (c < 0x20) {
-                out[o++] = '\\';
-                out[o++] = 'u';
-                out[o++] = '0';
-                out[o++] = '0';
-                out[o++] = hex[(c >> 4) & 0xF];
-                out[o++] = hex[c & 0xF];
+            if (c < 0x20 || (ascii && c >= 0x7f)) {
+                unsigned cp = c;
+                if (c >= 0x80) {
+                    int w = zap_utf8_width(c);
+                    if (w <= n - i) {
+                        cp = (unsigned)zap_utf8_decode((const unsigned char *)in, i, w);
+                        i += w - 1;
+                    }
+                }
+                if (cp > 0xffff) {
+                    cp -= 0x10000;
+                    o += zap_json_hex_escape(out + o, 0xd800 + (cp >> 10));
+                    cp = 0xdc00 + (cp & 0x3ff);
+                }
+                o += zap_json_hex_escape(out + o, cp);
             } else {
                 out[o++] = (char)c;
             }
@@ -618,6 +636,8 @@ void *zap_json_escape(void *sp) {
     out[o++] = '"';
     return zap_str_new(out, o);
 }
+
+void *zap_json_escape(void *sp) { return zap_json_escape_fmt(sp, 0); }
 
 /* Python-style `repr` of a string (#274, D-0124). Single-quoted by default;
  * double-quoted only when the string contains a single quote but no double quote

@@ -699,6 +699,13 @@ records exact arithmetic, ordering, rounding, and the typed exception behavior.
   `ArithmeticError`. Migrate any existing `ValueError` handler that relied on
   catching a zero denominator or divisor. Malformed literals raise `ValueError`.
 
+### JSON formatting (#1808)
+
+Zap defaults to compact UTF-8. Set `ensure_ascii=True` for ASCII output and
+use `separators=(", ", ": ")` to match Python's default spacing. Absent
+`sort_keys=True`, object order follows the DOM dictionary. See the
+[formatting decision](../decisions/stdlib/1808-json-formatting.md).
+
 ### JSON decoding errors (#1804)
 
 `json.loads` and `json.scan` raise `json.JSONDecodeError` (also available as
