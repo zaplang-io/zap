@@ -1292,6 +1292,32 @@ more input from the same terminal.
 `OSError` on a failed flush. Other descriptors passed to `print(file=fd)`
 use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)`.
 
+### Output order and broken pipes (#1801, #1803; decisions/stdlib/1801-broken-pipe-and-output-order.md)
+
+- **SIGPIPE is ignored, as in CPython.** The program prologue sets SIGPIPE to
+  "ignore" when it still has the default disposition, so writing to a pipe or
+  socket whose reader has gone raises `BrokenPipeError` (an `OSError`, via
+  `ConnectionError`) from `print`, `sys.write`, `io.write`, `os.write`,
+  `io.writer`, `File.write` and `print(file=...)`. A plain `print` reports the
+  failure at the `print` whose output reached the dead pipe. Children start
+  with the default disposition: `process.run`, `process.Popen`,
+  `os.posix_spawn`, the `os.exec*` family and `os.system` all reset it, so
+  `zap-prog | head -1` style pipelines inside children behave as usual
+  (CPython resets it only in `subprocess`). `signal.notify(Signal.SIGPIPE)` and
+  `@on_signal(Signal.SIGPIPE)` still receive the signal.
+- **Exit-time flush.** At a normal return from `main`, at `sys.exit` and after
+  an uncaught exception, stdout, stderr and every `io.writer`'s queued bytes are
+  flushed; if any flush fails the exit status is 120 (CPython's status for a
+  failed stdout flush at shutdown; Zap applies it to writer flushes too, and
+  prints no "Exception ignored" message). `os._exit` skips the flush.
+- **Program order on shared destinations.** A raw write to fd 1 or 2
+  (`io.write`, an `io.writer` over fd 1/2, `print(file=2)`, `sys.write(sys.stderr(), ...)`)
+  first flushes what `print` has buffered for stdout, so stdout and stderr
+  interleave in program order even when both go to one pipe or file. CPython
+  leaves `os.write(1, ...)` unordered and does not flush stdout before stderr
+  writes. An `io.writer(1)` keeps its own buffer: its bytes appear when it is
+  flushed or closed (or at exit), not merged into `print`'s buffer.
+
 ### Recursion and stack limits (#1896)
 
 Zap guards native and coroutine stacks by byte usage. An overflow ends the
@@ -1459,6 +1485,48 @@ values, metadata, same-file / special-file refusal and symlink-safe removal
 - **Text `tell`/`seek` use raw byte offsets**, not CPython's opaque cookies.
 - **On write, `newline=None` writes `\n` verbatim** (it does not apply
   `os.linesep`), for deterministic cross-platform output.
+- **`open()` signature and modes** (#1793, decisions/lang/1793-open-modes-signature.md).
+  `open(file, mode="r", buffering=-1, encoding="utf-8", errors="strict",
+  newline=None, closefd=True)` binds positionally or by keyword in CPython's
+  order (`path=` is also accepted for `file`). Modes follow CPython exactly:
+  one of `r`/`w`/`a`/`x`, optional `+`, optional `b` or `t`, no repeats;
+  anything else raises `ValueError`. An `int` `file` wraps that open descriptor
+  (`closefd=False` leaves it open); its `name` is the number as a `str`, not
+  an `int`. **`opener` is not provided.** `buffering` is validated as in
+  CPython (`0` only in binary mode) but every value behaves the same, because
+  `File` writes go straight to the descriptor (write-through) and reads use an
+  8 KiB buffer (`io.DEFAULT_BUFFER_SIZE`); there is no `reconfigure`.
+  `io.open(path, mode="r")` takes the same modes and returns a raw descriptor.
+- **Positioning** (#1792, decisions/stdlib/1792-file-positioning.md). `File`
+  (and `fs.temp_file`) has `seek`, `tell`, `truncate(size=None)`, `seekable`,
+  `readable` and `writable`; `io.SEEK_SET` / `SEEK_CUR` / `SEEK_END` are 0 / 1 / 2.
+  Because `File` is one type for text and binary, a negative absolute `seek` is
+  always a `ValueError` (CPython: `ValueError` in text mode, `OSError` in binary
+  mode), and nonzero `SEEK_CUR` / `SEEK_END` seeks are allowed on text files
+  (CPython rejects them). Text `truncate()` with no argument cuts at the logical
+  position (CPython's `TextIOWrapper` cuts at the end of its read-ahead).
+  `io.seek(fd, offset, whence=io.SEEK_SET)`, `io.tell(fd)` and
+  `io.truncate(fd, size)` are raw-descriptor spellings of `os.lseek` /
+  `os.ftruncate`; `io.truncate` returns `size`.
+- **Closing** (#1800, #1807). A `File` or `fs.open_reader` reader dropped
+  without `close_` releases its descriptor when the collector reclaims it, as
+  CPython does at refcount zero, but only at the next collection. An
+  `fs.open_reader` reader also releases its descriptor as soon as iteration
+  reaches end of file (later reads keep returning `""`), so `for line in
+  fs.open_reader(p):` in a loop never piles up descriptors. A reader from
+  `io.lines(io.reader(fd))` borrows `fd`: `close_` marks it closed and leaves
+  `fd` open. `with` on a closed `File`, `Writer`, temp file or reader raises
+  `ValueError`, as CPython's `IOBase.__enter__` does.
+- **`io.writer`** (#1800, decisions/stdlib/1800-writer-safety.md). The descriptor
+  is checked when the writer is made: a closed one raises `OSError`, a
+  read-only one `io.UnsupportedOperation` (CPython reports both only at the
+  first write). Windows has no portable access-mode query, so there a read-only
+  descriptor still fails at the first flush. `close_` always closes the
+  descriptor, drops unsent bytes and raises the flush error. `io.close_fd` /
+  `os.close` first write any bytes an `io.writer` has queued for that
+  descriptor (CPython's `os.close` does not). Queued bytes of a writer that is
+  never closed are written at exit; a writer that is collected while the
+  program runs keeps its queued bytes and its descriptor until exit.
 
 ### `fs` text I/O, tempfile and `shutil` extras (epic #2011; #2033, #2034, #2035)
 

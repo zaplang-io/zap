@@ -439,9 +439,9 @@ def c5_main():
     w7.close_()
     print("double-close ok")
 
-    # a bad fd surfaces a catchable I/O error once the buffer is flushed.
-    auto wbad = io.writer(-1)
+    # a bad fd surfaces a catchable I/O error (#1800: at construction).
     try:
+        auto wbad = io.writer(-1)
         wbad.write("data")
         wbad.flush()
     except Exception:

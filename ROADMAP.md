@@ -107,6 +107,12 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
 - **Standard library random parity** — independent generators, state snapshots,
   scalar distributions, typed draws, and weighted sampling
   ([#1814](decisions/stdlib/1814-random-parity.md)).
+- **Standard library io parity, part 1** (epic #1790) — CPython `open()`
+  signature and modes, file positioning, broken-pipe errors instead of
+  SIGPIPE death, exit-time writer flush, output ordering and reader
+  ownership ([#1793](decisions/lang/1793-open-modes-signature.md),
+  [#1801](decisions/stdlib/1801-broken-pipe-and-output-order.md)). The typed
+  stream model (#1805, #1811) and `StringIO` / `BytesIO` (#1809) follow.
 - **Standard library bisect parity** — bounded searches, key projections,
   ordered tuple and enum elements, and direct searches over indexable
   sequences ([#1867](decisions/stdlib/1867-bisect-parity.md)).

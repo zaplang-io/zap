@@ -136,24 +136,14 @@ pub(super) fn build_stat_from_handle(
 }
 
 /// `fs.open_reader(path)`: open `path` read-only and wrap the buffered reader in
-/// the prelude `LineReader` (#1031, D-0223). Composes the existing `io.open` +
-/// `io.reader` runtime entries — `open` is the validating gate, so a missing or
-/// unreadable path raises a catchable error before the wrap.
+/// the prelude `LineReader` (#1031, D-0223). `zap_io_reader_open` opens the
+/// path (a missing or unreadable path raises a catchable error) and returns a
+/// reader that OWNS the descriptor (#1807): it is released by `close_` / `with`
+/// exit, when a read reaches end of file, or by the collector.
 fn lower_open_reader(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), LowerError> {
     let (path, _) = lowerer.expr(&arg.value)?;
-    let mode = lowerer.new_value(Ty::Ptr);
-    lowerer.emit(Inst::StrConst {
-        dest: mode,
-        bytes: b"r".to_vec(),
-    });
-    let fd = lowerer.new_value(Ty::I64);
-    lowerer.throwing_call(Some(fd), "zap_io_open", vec![path, mode]);
     let handle = lowerer.new_value(Ty::Ptr);
-    lowerer.emit(Inst::Call {
-        dest: Some(handle),
-        func: "zap_io_reader_new".to_string(),
-        args: vec![fd],
-    });
+    lowerer.throwing_call(Some(handle), "zap_io_reader_open", vec![path]);
     line_reader_wrap(lowerer, handle)
 }
 

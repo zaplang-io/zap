@@ -1,18 +1,66 @@
-//! `io` module — sema facet (ticket #97, D-0056). Files are raw int64 fds.
+//! `io` module — sema facet (ticket #97, D-0056). Raw int64 fds plus the flat
+//! entry points behind the prelude `File` / `Writer` / `LineReader` objects.
 
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::{expect_argc, expect_typed_args, ModuleCheck, ModuleConst};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "io", check };
 
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "io",
+    const_ty,
+};
+
+/// Type of an `io.<name>` constant (#1792 / #1811): the `seek` whence values
+/// `SEEK_SET` / `SEEK_CUR` / `SEEK_END` (0 / 1 / 2, as in CPython and `os`) and
+/// `DEFAULT_BUFFER_SIZE` (8192, the read-buffer size of `File` and `io.reader`).
+fn const_ty(name: &str) -> Option<Ty> {
+    match name {
+        "SEEK_SET" | "SEEK_CUR" | "SEEK_END" | "DEFAULT_BUFFER_SIZE" => Some(Ty::Int64),
+        _ => None,
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     Some(match method {
-        // io.open(path, mode) -> fd
+        // io.open(path, mode="r") -> fd (#1793: the mode defaults to "r", as the
+        // `open` built-in's does; r / w / a / x with optional + and b / t).
         "open" => {
-            expect_argc(checker, "io", method, args, 2, span);
+            expect_typed_args(checker, "io", method, args, 1, &[Ty::Str, Ty::Str], span);
+            Ty::Int64
+        }
+        // Raw-descriptor positioning (#1792), the io spelling of os.lseek /
+        // os.ftruncate. io.seek(fd, offset, whence=io.SEEK_SET) -> new offset;
+        // io.tell(fd) -> offset; io.truncate(fd, size) -> size.
+        "seek" => {
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                2,
+                &[Ty::Int64, Ty::Int64, Ty::Int64],
+                span,
+            );
+            Ty::Int64
+        }
+        "tell" => {
+            expect_typed_args(checker, "io", method, args, 1, &[Ty::Int64], span);
+            Ty::Int64
+        }
+        "truncate" => {
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                2,
+                &[Ty::Int64, Ty::Int64],
+                span,
+            );
             Ty::Int64
         }
         // io.read(fd, n) -> str
@@ -90,15 +138,47 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "io", method, args, 1, span);
             Ty::Unit
         }
+        // io._writer_closed(handle) -> bool (#1800): Writer.closed() and the
+        // closed-writer `with` check.
+        "_writer_closed" => {
+            expect_argc(checker, "io", method, args, 1, span);
+            Ty::Bool
+        }
+        // LineReader close / query (#1807).
+        "_reader_close" => {
+            expect_argc(checker, "io", method, args, 1, span);
+            Ty::Unit
+        }
+        "_reader_closed" => {
+            expect_argc(checker, "io", method, args, 1, span);
+            Ty::Bool
+        }
         // --- Unified file object (#1791 #1796 #1798 #1794) ------------------
         // Flat entry points backing the prelude `File` struct. `_file_open`
         // builds the native handle from (path, mode, encoding, errors, newline);
         // the read/write/seek/tell/close ops take that handle. Text reads return
         // `str` (validated, newline-translated); `_file_read_bytes` returns
         // `bytes` (raw); the writers return the count written.
+        // io._file_open(path, fd, mode, buffering, encoding, errors, newline,
+        // closefd) -> handle (#1793): `fd` >= 0 wraps an open descriptor.
         "_file_open" => {
-            expect_argc(checker, "io", method, args, 5, span);
+            expect_argc(checker, "io", method, args, 8, span);
             Ty::Bytes
+        }
+        // File.truncate (#1792): (handle, size, at_position) -> new size.
+        "_file_truncate" => {
+            expect_argc(checker, "io", method, args, 3, span);
+            Ty::Int64
+        }
+        // File.seekable / readable / writable (#1792).
+        "_file_seekable" | "_file_readable" | "_file_writable" => {
+            expect_argc(checker, "io", method, args, 1, span);
+            Ty::Bool
+        }
+        // File.__enter__ closed check (#1800).
+        "_file_check_enter" => {
+            expect_argc(checker, "io", method, args, 1, span);
+            Ty::Unit
         }
         "_file_read" | "_file_readline" => {
             expect_argc(checker, "io", method, args, 2, span);

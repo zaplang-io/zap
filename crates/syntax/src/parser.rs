@@ -1338,6 +1338,12 @@ def __threading_local[T]() -> ThreadLocal[T]:
 # empty string with false at EOF — io.readline returns the empty string only at
 # end of stream, so a blank line (which reads as a lone newline) is preserved,
 # not mistaken for EOF. Built by io.lines(reader) / fs.open_reader(path).
+# Ownership (#1807): a reader from fs.open_reader(path) OWNS the descriptor it
+# opened and releases it on close_() / `with` exit, as soon as iteration
+# reaches end of file, or when the collector reclaims an abandoned reader. A
+# reader from io.lines(io.reader(fd)) BORROWS `fd`: close_() marks it closed
+# but the caller keeps (and closes) the descriptor. Any read after close_()
+# raises ValueError; `with` on a closed reader raises ValueError.
 struct LineReader:
     bytes _h
 
@@ -1350,6 +1356,20 @@ struct LineReader:
             return (\"\", False)
         return (line, True)
 
+    def close_(self):
+        io._reader_close(self._h)
+
+    def closed(self) -> bool:
+        return io._reader_closed(self._h)
+
+    def __enter__(self) -> LineReader:
+        if io._reader_closed(self._h):
+            raise ValueError(\"I/O operation on closed file.\")
+        return self
+
+    def __exit__(self):
+        io._reader_close(self._h)
+
 # Writer — a buffered writable file object over an io.writer handle (#1071,
 # D-0240). The write twin of LineReader: a thin reference struct over the opaque
 # buffered-writer handle (like Lock / LineReader wrap their handles) giving the
@@ -1360,6 +1380,11 @@ struct LineReader:
 # convention Event uses for Python's reserved `set` (`set_`). The
 # `with io.writer(fd) as w:` form auto-closes on scope exit via the D-0069
 # protocol, even on unwind. Built by io.writer(fd).
+# #1800: io.writer(fd) checks the descriptor up front (a closed fd raises
+# OSError, a read-only one io.UnsupportedOperation); close_() always releases
+# the fd, even when its final flush fails (the flush error is still raised);
+# `with` on a closed writer raises ValueError; queued bytes are written at exit
+# (normal return, sys.exit, uncaught exception) even if close_ is never called.
 struct Writer:
     bytes _h
 
@@ -1372,7 +1397,12 @@ struct Writer:
     def close_(self):
         io._writer_close(self._h)
 
+    def closed(self) -> bool:
+        return io._writer_closed(self._h)
+
     def __enter__(self) -> Writer:
+        if io._writer_closed(self._h):
+            raise ValueError(\"I/O operation on closed file.\")
         return self
 
     def __exit__(self):
@@ -1434,12 +1464,35 @@ struct File:
         for line in lines:
             io._file_write(self._h, line)
 
-    # Reposition. whence: 0 = start, 1 = current, 2 = end. Returns the new offset.
+    # Reposition. whence: io.SEEK_SET (0) = start, io.SEEK_CUR (1) = current,
+    # io.SEEK_END (2) = end. Returns the new offset. Any other whence, or a
+    # negative absolute position, raises ValueError; a pipe or terminal raises
+    # OSError (#1792).
     def seek(self, int64 offset, int64 whence = 0) -> int64:
         return io._file_seek(self._h, offset, whence)
 
     def tell(self) -> int64:
         return io._file_tell(self._h)
+
+    # Resize to `size` bytes (the current position when size is None) and
+    # return the new size; the position does not move (#1792). Needs a
+    # writable file; a negative size raises OSError.
+    def truncate(self, Optional[int64] size = None) -> int64:
+        match size:
+            case Optional.Some(n):
+                return io._file_truncate(self._h, n, False)
+            case _:
+                return io._file_truncate(self._h, 0, True)
+
+    # Capability queries (#1792). A closed file raises ValueError.
+    def seekable(self) -> bool:
+        return io._file_seekable(self._h)
+
+    def readable(self) -> bool:
+        return io._file_readable(self._h)
+
+    def writable(self) -> bool:
+        return io._file_writable(self._h)
 
     def flush(self):
         io._file_flush(self._h)
@@ -1466,6 +1519,7 @@ struct File:
         return (line, True)
 
     def __enter__(self) -> File:
+        io._file_check_enter(self._h)
         return self
 
     def __exit__(self):
@@ -1476,16 +1530,25 @@ struct File:
 # function named `open` is emitted as a global `open` symbol that interposes
 # libc `open()`, so any program that links OpenSSL (or otherwise opens a file in
 # C) crashes when its call lands in Zap's `open`. The built-in (sema/lower)
-# applies the `open(path, mode=\"r\", *, encoding=\"utf-8\", errors=\"strict\",
-# newline=None)` surface and forwards all five arguments here positionally.
+# applies the CPython `open(file, mode=\"r\", buffering=-1, encoding=\"utf-8\",
+# errors=\"strict\", newline=None, closefd=True)` surface (#1793) and forwards
+# here positionally: __zap_open for a path, __zap_open_fd for an int `file`
+# (wrapping that open descriptor; closefd=False leaves it open on close_).
 # The text/binary split, universal-newline translation and encoding/errors
-# policy are applied by the shared io decode path (`io._file_*`). `encoding` is
-# one of utf-8, ascii or latin-1; `errors` is strict, replace or ignore;
-# `newline` is the sentinel \"__zap_newline_default__\" (Python's newline=None,
-# universal), \"\", \"\\n\", \"\\r\\n\" or \"\\r\".
-def __zap_open(str path, str mode, str encoding, str errors, str newline) -> File:
-    auto h = io._file_open(path, mode, encoding, errors, newline)
+# policy are applied by the shared io decode path (`io._file_*`). `mode` is r / w
+# / a / x with optional + and b / t; `encoding` is one of utf-8, ascii or
+# latin-1; `errors` is strict, replace or ignore; `newline` is the sentinel
+# \"__zap_newline_default__\" (Python's newline=None, universal), \"\",
+# \"\\n\", \"\\r\\n\" or \"\\r\".
+def __zap_open(str path, str mode, int64 buffering, str encoding, str errors, str newline, bool closefd) -> File:
+    auto h = io._file_open(path, -1, mode, buffering, encoding, errors, newline, closefd)
     return File(_h=h, name=path, mode=mode)
+
+def __zap_open_fd(int64 fd, str mode, int64 buffering, str encoding, str errors, str newline, bool closefd) -> File:
+    if fd < 0:
+        raise ValueError(\"negative file descriptor\")
+    auto h = io._file_open(\"\", fd, mode, buffering, encoding, errors, newline, closefd)
+    return File(_h=h, name=str(fd), mode=mode)
 
 # TempFile — a named temporary file (#1077, D-0242; #2434 made it readable),
 # Zap's take on Python's tempfile.NamedTemporaryFile. fs.temp_file(...) creates a
@@ -1527,6 +1590,23 @@ struct TempFile:
     def tell(self) -> int64:
         return io._file_tell(self._h)
 
+    # #1792: the File positioning / capability surface.
+    def truncate(self, Optional[int64] size = None) -> int64:
+        match size:
+            case Optional.Some(n):
+                return io._file_truncate(self._h, n, False)
+            case _:
+                return io._file_truncate(self._h, 0, True)
+
+    def seekable(self) -> bool:
+        return io._file_seekable(self._h)
+
+    def readable(self) -> bool:
+        return io._file_readable(self._h)
+
+    def writable(self) -> bool:
+        return io._file_writable(self._h)
+
     def flush(self):
         io._file_flush(self._h)
 
@@ -1535,7 +1615,11 @@ struct TempFile:
         if self._delete:
             fs._unlink_quiet(self.name)
 
+    def closed(self) -> bool:
+        return io._file_closed(self._h)
+
     def __enter__(self) -> TempFile:
+        io._file_check_enter(self._h)
         return self
 
     def __exit__(self):

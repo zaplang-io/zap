@@ -1,0 +1,26 @@
+read-only fd: UnsupportedOperation: io.writer: File not open for writing
+closed fd: OSError
+negative fd: OSError
+r+ writer: RW
+fresh closed=False
+after close closed=True
+second close_: no-op
+written: abc
+with on closed: ValueError: I/O operation on closed file.
+write on closed: ValueError
+flush on closed: ValueError
+unwind: unwound
+close_ on broken pipe: BrokenPipeError
+closed after failed flush=True
+fd released
+close_ after failure: no-op
+flush after failed close_: ValueError
+io.close_fd drained: queued-io
+os.close drained: queued-os
+reused fd file: []
+before flush: []
+after flush: [buffered]
+temp before close: temp-data
+temp with on closed: ValueError
+file with on closed: ValueError: I/O operation on closed file
+done

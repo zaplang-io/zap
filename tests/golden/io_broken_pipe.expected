@@ -1,0 +1,15 @@
+io.write: BrokenPipeError errno=32
+io.write again: caught as OSError
+os.write: caught as ConnectionError
+print(file=fd): BrokenPipeError
+print(file=fd, flush=True): BrokenPipeError
+Writer.flush: BrokenPipeError
+Writer.write (large): BrokenPipeError
+Writer.close_: BrokenPipeError
+writer closed=True
+with io.writer: BrokenPipeError on exit
+with io.writer: fd released
+File.write: BrokenPipeError
+File.write_bytes: BrokenPipeError
+loop caught=1
+still running

@@ -1,0 +1,22 @@
+with: one
+closed inside with=False
+with: two
+with: three
+closed after with=True
+close_ closed=True
+read after close: ValueError: I/O operation on closed file
+second close_: no-op
+with on closed: ValueError: I/O operation on closed file.
+exhausted readers: lines=15000
+with + break: lines=5000
+with + unwind: caught=5000
+with + return: ok=5000
+abandoned + gc: lines=300 live=onetwothree
+eof lines=3 closed=False
+after eof: more=False tail=[]
+borrowed first: one
+borrowed closed=True
+caller fd still open: one
+borrowed with: fd usable=True
+missing: FileNotFoundError
+done

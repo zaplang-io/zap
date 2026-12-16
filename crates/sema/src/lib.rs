@@ -989,7 +989,8 @@ const GENEXPR_ITER_TYPE: &str = "$genexpr";
 const BUILTINS: &[&str] = &[
     "print",
     "input",
-    // `open(path, mode?, *, encoding?, errors?, newline?)` -> File (#1791,
+    // `open(file, mode?, buffering?, encoding?, errors?, newline?, closefd?)`
+    // -> File (#1791, #1793,
     // superseding D-0247/#1388's int64-fd sugar). Kept a BUILT-IN (not a prelude
     // `def open`) on purpose: a top-level prelude function named `open` is
     // emitted as a global `open` symbol that INTERPOSES libc `open()`, so any
@@ -14800,61 +14801,92 @@ impl Checker {
                     }
                     return Ty::Str;
                 }
-                // open(path, mode="r", *, encoding="utf-8", errors="strict",
-                // newline=None) -> File (#1791). A built-in desugaring to the
-                // prelude factory `__zap_open` (see BUILTINS for why it is not a
-                // prelude `def open`). `path`/`mode` are positional; `encoding`,
-                // `errors` and `newline` are keyword-only (like Python's). Every
-                // argument is a `str`. The returned `File` is a text or binary
-                // file object; a failed open raises a catchable `OSError`.
+                // open(file, mode="r", buffering=-1, encoding="utf-8",
+                // errors="strict", newline=None, closefd=True) -> File (#1791,
+                // #1793). A built-in desugaring to the prelude factory
+                // `__zap_open` / `__zap_open_fd` (see BUILTINS for why it is not
+                // a prelude `def open`). Every parameter is positional-or-keyword
+                // in CPython's order; `file` is also spellable `path` (the
+                // pre-#1793 keyword). `file` is a `str` path or an `int`
+                // descriptor to wrap; `buffering` is an int; `closefd` a bool;
+                // the rest are `str`. A failed open raises a catchable OSError.
                 "open" => {
+                    let mut bound: [bool; 7] = [false; 7];
                     let mut positional = 0usize;
-                    let mut have_path = false;
                     for a in args {
                         let t = self.infer(&a.value);
-                        let what = match a.name.as_deref() {
-                            Some(n) => n,
-                            None if positional == 0 => "path",
-                            None => "mode",
+                        let index = match a.name.as_deref() {
+                            None => {
+                                positional += 1;
+                                if positional > zapc_syntax::OPEN_BUILTIN_PARAMS.len() {
+                                    self.error(
+                                        ErrorCode::ZAP4025,
+                                        format!(
+                                            "open() takes at most {} positional arguments ({})",
+                                            zapc_syntax::OPEN_BUILTIN_PARAMS.len(),
+                                            zapc_syntax::OPEN_BUILTIN_PARAMS.join(", ")
+                                        ),
+                                        expr_span(&a.value),
+                                    );
+                                    continue;
+                                }
+                                positional - 1
+                            }
+                            Some(name) => match zapc_syntax::open_builtin_param(name) {
+                                Some(i) => i,
+                                None => {
+                                    self.error(
+                                        ErrorCode::ZAP4023,
+                                        format!(
+                                            "open() has no keyword argument '{name}' (expected {})",
+                                            zapc_syntax::OPEN_BUILTIN_PARAMS.join(", ")
+                                        ),
+                                        expr_span(&a.value),
+                                    );
+                                    continue;
+                                }
+                            },
                         };
-                        if !matches!(t, Ty::Str | Ty::Unknown) {
+                        let what = zapc_syntax::OPEN_BUILTIN_PARAMS[index];
+                        if bound[index] {
                             self.error(
-                                ErrorCode::ZAP4024,
-                                format!("open() {what} must be a str, found {}", t.display()),
+                                ErrorCode::ZAP4023,
+                                format!("open() got multiple values for argument '{what}'"),
                                 expr_span(&a.value),
                             );
                         }
-                        // `path` and `mode` are positional-or-keyword (like
-                        // Python's open); `encoding`/`errors`/`newline` are
-                        // keyword-only. Any other name is unknown.
-                        match a.name.as_deref() {
-                            None => {
-                                if positional == 0 {
-                                    have_path = true;
-                                }
-                                positional += 1;
-                            }
-                            Some("path") => have_path = true,
-                            Some("mode") | Some("encoding") | Some("errors") | Some("newline") => {}
-                            Some(other) => {
-                                self.error(
-                                    ErrorCode::ZAP4023,
-                                    format!(
-                                        "open() has no keyword argument '{other}' \
-                                         (expected mode, encoding, errors or newline)"
-                                    ),
-                                    expr_span(&a.value),
-                                );
-                            }
+                        bound[index] = true;
+                        // `encoding` / `errors` / `newline` = None select the
+                        // default, as in CPython.
+                        if matches!(index, 3..=5)
+                            && matches!(a.value, zapc_syntax::ast::Expr::None(_))
+                        {
+                            continue;
+                        }
+                        let ok = match index {
+                            0 => matches!(t, Ty::Str | Ty::Unknown) || t.is_int(),
+                            2 => t.is_int() || matches!(t, Ty::Unknown),
+                            6 => matches!(t, Ty::Bool | Ty::Unknown),
+                            _ => matches!(t, Ty::Str | Ty::Unknown),
+                        };
+                        if !ok {
+                            let want = match index {
+                                0 => "a str path or an int file descriptor",
+                                2 => "an int",
+                                6 => "a bool",
+                                _ => "a str",
+                            };
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!("open() {what} must be {want}, found {}", t.display()),
+                                expr_span(&a.value),
+                            );
                         }
                     }
-                    if positional > 2 || !have_path {
+                    if !bound[0] {
                         self.error(
                             ErrorCode::ZAP4025,
-                            format!(
-                                "open() takes a path and at most one more positional \
-                                 argument (path[, mode]), found {positional} positional"
-                            ),
+                            "open() missing required argument 'file'".to_string(),
                             span,
                         );
                     }

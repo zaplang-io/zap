@@ -1,0 +1,88 @@
+x created: created
+x on existing: FileExistsError
+x+ read back: rw
+x+ readable=True writable=True
+xb size=2
+r: ok
+rt: ok
+tr: ok
+rb: ok
+br: ok
+r+: ok
++r: ok
+r+b: ok
+rb+: ok
+b+r: ok
+r+t: ok
+rt+: ok
+w: ok
+wt: ok
+wb: ok
+w+: ok
+w+b: ok
+wb+: ok
+a: ok
+ab: ok
+a+: ok
+a+b: ok
+at+: ok
+x: ok
+xt: ok
+xb: ok
+x+: ok
+xb+: ok
+: ValueError: open: invalid mode: ''
+rw: ValueError: open: must have exactly one of create/read/write/append mode
+ra: ValueError: open: must have exactly one of create/read/write/append mode
+wx: ValueError: open: must have exactly one of create/read/write/append mode
+rr: ValueError: open: invalid mode: 'rr'
+r++: ValueError: open: invalid mode: 'r++'
+bb: ValueError: open: invalid mode: 'bb'
+rbb: ValueError: open: invalid mode: 'rbb'
+rbt: ValueError: open: can't have text and binary mode at once
+tb: ValueError: open: can't have text and binary mode at once
+b: ValueError: open: must have exactly one of create/read/write/append mode
++: ValueError: open: must have exactly one of create/read/write/append mode
+U: ValueError: open: invalid mode: 'U'
+rU: ValueError: open: invalid mode: 'rU'
+r : ValueError: open: invalid mode: 'r '
+q: ValueError: open: invalid mode: 'q'
+R: ValueError: open: invalid mode: 'R'
+io.open default: io-data
+io.open keyword path: io
+io r: ok
+io rb: ok
+io rt: ok
+io r+b: ok
+io w: ok
+io wb: ok
+io a: ok
+io ab+: ok
+io x: ok
+io x: FileExistsError
+io xb: FileExistsError
+io rw: ValueError: io.open: must have exactly one of create/read/write/append mode
+io bt: ValueError: io.open: can't have text and binary mode at once
+io : ValueError: io.open: invalid mode: ''
+io z: ValueError: io.open: invalid mode: 'z'
+mode=: kw
+file=: 2
+path=: kw
+positional encoding: kw
+positional newline: kw
+encoding=: kw
+None defaults: kw
+line buffering: kw
+sized buffering: kw
+unbuffered binary: 2
+after buffered write: lb
+unbuffered text: open: can't have unbuffered text I/O
+closefd with name: open: Cannot use closefd=False with file name
+fd read: descriptor
+fd name is the number: True
+still open: b'desc'
+owned fd read: ript
+owned fd: closed by close_
+negative fd: negative file descriptor
+bad fd: OSError
+done

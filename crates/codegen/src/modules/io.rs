@@ -38,12 +38,28 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_io_writer_write", &[p.into(), p.into()], Some(i.into()));
     cg.declare_rt("zap_io_writer_flush", &[p.into()], None);
     cg.declare_rt("zap_io_writer_close", &[p.into()], None);
+    // #1800: Writer.closed() / closed-writer `with` check -> i64 0/1.
+    cg.declare_rt("zap_io_writer_closed", &[p.into()], Some(i.into()));
+    // #1807: fs.open_reader's owning reader + LineReader close_ / closed().
+    cg.declare_rt("zap_io_reader_open", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_io_reader_close_", &[p.into()], None);
+    cg.declare_rt("zap_io_reader_closed", &[p.into()], Some(i.into()));
     // Unified file object (#1791 #1796 #1798 #1794). `open()` builds a prelude
     // `File` over the handle `zap_io_file_open` returns; the flat `_file_*` ops
     // back the File methods. The handle is an opaque `bytes` pointer.
+    // #1793: (path, fd, mode, buffering, encoding, errors, newline, closefd).
     cg.declare_rt(
         "zap_io_file_open",
-        &[p.into(), p.into(), p.into(), p.into(), p.into()],
+        &[
+            p.into(),
+            i.into(),
+            p.into(),
+            i.into(),
+            p.into(),
+            p.into(),
+            p.into(),
+            i.into(),
+        ],
         Some(p.into()),
     );
     // #2434: wrap an mkstemp fd in a file handle for the temp-file constructors.
@@ -76,4 +92,14 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_io_file_closed", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_io_file_fileno", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_io_file_isatty", &[p.into()], Some(i.into()));
+    // #1792: truncate + capability queries; #1800: the `with` entry check.
+    cg.declare_rt(
+        "zap_io_file_truncate",
+        &[p.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_io_file_seekable", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_io_file_readable", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_io_file_writable", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_io_file_check_enter", &[p.into()], None);
 }

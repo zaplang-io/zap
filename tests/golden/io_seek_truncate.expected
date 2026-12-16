@@ -1,0 +1,71 @@
+SEEK_SET=0
+SEEK_CUR=1
+SEEK_END=2
+DEFAULT_BUFFER_SIZE=8192
+seek constants agree with os
+tell after write=11
+seek set 0=0
+read back: hello world
+seek set 6=6
+from 6: world
+seek cur -5=6
+cur back: wo
+seek end 0=11
+seek end -3=8
+end tail: rld
+tell after 1 char=1
+first: h
+after cur+2: l
+tell after mid write=4
+r+ result: abXYef
+seek past end=5
+gap length=6
+gap byte 2=0
+gap byte 5=90
+truncate shorter=4
+position unchanged=0
+size after shorter=4
+truncate longer=8
+size after longer=8
+truncate at position=3
+tell after truncate()=3
+size after truncate()=3
+truncate None=3
+truncate negative: OSError
+contents: 012
+truncate read-only: UnsupportedOperation
+binary truncate=3
+binary tell=6
+binary read len=3
+negative seek: negative seek position -1
+bad whence: invalid whence (3, should be 0, 1 or 2)
+negative whence: ValueError
+before start: OSError
+r: seekable=True readable=True writable=False
+w: seekable=True readable=False writable=True
+a+: seekable=True readable=True writable=True
+rb+: seekable=True readable=True writable=True
+seekable on closed: ValueError
+readable on closed: ValueError
+writable on closed: ValueError
+truncate on closed: ValueError
+seek on closed: ValueError
+a+ starts at end=4
+a+ read: base
+a+ after write: base+tail
+pipe seekable=False
+seek pipe: OSError
+tell pipe: OSError
+io.seek end=8
+io.tell=8
+io.seek default whence=4
+io.read: data
+io.truncate=3
+raw size=3
+io.seek keyword=1
+io.seek pipe: OSError
+temp seek=0
+temp truncate=4
+temp read: temp
+temp seekable=True readable=True writable=True
+done

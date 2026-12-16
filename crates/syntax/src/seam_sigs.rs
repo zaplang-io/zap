@@ -1065,7 +1065,13 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // ---- io (ticket #97): raw fd I/O ----
+    // #1793: `mode` is optional (defaults to "r", padded in the lowering).
     ("io", "open", &["path", "mode"]),
+    // #1792: raw-descriptor positioning (the io spelling of os.lseek /
+    // os.ftruncate). `whence` is optional (io.SEEK_SET, padded in the lowering).
+    ("io", "seek", &["fd", "offset", "whence"]),
+    ("io", "tell", &["fd"]),
+    ("io", "truncate", &["fd", "size"]),
     ("io", "read", &["fd", "n"]),
     ("io", "write", &["fd", "data"]),
     ("io", "close_fd", &["fd"]),

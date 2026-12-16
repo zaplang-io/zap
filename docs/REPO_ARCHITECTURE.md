@@ -191,6 +191,17 @@ validates length-prefixed strings before passing them to native APIs and
 snapshots OS error details into the exception object. The ordinary catch
 binding remains a message string and its OS attributes read the traced
 exception fields.
+It also owns the process-wide I/O policy (epic #1790):
+`zap_io_process_init`, called from the `main` prologue's `zap_signal_init`,
+ignores SIGPIPE (children get the default back through spawn attributes or a
+reset before exec) and registers the exit-time flush of stdout, stderr and
+the `io.writer` queue. Plain `print` lowers to the codegen `Print`
+instruction followed by a throwing `zap_print_check`, so a stdout write
+failure surfaces as an exception at the `print`.
+[`pipe_write.inc.c`](../crates/codegen/src/runtime/pipe_write.inc.c) holds the
+shared guarded writes and the stdout-before-raw-write ordering helper. File
+and owned-reader handles use their own pointer-free type descriptors so the
+collector never moves them and their fd-releasing finalizers stay valid.
 
 `hex` and its `crypto` aliases share type checking and lowering in the two
 `modules/hex.rs` facets. [`runtime/hex.inc.c`](../crates/codegen/src/runtime/hex.inc.c)
