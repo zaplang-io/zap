@@ -1224,7 +1224,7 @@ positional and option members together in an exclusive-group synopsis.
 When a parser inherits another parser's arguments, each parser owns its
 automatic help. Use
 `print_help(file=sys.stderr)` or `print_usage(file=sys.stderr)` to direct
-output to stderr. The old flat `argparse` functions are a compatibility
+output to stderr; any `TextWriter` (a `File`, a `StringIO`) works too. The old flat `argparse` functions are a compatibility
 surface. [ArgumentParser parity decisions](../decisions/stdlib/1907-argparse-parity.md)
 
 ### Process arguments (`sys.argv`, #1893)

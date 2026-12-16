@@ -6843,7 +6843,7 @@ struct ArgumentParser:
 
     # Print `format_usage()` to stdout (#1713 G19 companion; mirrors CPython's
     # `print_usage`). No trailing synopsis state is changed.
-    def print_usage(self, Optional[bytes] file=None):
+    def print_usage(self, Optional[TextWriter] file=None):
         self._print_text(self.format_usage(), file)
 
     # The configured version string for the `version` action (#1713 G19), or \"\".
@@ -6854,14 +6854,19 @@ struct ArgumentParser:
         return \"\"
 
     # Print `format_help()` to stdout.
-    def print_help(self, Optional[bytes] file=None):
+    def print_help(self, Optional[TextWriter] file=None):
         self._print_text(self.format_help(), file)
 
-    def _print_text(self, str text, Optional[bytes] file):
-        if file.is_some():
-            sys.write(file.unwrap(), text + \"\\n\")
-        else:
-            print(text)
+    # `file` is any TextWriter (#1811): sys.stdout() / sys.stderr(), a File, a
+    # StringIO, ... (CPython accepts any file object). `match`, not
+    # `is_some()`, so the payload keeps its interface type in the prelude.
+    def _print_text(self, str text, Optional[TextWriter] file):
+        match file:
+            case Optional.Some(w):
+                w.write(text + \"\\n\")
+                w.flush()
+            case _:
+                print(text)
 
 # The backing constructor for `argparse.ArgumentParser(prog, description)` (its
 # lowering emits a call to this; see crates/ir/src/lower/modules/argparse.rs).

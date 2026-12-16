@@ -144,9 +144,9 @@ action, which creates a `--no-` counterpart for each long option spelling.
 `argparse.SUPPRESS` hides an argument when used as `help`, and leaves an
 absent destination unset when used as `default`.
 `ArgumentParser(usage=)` and `set_usage(text)` override the synopsis and
-support `%(prog)s`. `print_help(file=)` and `print_usage(file=)` accept the
-existing `sys` writer streams and default to stdout. An open `File` can
-write the result of `format_help()` or `format_usage()`. An argument
+support `%(prog)s`. `print_help(file=)` and `print_usage(file=)` accept any
+`TextWriter` (#1811: `sys.stdout()` / `sys.stderr()`, an open `File`, a
+`StringIO`, …) and default to stdout. An argument
 declared with `deprecated=True` warns on stderr when supplied.
 
 ## Parser configuration and inheritance (#1914)
