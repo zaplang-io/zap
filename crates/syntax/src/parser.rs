@@ -8210,6 +8210,21 @@ fn references_prelude(module: &Module) -> (bool, bool, bool) {
         // module or the struct directly. Over-injection for an `io.read`-only
         // program is harmless — the unused struct emits no code.
         "\"Writer\"",
+        // The stream objects (#1805, #1811, #1809): `sys.stdin()` returns a
+        // `LineReader` and `sys.stdout()` / `sys.stderr()` a `StdStream`, so a
+        // program that imports only `sys` still needs the prelude; likewise the
+        // `io.StringIO` / `io.BytesIO` objects and the stream interfaces when
+        // named directly.
+        "\"stdin\"",
+        "\"stdout\"",
+        "\"stderr\"",
+        "\"StdStream\"",
+        "\"StringIO\"",
+        "\"BytesIO\"",
+        "\"TextWriter\"",
+        "\"TextReader\"",
+        "\"BinaryWriter\"",
+        "\"BinaryReader\"",
         // The `zlib.compressobj()` / `zlib.decompressobj()` streaming objects
         // (#2104) return the prelude `Compress` / `Decompress` structs, built by
         // the `__zlib_compressobj` / `__zlib_decompressobj` factories. Injected

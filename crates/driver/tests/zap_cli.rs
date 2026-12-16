@@ -536,6 +536,49 @@ fn io_epic_1790_surface_lowers_without_llvm() {
     }
 }
 
+#[test]
+fn sys_stream_objects_lower_when_only_sys_is_imported() {
+    // #1805 / #1811: sys.stdin() / stdout() / stderr() return prelude objects,
+    // so a program importing only `sys` must still get the prelude injected
+    // (it reported "unknown variable 'sys'" before the needles were added).
+    let dir = scratch("sys_only_streams");
+    for (name, body) in [
+        ("write", "    sys.write(sys.stdout(), \"x\")\n"),
+        ("flush", "    sys.flush(sys.stderr())\n"),
+        ("method", "    print(sys.stdout().fileno())\n"),
+        (
+            "stdin",
+            "    for line in sys.stdin():\n        print(line)\n",
+        ),
+        ("attr", "    sys.write(sys.stderr, \"x\")\n"),
+        (
+            "nonmain",
+            "    helper()\n\ndef helper():\n    sys.write(sys.stdout(), \"y\")\n",
+        ),
+    ] {
+        let source = dir.join(format!("{name}.zap"));
+        std::fs::write(&source, format!("import sys\n\ndef main():\n{body}")).unwrap();
+        let out = zap().arg("ir").arg(&source).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let source = dir.join("stringio.zap");
+    std::fs::write(
+        &source,
+        "import io\n\ndef main():\n    auto s = io.StringIO()\n    print(\"x\", file=s)\n",
+    )
+    .unwrap();
+    let out = zap().arg("ir").arg(&source).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 // --- LLVM-only: the real compile/run path. ---
 
 #[cfg(feature = "codegen")]
