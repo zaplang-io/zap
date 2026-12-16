@@ -51,3 +51,12 @@ value is one token and cannot satisfy a larger fixed arity. Numeric literals
 beginning with a minus sign are values unless a negative-number option is
 declared. An otherwise unrecognized token containing a space can be used as
 a positional value.
+
+## Help and version actions (#1911)
+
+Automatic help and explicit `action="help"` use normal option matching,
+including abbreviations and short clusters. Help and version end parsing as
+soon as the action fires, including inside a subcommand. The result exposes
+`help_requested()` or `version_requested()`. The version value supports
+`%(prog)s` interpolation. The application decides what to print and when
+to exit.

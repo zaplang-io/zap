@@ -4993,6 +4993,8 @@ struct ArgumentParser:
     # argument expansion; `_exit_on_error` is accepted for parity and is inert
     # because the parser never exits.
     bool _add_help = True
+    bool _help_short_enabled = True
+    bool _help_long_enabled = True
     bool _allow_abbrev = True
     str _prefix_chars = \"-\"
     str _formatter = \"default\"
@@ -5139,10 +5141,17 @@ struct ArgumentParser:
             return \"-\"
         return self._prefix_chars[:1]
 
+    def _help_spellings(self) -> list[str]:
+        list[str] names = []
+        if self._add_help:
+            auto lead = self._help_prefix()
+            if self._help_short_enabled:
+                names.append(lead + \"h\")
+            if self._help_long_enabled:
+                names.append(lead + lead + \"help\")
+        return names
+
     def _check_option_conflict(self, str spelling):
-        auto lead = self._help_prefix()
-        if self._add_help and (spelling == lead + \"h\" or spelling == lead + lead + \"help\"):
-            raise ValueError(\"conflicting option string: \" + spelling)
         if self._find_opt(spelling) >= 0:
             raise ValueError(\"conflicting option string: \" + spelling)
 
@@ -5266,8 +5275,8 @@ struct ArgumentParser:
         Namespace ns = Namespace()
         self._fill_defaults(ns)
         list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, False, False)
-        if len(extras) > 0:
+        self._parse_into(ns, argv, 0, extras, False)
+        if len(extras) > 0 and not ns._help and not ns._version:
             raise \"unrecognized arguments: \" + extras[0]
         return ns
 
@@ -5277,7 +5286,7 @@ struct ArgumentParser:
         Namespace ns = Namespace()
         self._fill_defaults(ns)
         list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, True, False)
+        self._parse_into(ns, argv, 0, extras, False)
         return (ns, extras)
 
     # Parse `argv` with positionals and optionals freely interleaved (#1713 G18;
@@ -5286,8 +5295,8 @@ struct ArgumentParser:
         Namespace ns = Namespace()
         self._fill_defaults(ns)
         list[str] extras = []
-        self._parse_into(ns, argv, 0, extras, False, True)
-        if len(extras) > 0:
+        self._parse_into(ns, argv, 0, extras, True)
+        if len(extras) > 0 and not ns._help and not ns._version:
             raise \"unrecognized arguments: \" + extras[0]
         return ns
 
@@ -5360,8 +5369,8 @@ struct ArgumentParser:
             auto oi = cur._find_opt(pending_opt)
             # A hidden option (#1702/#1716) parses normally but offers no choice
             # suggestions, exactly like option-name completion.
-            if oi >= 0 and not cur._opts[oi].hidden:
-                for c in cur._opts[oi].choices:
+            if oi >= 0 and not cur._option_at(oi).hidden:
+                for c in cur._option_at(oi).choices:
                     if c.startswith(prefix):
                         cands.append(c)
             ctx.candidates = cands
@@ -5378,18 +5387,16 @@ struct ArgumentParser:
                 auto oi = cur._resolve_option(nm)
                 # Hidden options (#1716) get no choice suggestions, whether
                 # resolved by exact spelling or a unique abbreviation.
-                if oi >= 0 and not cur._opts[oi].hidden:
-                    for c in cur._opts[oi].choices:
+                if oi >= 0 and not cur._option_at(oi).hidden:
+                    for c in cur._option_at(oi).choices:
                         if c.startswith(vp):
                             cands.append(c)
                 ctx.candidates = cands
                 return ctx
             ctx.kind = \"option\"
-            if cur._add_help:
-                if \"-h\".startswith(prefix):
-                    cands.append(\"-h\")
-                if \"--help\".startswith(prefix):
-                    cands.append(\"--help\")
+            for spelling in cur._help_spellings():
+                if spelling.startswith(prefix):
+                    cands.append(spelling)
             for a in cur._opts:
                 if not a.hidden:
                     if a.name.startswith(prefix):
@@ -5480,7 +5487,18 @@ struct ArgumentParser:
             if a.name == name or a.alias == name:
                 return i
             i = i + 1
+        if name in self._help_spellings():
+            return len(self._opts)
         return -1
+
+    def _option_at(self, int64 index) -> Argument:
+        if index < len(self._opts):
+            return self._opts[index]
+        auto names = self._help_spellings()
+        auto alias = \"\"
+        if len(names) > 1:
+            alias = names[1]
+        return Argument(name=names[0], alias=alias, dest=\"help\", metavar=\"\", optional=True, is_flag=False, store_val=False, kind=\"str\", default_raw=\"\", required=False, has_choices=False, choices=[], help=\"show this help message and exit\", hidden=False, mx_group=-1, group_title=\"\", action=\"help\", nargs=\"\", const_val=\"\", version=\"\", is_list=False, order=-1, has_default=False)
 
     # Exact option spellings win over abbreviations and short clusters.
     def _resolve_option(self, str name) -> int64:
@@ -5501,6 +5519,11 @@ struct ArgumentParser:
                         return -2
                     found = i
             i = i + 1
+        for spelling in self._help_spellings():
+            if spelling.startswith(name):
+                if found >= 0:
+                    return -2
+                found = len(self._opts)
         # A short match alone is a cluster, so leave its suffix attached to
         # the short option for the cluster scanner.
         if not double_prefix and found == self._find_opt(name[:2]):
@@ -5537,7 +5560,7 @@ struct ArgumentParser:
             if suffix.startswith(\"=\"):
                 part.value = suffix[1:]
                 part.attached = True
-            elif suffix != \"\" and not self._is_zero_arity(self._opts[index]):
+            elif suffix != \"\" and not self._is_zero_arity(self._option_at(index)):
                 part.value = suffix
                 part.attached = True
             parts.append(part)
@@ -5551,7 +5574,7 @@ struct ArgumentParser:
         for part in self._option_parts(words[i]):
             if part.index < 0:
                 return (i + 1, \"\", True)
-            Argument a = self._opts[part.index]
+            Argument a = self._option_at(part.index)
             if part.attached:
                 if self._is_zero_arity(a) or __argparse_min_arity(a.nargs) > 1:
                     return (i + 1, \"\", True)
@@ -5630,7 +5653,10 @@ struct ArgumentParser:
             ns._version = True
             # Make the version text readable as the destination's value so a
             # caller can `print(ns.get(...))` (no auto-print/exit, #1713 G19).
-            ns._vals[a.dest] = a.version
+            ns._vals[a.dest] = __argparse_interp(a.version, a.default_raw, self.prog)
+        elif a.action == \"help\":
+            ns._help = True
+            return
         ns._present[a.dest] = True
 
     # Validate and store one value (#1713 G2/G8/G10): list actions accumulate,
@@ -5704,22 +5730,22 @@ struct ArgumentParser:
             return i + 1
 
     # Parse and completion share the same decomposition of an option token.
-    def _consume_opt(self, Namespace ns, list[str] argv, int64 i, list[int64] mx_seen, list[str] extras, bool known) -> int64:
+    def _consume_opt(self, Namespace ns, list[str] argv, int64 i, list[int64] mx_seen, list[str] extras) -> int64:
         for part in self._option_parts(argv[i]):
             auto name = part.spelling
             if part.index == -2:
                 raise \"ambiguous option: \" + name
             if part.index < 0:
-                if known:
-                    extras.append(name)
-                    return i + 1
-                raise \"unrecognized arguments: \" + name
-            Argument a = self._opts[part.index]
+                extras.append(name)
+                return i + 1
+            Argument a = self._option_at(part.index)
             self._mx_mark(a, name, mx_seen)
             if self._is_zero_arity(a):
                 if part.attached:
                     raise \"argument \" + name + \": ignored explicit argument \" + repr(part.value)
                 self._bind_zero(ns, a)
+                if ns._help or ns._version:
+                    return i + 1
             elif part.attached:
                 if __argparse_min_arity(a.nargs) > 1:
                     raise __argparse_arity_error(a.nargs, name)
@@ -5735,7 +5761,7 @@ struct ArgumentParser:
     # kept for API symmetry (the token-by-token walk already interleaves
     # positionals and optionals). Runs the required checks at the end unless help
     # or the version action fired.
-    def _parse_into(self, Namespace ns, list[str] argv, int64 start, list[str] extras, bool known, bool intermixed):
+    def _parse_into(self, Namespace ns, list[str] argv, int64 start, list[str] extras, bool intermixed):
         list[int64] mx_seen = []
         for r in self._mx_required:
             mx_seen.append(-1)
@@ -5743,18 +5769,15 @@ struct ArgumentParser:
         auto i = start
         auto n = len(argv)
         auto end_of_opts = False
-        while i < n:
+        while i < n and not ns._help and not ns._version:
             auto tok = argv[i]
-            if not end_of_opts and self._add_help and (tok == \"-h\" or tok == \"--help\"):
-                ns._help = True
-                i = i + 1
-            elif not end_of_opts and tok == \"--\":
+            if not end_of_opts and tok == \"--\":
                 # End-of-options sentinel (#1507): consume it and treat every
                 # remaining token as a literal positional, like Python argparse.
                 end_of_opts = True
                 i = i + 1
             elif not end_of_opts and self._looks_option(tok):
-                i = self._consume_opt(ns, argv, i, mx_seen, extras, known)
+                i = self._consume_opt(ns, argv, i, mx_seen, extras)
             else:
                 if self._has_sub and pos_i >= len(self._pos):
                     auto si = self._find_sub(tok)
@@ -5764,15 +5787,12 @@ struct ArgumentParser:
                     ns._present[self._sub_dest] = True
                     ArgumentParser child = self._sub_parsers[si]
                     child._fill_defaults(ns)
-                    child._parse_into(ns, argv, i + 1, extras, known, intermixed)
+                    child._parse_into(ns, argv, i + 1, extras, intermixed)
                     i = n
                 else:
                     if pos_i >= len(self._pos):
-                        if known:
-                            extras.append(tok)
-                            i = i + 1
-                        else:
-                            raise \"unrecognized arguments: \" + tok
+                        extras.append(tok)
+                        i = i + 1
                     else:
                         Argument a = self._pos[pos_i]
                         auto next_i = self._take_positional(ns, argv, i, a, end_of_opts)
@@ -5822,8 +5842,9 @@ struct ArgumentParser:
         if self.prog != \"\":
             u = u + \" \" + self.prog
         # The implicit -h is omitted when `add_help=False` (#1713 G14).
-        if self._add_help:
-            u = u + \" [-h]\"
+        auto implicit_help = self._help_spellings()
+        if len(implicit_help) > 0:
+            u = u + \" [\" + implicit_help[0] + \"]\"
         # Hidden arguments (#1702) parse normally but never appear in usage.
         for a in self._opts:
             if not a.hidden:
@@ -5869,8 +5890,12 @@ struct ArgumentParser:
                 lines.append(__argparse_help_row(self._sub_dest, __argparse_subnames(self)))
         lines.append(\"\")
         lines.append(\"options:\")
-        if self._add_help:
-            lines.append(\"  -h, --help  show this help message and exit\")
+        if len(self._help_spellings()) > 0:
+            Argument help_arg = self._option_at(len(self._opts))
+            auto header = help_arg.name
+            if help_arg.alias != \"\":
+                header = header + \", \" + help_arg.alias
+            lines.append(__argparse_help_row(header, help_arg.help))
         for a in self._opts:
             if a.group_title == \"\" and not a.hidden:
                 lines.append(__argparse_help_row(__argparse_opt_display(a), __argparse_interp(a.help, a.default_raw, prog)))

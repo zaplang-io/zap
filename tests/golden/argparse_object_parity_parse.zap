@@ -117,6 +117,38 @@ def option_spellings_and_token_boundaries():
     assert q.completion_context(["-2"], "").invalid
 
 
+def terminal_actions():
+    auto p = argparse.ArgumentParser(prog="p")
+    p.add_argument("-v", action="store_true")
+    p.add_argument("--n", type="int", required=True)
+    p.add_argument("-V", "--version", action="version", version="%(prog)s 1.0")
+    p.add_argument("--usage", action="help")
+    for argv in [["-h", "--bogus"], ["-h", "--n", "bad"], ["-vh"], ["--he"], ["--usage"], ["--bogus", "--help"]]:
+        assert p.parse_args(argv).help_requested()
+    assert p.parse_args(["-vhv"]).get_flag("v")
+    auto versioned = p.parse_args(["--version", "--bogus"])
+    assert versioned.version_requested()
+    assert versioned.get("version") == "p 1.0"
+    assert not p.parse_args(["-Vh"]).help_requested()
+    auto known = p.parse_known_args(["--he", "--bogus"])
+    assert known[0].help_requested()
+    assert len(known[1]) == 0
+    for argv in [["--help=x"], ["--n", "bad", "--help"]]:
+        auto caught = False
+        try:
+            p.parse_args(argv)
+        except Exception:
+            caught = True
+        assert caught
+    auto child = p.add_subparsers().add_parser("go")
+    child.add_argument("item")
+    assert p.parse_args(["go", "-h", "--bad"]).help_requested()
+    auto prefixed = argparse.ArgumentParser(prog="q")
+    prefixed.set_prefix_chars("+")
+    assert prefixed.parse_args(["++he"]).help_requested()
+    assert not prefixed.completion_context(["+h"], "").invalid
+
+
 def main():
     known_args()
     print("---")
@@ -134,3 +166,4 @@ def main():
     print("---")
     intermixed()
     option_spellings_and_token_boundaries()
+    terminal_actions()
