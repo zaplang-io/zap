@@ -399,8 +399,18 @@ pub enum Ty {
     /// reverse-boundary trampoline for a Zap `def`, or the raw symbol for an
     /// `extern` fn. A Zap fn value / lambda / closure can NEVER flow into a `cfn`.
     CFn(Box<FnSig>),
-    /// A user-defined type (struct/enum), treated opaquely for now.
-    Named(String),
+    /// A user-defined type (struct/enum) and, for a generic struct/enum
+    /// instance, its type arguments (#2476): `Box[int64]` is
+    /// `Named("Box", [Int64])`. A non-generic type, a bare generic name, an
+    /// erased generic receiver (`self` inside the type's own methods) and the
+    /// other compiler-known nominal types carry no arguments. Empty arguments
+    /// (or an `Unknown` argument) are a wildcard in [`assignable`], so an
+    /// argument-less spelling stays compatible with every instance, while two
+    /// instances with different concrete arguments are distinct types. The
+    /// arguments are front-end typing only: [`Ty::to_ast_type`] still bridges the
+    /// bare name, so monomorphization is unchanged (ADR
+    /// `decisions/lang/2476-generic-instance-type-arguments.md`).
+    Named(String, Vec<Ty>),
     /// A **generic interface instantiated at value positions** (#1428):
     /// `SomeIface[Arg, ...]` as a parameter / return / typed-binding type,
     /// carrying the interface name and its concrete type arguments. A bare
@@ -674,7 +684,21 @@ impl Ty {
                     format!("cfn[({ps}) -> {}]", sig.ret.display())
                 }
             }
-            Ty::Named(n) => n.clone(),
+            // An internal synchronization type displays as its source spelling
+            // (`$SyncMutex` → `sync.Mutex`, #2478).
+            Ty::Named(n, args) => {
+                let base = zapc_syntax::seam::sync_source_name(n)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| n.clone());
+                // A generic struct/enum instance prints its arguments
+                // (`Box[int64]`, #2476).
+                if args.is_empty() {
+                    base
+                } else {
+                    let inner = args.iter().map(Ty::display).collect::<Vec<_>>().join(", ");
+                    format!("{base}[{inner}]")
+                }
+            }
             // A generic interface instantiation prints `Iface[A, B]` (#1428),
             // the spelling a diagnostic names so a conformance failure points at
             // the exact instantiation that was expected.
@@ -785,8 +809,12 @@ impl Ty {
             // intended fail-closed `ZAP6001`. Returning `None` leaves the
             // generic argument `Unknown`, so it is rejected cleanly — exactly as
             // before the #1167 backfill (#1190).
-            Ty::Named(n) if n.starts_with('$') => return None,
-            Ty::Named(n) => named(n, vec![]),
+            // The prelude-internal sync handle types (#2478) are real prelude
+            // structs under an unspellable `$Sync*` name; they bridge by that
+            // name exactly as the old spellable `SyncMutex` did.
+            Ty::Named(n, _) if n.starts_with("$Sync") => named(n, vec![]),
+            Ty::Named(n, _) if n.starts_with('$') => return None,
+            Ty::Named(n, _) => named(n, vec![]),
             // A generic interface instantiation bridges back to the AST
             // annotation `Iface[A, ...]` (#1428). IR `resolve_ty` erases an
             // interface annotation to its fat-pointer `Ty::Struct(fat_sid)`
@@ -1067,6 +1095,8 @@ fn optional_payload_assignable(a: &Ty, b: &Ty) -> bool {
         | (Ty::OSet(x), Ty::OSet(y))
         | (Ty::VarTuple(x), Ty::VarTuple(y))
         | (Ty::AtomicArray(x), Ty::AtomicArray(y))
+        | (Ty::Chan(x), Ty::Chan(y))
+        | (Ty::ContextVar(x), Ty::ContextVar(y))
         | (Ty::Optional(x), Ty::Optional(y)) => optional_payload_assignable(x, y),
         (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => {
             optional_payload_assignable(ak, bk) && optional_payload_assignable(av, bv)
@@ -1078,8 +1108,25 @@ fn optional_payload_assignable(a: &Ty, b: &Ty) -> bool {
                     .zip(ys)
                     .all(|(x, y)| optional_payload_assignable(x, y))
         }
+        (Ty::Named(a, xs), Ty::Named(b, ys)) => a == b && generic_args_compatible(xs, ys),
         _ => false,
     }
+}
+
+/// Are two generic struct/enum instances' type arguments compatible (#2476)?
+/// Instances are INVARIANT in their arguments, exactly like an `Optional`
+/// payload: `Box[int32]` is not a `Box[int64]`. An argument-less side (a bare
+/// generic name, an erased receiver, a compiler-known nominal type) and an
+/// `Unknown` argument are wildcards, and an untyped numeric-literal leaf adopts
+/// its concrete counterpart (`optional_payload_assignable`).
+pub fn generic_args_compatible(xs: &[Ty], ys: &[Ty]) -> bool {
+    xs.is_empty()
+        || ys.is_empty()
+        || (xs.len() == ys.len()
+            && xs
+                .iter()
+                .zip(ys)
+                .all(|(x, y)| optional_payload_assignable(x, y)))
 }
 
 /// Whether two `cptr[...]` pointee types are compatible across the C FFI
@@ -1239,6 +1286,12 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         (Ty::OSet(a), Ty::OSet(b)) => assignable(a, b),
         (Ty::VarTuple(a), Ty::VarTuple(b)) => assignable(a, b),
         (Ty::AtomicArray(a), Ty::AtomicArray(b)) => assignable(a, b),
+        // A channel / context variable is invariant in its payload, with the
+        // usual `Unknown` wildcard (#2476: `ContextVar[Unknown]` from an
+        // erased generic builds a `ContextVar[Cell[T]]` field).
+        (Ty::Chan(a), Ty::Chan(b)) | (Ty::ContextVar(a), Ty::ContextVar(b)) => {
+            optional_payload_assignable(a, b)
+        }
         // `Optional[U]` is assignable to `Optional[T]` iff the payloads are
         // identical — a reject-on-mismatch rule, NOT a widening (#1452; locked by
         // the #1379/#1407 ADRs, which the IR `check_optional_payload` enforces on
@@ -1302,6 +1355,11 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         // reaching a `(CPtr, CPtr)` arm here means the pointees are not equal.)
         (Ty::CStr, Ty::CPtr(_)) | (Ty::CPtr(_), Ty::CStr) | (Ty::CStr, Ty::CStr) => true,
         (Ty::CPtr(a), Ty::CPtr(b)) => cptr_pointee_compatible(a, b),
+        // Two instances of one generic struct/enum (#2476): the `from == to`
+        // fast path admitted identical arguments; differing ones are compatible
+        // only through a wildcard (no arguments, an `Unknown` argument) or an
+        // untyped literal leaf. `Box[int64]` and `Box[str]` are distinct.
+        (Ty::Named(a, xs), Ty::Named(b, ys)) if a == b => generic_args_compatible(xs, ys),
         _ => false,
     }
 }
@@ -2437,7 +2495,7 @@ mod tests {
         assert_eq!(primitive_name(&Ty::Bytes), Some("bytes"));
         // Collections, user types, and un-inferable types are not primitives.
         assert_eq!(primitive_name(&Ty::List(Box::new(Ty::Int64))), None);
-        assert_eq!(primitive_name(&Ty::Named("Point".into())), None);
+        assert_eq!(primitive_name(&Ty::Named("Point".into(), vec![])), None);
         assert_eq!(primitive_name(&Ty::Unknown), None);
         assert_eq!(primitive_name(&Ty::Unit), None);
     }

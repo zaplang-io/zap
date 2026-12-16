@@ -62,14 +62,14 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // their trailing newline) via the D-0048 iterator protocol.
         "open_reader" => {
             expect_argc(checker, "fs", method, args, 1, span);
-            Ty::Named("LineReader".to_string())
+            Ty::Named("LineReader".to_string(), vec![])
         }
         // Directory traversal (#1032, D-0224).
         // fs.scandir(path) -> list[DirEntry]: one directory level, each entry a
         // prelude `DirEntry` (name + is_dir/is_file) typed from readdir d_type.
         "scandir" => {
             expect_argc(checker, "fs", method, args, 1, span);
-            Ty::List(Box::new(Ty::Named("DirEntry".to_string())))
+            Ty::List(Box::new(Ty::Named("DirEntry".to_string(), vec![])))
         }
         // fs.walk(root) -> list[(dirpath, dirs, files)]: os.walk-shaped, top-down,
         // `for (dirpath, dirs, files) in fs.walk(root)`. dirs/files are the
@@ -193,7 +193,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 &[Ty::Str, Ty::Str, Ty::Str],
                 span,
             );
-            Ty::Named("TemporaryDirectory".to_string())
+            Ty::Named("TemporaryDirectory".to_string(), vec![])
         }
         // fs.which(cmd, mode=os.F_OK|os.X_OK, path="") -> ?str (#2034): the full
         // path of the first executable named `cmd`, or None when not found
@@ -218,7 +218,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // the prelude `DiskUsage` value struct, built from one statvfs snapshot.
         "disk_usage" => {
             expect_argc(checker, "fs", method, args, 1, span);
-            Ty::Named("DiskUsage".to_string())
+            Ty::Named("DiskUsage".to_string(), vec![])
         }
         // Tempfile (#979, D-0239).
         // fs.mkstemp([prefix, suffix, dir]) -> (fd, path): create a uniquely-named
@@ -256,13 +256,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // the D-0242 str `write` for back-compat.
         "temp_file" => {
             expect_argc_range(checker, "fs", method, args, 0, 5, span);
-            Ty::Named("TempFile".to_string())
+            Ty::Named("TempFile".to_string(), vec![])
         }
         // fs.temporary_file([binary]) -> File (#2434, CPython tempfile.Temporary-
         // File): an UNNAMED auto-deleted temp file (binary read+write by default).
         "temporary_file" => {
             expect_argc_range(checker, "fs", method, args, 0, 1, span);
-            Ty::Named("File".to_string())
+            Ty::Named("File".to_string(), vec![])
         }
         // pathlib internal helpers (#2030). _purepath_norm(s) is the
         // PurePosixPath lexical normalization (collapse separators, drop '.',
@@ -297,11 +297,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // syscall (#1781); the optional bool selects stat vs lstat.
         "stat" => {
             expect_typed_args(checker, "fs", method, args, 1, &[Ty::Str, Ty::Bool], span);
-            Ty::Named("Stat".to_string())
+            Ty::Named("Stat".to_string(), vec![])
         }
         "lstat" => {
             expect_typed_args(checker, "fs", method, args, 1, &[Ty::Str], span);
-            Ty::Named("Stat".to_string())
+            Ty::Named("Stat".to_string(), vec![])
         }
         "mtime" => {
             expect_argc(checker, "fs", method, args, 1, span);

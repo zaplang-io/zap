@@ -245,7 +245,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     expect_int(checker, "zlib", "compressobj", what, a);
                 }
             }
-            Some(Ty::Named("Compress".to_string()))
+            Some(Ty::Named("Compress".to_string(), vec![]))
         }
         // zlib.decompressobj(wbits?, zdict?) -> Decompress.
         "decompressobj" => {
@@ -265,7 +265,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             if let Some(z) = args.get(1) {
                 expect_data(checker, "zlib", "decompressobj", z);
             }
-            Some(Ty::Named("Decompress".to_string()))
+            Some(Ty::Named("Decompress".to_string(), vec![]))
         }
         // --- internal streaming seam helpers (positional; prelude-only) --------
         // Each takes the opaque handle (`bytes`) as the first argument.

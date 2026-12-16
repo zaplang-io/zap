@@ -6070,7 +6070,7 @@ impl Mono<'_> {
             }
             if variant == "getHandlerByName"
                 && matches!(self.types.type_at(span), Some(SemaTy::Optional(inner))
-                    if matches!(inner.as_ref(), SemaTy::Named(name) if name == "$logging_handler"))
+                    if matches!(inner.as_ref(), SemaTy::Named(name, _) if name == "$logging_handler"))
             {
                 let handler = self.named("$logging_handler", Vec::new());
                 self.request("Optional", &[handler]);

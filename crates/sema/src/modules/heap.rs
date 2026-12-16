@@ -45,7 +45,7 @@ pub(crate) fn is_orderable(t: &Ty) -> bool {
                 | Ty::Bytes
                 | Ty::Char
                 | Ty::Bool
-                | Ty::Named(_)
+                | Ty::Named(_, _)
                 | Ty::Unknown
         )
 }

@@ -380,7 +380,7 @@ fn list_of_user_struct() {
     let pts = &poly.fields()[0];
     let list_ti = r.type_info(&pts.decl_ty).unwrap();
     match &list_ti.shape {
-        TypeShape::List { elem } => assert_eq!(*elem, Ty::Named("Point".into())),
+        TypeShape::List { elem } => assert_eq!(*elem, Ty::Named("Point".into(), vec![])),
         other => panic!("expected list, got {other:?}"),
     }
     // The element type is itself introspectable as the nominal struct.

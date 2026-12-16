@@ -64,6 +64,9 @@ mod coerce;
 /// Collection-key hash/eq machinery lives in lower/keys.rs (#1134).
 mod keys;
 
+// Built-in `set` mutation and set-algebra methods (#2480).
+mod sets;
+
 /// Value → repr / display rendering lives in lower/repr.rs (#1134).
 mod repr;
 
@@ -17357,9 +17360,16 @@ impl<'a> FnLower<'a> {
                 });
                 Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
-            other => Err(err(format!(
-                "set has no method '{other}' (supported: add, reserve)"
-            ))),
+            other => match self.lower_set_method_2480(recv, elem, other, args)? {
+                Some(r) => Ok(r),
+                None => Err(err(format!(
+                    "set has no method '{other}' (supported: add, reserve, remove, \
+                     discard, pop, clear, copy, update, union, intersection, \
+                     difference, symmetric_difference, intersection_update, \
+                     difference_update, symmetric_difference_update, issubset, \
+                     issuperset, isdisjoint)"
+                ))),
+            },
         }
     }
 
@@ -24634,6 +24644,8 @@ pub fn null_reference_error_message(
     // `of '{owner}'` / `on '{owner}'` is appended only when the owner is known;
     // the field'd sites drop their whole clause if even the field is unknown
     // (defensive — codegen supplies the field for those sites).
+    // An internal synchronization type names its source spelling (#2478).
+    let owner = owner.map(|o| zapc_syntax::seam::sync_source_name(o).unwrap_or(o));
     let owner_of = |prep: &str| match owner {
         Some(o) => format!(" {prep} '{o}'"),
         None => String::new(),

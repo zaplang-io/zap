@@ -325,8 +325,8 @@ impl TypeRegistry {
             Ty::Optional(e) => TypeShape::Optional {
                 elem: (**e).clone(),
             },
-            Ty::Named(n) if n == "Optional" => TypeShape::Optional { elem: Ty::Unknown },
-            Ty::Named(n) if !n.starts_with('$') => {
+            Ty::Named(n, _) if n == "Optional" => TypeShape::Optional { elem: Ty::Unknown },
+            Ty::Named(n, _) if !n.starts_with('$') => {
                 return self.named(n, span);
             }
             other => {
@@ -378,7 +378,7 @@ impl TypeRegistry {
                         },
                     });
                 }
-                let bare = Ty::Named(name.clone());
+                let bare = Ty::Named(name.clone(), vec![]);
                 if args.is_empty() {
                     if let Some(prim) = primitive_name(&ty_of_type(t)) {
                         return Ok(TypeInfo {
@@ -455,7 +455,7 @@ fn ty_of_type(t: &Type) -> Ty {
                 // its name so the registry can resolve it (or fail cleanly).
                 let prim = ty_of_decl(t);
                 if matches!(prim, Ty::Unknown) {
-                    Ty::Named(name.clone())
+                    Ty::Named(name.clone(), vec![])
                 } else {
                     prim
                 }

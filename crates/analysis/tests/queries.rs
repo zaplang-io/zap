@@ -148,7 +148,7 @@ fn self_receiver_is_a_param_of_the_struct_type() {
     let s = a.symbol_at(self_use).expect("self symbol");
     assert_eq!(s.name, "self");
     assert_eq!(s.kind, SymbolKind::Param);
-    assert_eq!(s.ty, Ty::Named("Point".to_string()));
+    assert_eq!(s.ty, Ty::Named("Point".to_string(), vec![]));
 }
 
 // --- enums ------------------------------------------------------------------

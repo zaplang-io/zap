@@ -213,14 +213,28 @@ fn local_binding_mismatch_still_rejected() {
 }
 
 #[test]
-fn generic_struct_param_field_is_fail_closed() {
-    // A type-parameter-typed field resolves to `Unknown` (the `Ty` model carries
-    // no type arguments), so a mismatch through it is NOT falsely rejected — the
-    // conservative pre-#1337 behavior is preserved for generics.
-    assert_clean(
+fn generic_struct_instance_field_reads_its_type_argument() {
+    // Since #2476 a generic struct instance carries its type arguments, so a
+    // type-parameter-typed field of `Box[int64]` reads as `int64` and a
+    // mismatch through it is rejected at check time.
+    assert_errs(
         "struct Box[T]:\n\
         \x20   T item\n\
         def g(Box[int64] b):\n\
+        \x20   str s = b.item\n\
+        \x20   print(s)\n",
+        "ZAP4001",
+    );
+}
+
+#[test]
+fn generic_struct_param_field_is_fail_closed_without_type_arguments() {
+    // A bare (argument-less) generic receiver still reads a parameter-typed
+    // field as `Unknown`: no false rejection without type arguments.
+    assert_clean(
+        "struct Box[T]:\n\
+        \x20   T item\n\
+        def g(Box b):\n\
         \x20   str s = b.item\n\
         \x20   print(s)\n",
     );

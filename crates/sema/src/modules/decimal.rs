@@ -26,7 +26,7 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 
 /// The prelude `Decimal` reference struct type.
 fn decimal_ty() -> Ty {
-    Ty::Named("Decimal".to_string())
+    Ty::Named("Decimal".to_string(), vec![])
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
@@ -91,7 +91,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     }
     let message = match (method, &ty) {
         ("Decimal", Ty::Str) => return Some(decimal_ty()),
-        ("Decimal", Ty::Named(name)) if name == "Decimal" => return Some(decimal_ty()),
+        ("Decimal", Ty::Named(name, _)) if name == "Decimal" => return Some(decimal_ty()),
         ("from_float", Ty::Float32 | Ty::Float64 | Ty::UntypedFloat) => return Some(decimal_ty()),
         ("Decimal", Ty::Float32 | Ty::Float64 | Ty::UntypedFloat) =>
             "decimal.Decimal() refuses a float argument: use a str for exact input or decimal.from_float(x) for the explicit float conversion".to_string(),

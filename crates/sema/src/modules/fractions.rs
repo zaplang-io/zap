@@ -18,7 +18,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "from_float" | "from_decimal" => (1, 1),
         _ => return None,
     };
-    let result = Ty::Named("Fraction".to_string());
+    let result = Ty::Named("Fraction".to_string(), vec![]);
     if !(min..=max).contains(&args.len()) {
         let arity = if min == 0 {
             "up to two arguments"

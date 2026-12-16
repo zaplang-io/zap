@@ -4787,6 +4787,13 @@ typedef struct {
     void *hashfn; /* struct elements only (KEY_FN): the type's __hash__/__eq__ */
     void *eqfn;
     uint8_t elem_ptr; /* elements are GC pointers (str/struct) */
+    /* Tombstoned slots (#2480: `remove`/`discard`/`pop` delete). Counted with
+     * `len` against the load factor so a probe always meets an EMPTY slot; a
+     * rehash drops every tombstone. */
+    int64_t tombs;
+    /* `pop()` scan start (#2480), so repeated pops do not rescan the drained
+     * prefix of the table (amortized O(1), like CPython's set finger). */
+    int64_t finger;
 } ZapSet;
 
 static inline uint8_t *zap_s_tags(const ZapSet *s) { return (uint8_t *)s->buf; }
@@ -4805,6 +4812,8 @@ void *zap_set_new(void) {
     s->buf = NULL;
     s->hashfn = NULL;
     s->eqfn = NULL;
+    s->tombs = 0;
+    s->finger = 0;
     return s;
 }
 
@@ -4823,7 +4832,7 @@ static void zap_set_resize_to(ZapSet *s, int64_t ncap) {
         uint64_t *ohashes = zap_s_hashes(s);
         for (int64_t i = 0; i < s->cap; i++) {
             if (otags[i] < 2) {
-                continue; /* empty or tomb (set has no delete today, but be safe) */
+                continue; /* empty or tomb: a rehash drops tombstones (#2480) */
             }
             uint64_t h = ohashes[i];
             int64_t j = (int64_t)(h & (uint64_t)(ncap - 1));
@@ -4837,10 +4846,22 @@ static void zap_set_resize_to(ZapSet *s, int64_t ncap) {
     }
     s->buf = nbuf;
     s->cap = ncap;
+    s->tombs = 0;
+    s->finger = 0;
 }
 
+/* Grow when live members alone pass the load factor; otherwise (the table is
+ * full of tombstones from deletes, #2480) rehash in place at the same capacity,
+ * which reclaims every tombstone. */
 static void zap_set_resize(ZapSet *s) {
-    int64_t ncap = s->cap < 8 ? 8 : s->cap * 2;
+    int64_t ncap;
+    if (s->cap < 8) {
+        ncap = 8;
+    } else if ((s->len + 1) * 4 >= s->cap * 3 / 2) {
+        ncap = s->cap * 2;
+    } else {
+        ncap = s->cap;
+    }
     zap_set_resize_to(s, ncap);
 }
 
@@ -4856,14 +4877,22 @@ void zap_set_reserve(void *sp, int64_t n) {
 
 static void zap_set_add(void *sp, int64_t key, int keykind) {
     ZapSet *s = (ZapSet *)sp;
-    if (s->cap == 0 || (s->len + 1) * 4 >= s->cap * 3) { /* load factor 0.75 */
+    /* load factor 0.75, counting tombstones so a probe always terminates */
+    if (s->cap == 0 || (s->len + s->tombs + 1) * 4 >= s->cap * 3) {
         zap_set_resize(s);
     }
     uint64_t h = zap_key_hash(key, keykind, s->hashfn);
     uint8_t t = zap_tag(h);
     int64_t j = (int64_t)(h & (uint64_t)(s->cap - 1));
     uint8_t *tags = zap_s_tags(s);
+    /* A member is only ever stored once, so a tombstone met on the probe is
+     * NOT reused: the probe must still reach EMPTY to rule out a duplicate. The
+     * first tombstone is remembered and filled when the member is new. */
+    int64_t tomb = -1;
     while (tags[j] != ZAP_TAG_EMPTY) {
+        if (tags[j] == ZAP_TAG_TOMB && tomb < 0) {
+            tomb = j;
+        }
         if (tags[j] == t) {
             if (keykind == KEY_I64) {
                 if (zap_s_keys(s)[j] == key) {
@@ -4876,6 +4905,10 @@ static void zap_set_add(void *sp, int64_t key, int keykind) {
             tags = zap_s_tags(s); /* a KEY_FN __eq__ may have moved the buffer */
         }
         j = (j + 1) & (s->cap - 1);
+    }
+    if (tomb >= 0) {
+        j = tomb;
+        s->tombs--;
     }
     zap_s_tags(s)[j] = t;
     zap_s_keys(s)[j] = key;
@@ -4951,6 +4984,144 @@ void zap_set_add_f64(void *s, double v) {
 }
 int64_t zap_set_contains_f64(void *s, double v) {
     return zap_set_contains(s, ZAP_SET_F64_MEM(v), KEY_I64);
+}
+
+/* --- set mutation (#2480): discard / remove / pop / clear / copy ------------
+ * Python's set mutation surface. A deleted member's slot is tombstoned
+ * (ZAP_TAG_TOMB) so later members on the same probe chain stay reachable; the
+ * tombstone counts against the load factor (`tombs`) and is reclaimed by the next
+ * rehash. The member word is cleared so the collector does not pin it. The
+ * set-algebra methods (`union`, `difference_update`, ...) are composed in the
+ * lowering from these primitives plus `add`/`contains`/`items`, so no runtime
+ * routine holds a fresh GC object across a user `__hash__`/`__eq__` callback. */
+
+/* Remove `key` if present; 1 when it was a member, else 0. */
+static int64_t zap_set_discard(void *sp, int64_t key, int keykind) {
+    ZapSet *s = (ZapSet *)sp;
+    if (s->cap == 0 || s->len == 0) {
+        return 0;
+    }
+    uint64_t h = zap_key_hash(key, keykind, s->hashfn);
+    uint8_t t = zap_tag(h);
+    int64_t j = (int64_t)(h & (uint64_t)(s->cap - 1));
+    uint8_t *tags = zap_s_tags(s);
+    while (tags[j] != ZAP_TAG_EMPTY) {
+        if (tags[j] == t) {
+            int hit;
+            if (keykind == KEY_I64) {
+                hit = zap_s_keys(s)[j] == key;
+            } else {
+                hit = zap_s_hashes(s)[j] == h &&
+                      zap_key_eq(zap_s_keys(s)[j], key, keykind, s->eqfn);
+            }
+            if (hit) {
+                zap_s_tags(s)[j] = ZAP_TAG_TOMB;
+                zap_s_keys(s)[j] = 0;
+                s->len--;
+                s->tombs++;
+                return 1;
+            }
+            tags = zap_s_tags(s); /* a KEY_FN __eq__ may have moved the buffer */
+        }
+        j = (j + 1) & (s->cap - 1);
+    }
+    return 0;
+}
+
+int64_t zap_set_discard_i64(void *s, int64_t v) { return zap_set_discard(s, v, KEY_I64); }
+int64_t zap_set_discard_str(void *s, void *v) {
+    return zap_set_discard(s, (int64_t)(intptr_t)v, KEY_STR);
+}
+int64_t zap_set_discard_fn(void *sp, void *v, void *hashfn, void *eqfn) {
+    ZapSet *s = (ZapSet *)sp;
+    s->hashfn = hashfn;
+    s->eqfn = eqfn;
+    return zap_set_discard(sp, (int64_t)(intptr_t)v, KEY_FN);
+}
+int64_t zap_set_discard_f64(void *s, double v) {
+    return zap_set_discard(s, ZAP_SET_F64_MEM(v), KEY_I64);
+}
+
+/* `remove(x)`: like discard, but a missing member raises a catchable
+ * `KeyError` whose message is `repr(x)` (CPython's `KeyError: 5`). */
+void zap_set_remove_i64(void *s, int64_t v) {
+    if (!zap_set_discard(s, v, KEY_I64)) {
+        zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_dict_key_repr(v, ZAP_KREPR_INT));
+    }
+}
+void zap_set_remove_str(void *s, void *v) {
+    if (!zap_set_discard(s, (int64_t)(intptr_t)v, KEY_STR)) {
+        zap_panic_typed(ZAP_EXC_KEY_ERROR,
+                        zap_dict_key_repr((int64_t)(intptr_t)v, ZAP_KREPR_STR));
+    }
+}
+void zap_set_remove_fn(void *sp, void *v, void *hashfn, void *eqfn) {
+    if (!zap_set_discard_fn(sp, v, hashfn, eqfn)) {
+        zap_panic_typed(ZAP_EXC_KEY_ERROR,
+                        zap_dict_key_repr((int64_t)(intptr_t)v, ZAP_KREPR_GENERIC));
+    }
+}
+void zap_set_remove_f64(void *s, double v) {
+    int64_t w = ZAP_SET_F64_MEM(v);
+    if (!zap_set_discard(s, w, KEY_I64)) {
+        zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_dict_key_repr(w, ZAP_KREPR_F64));
+    }
+}
+
+/* `pop()`: remove and return an arbitrary member; an empty set raises a
+ * catchable `KeyError('pop from an empty set')`. The scan resumes at `finger`. */
+static int64_t zap_set_pop_word(void *sp) {
+    ZapSet *s = (ZapSet *)sp;
+    if (s->len == 0) {
+        const char *m = "'pop from an empty set'";
+        zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    uint8_t *tags = zap_s_tags(s);
+    int64_t j = s->finger & (s->cap - 1);
+    while (tags[j] < 2) {
+        j = (j + 1) & (s->cap - 1);
+    }
+    int64_t w = zap_s_keys(s)[j];
+    tags[j] = ZAP_TAG_TOMB;
+    zap_s_keys(s)[j] = 0;
+    s->len--;
+    s->tombs++;
+    s->finger = (j + 1) & (s->cap - 1);
+    return w;
+}
+int64_t zap_set_pop_i64(void *s) { return zap_set_pop_word(s); }
+void *zap_set_pop_ptr(void *s) { return (void *)(intptr_t)zap_set_pop_word(s); }
+double zap_set_pop_f64(void *s) { return zap_f64_from_bits(zap_set_pop_word(s)); }
+
+/* `clear()`: drop every member (the table is released, like CPython). */
+void zap_set_clear(void *sp) {
+    ZapSet *s = (ZapSet *)sp;
+    s->len = 0;
+    s->cap = 0;
+    s->buf = NULL;
+    s->tombs = 0;
+    s->finger = 0;
+}
+
+/* `copy()`: a new set with the same members (shallow). The cached hashes are
+ * copied with the table, so no `__hash__` runs and no callback can collect. */
+void *zap_set_copy(void *sp) {
+    ZapSet *s = (ZapSet *)sp;
+    ZapSet *r = (ZapSet *)zap_set_new();
+    s = (ZapSet *)sp;
+    r->hashfn = s->hashfn;
+    r->eqfn = s->eqfn;
+    r->elem_ptr = s->elem_ptr;
+    if (s->len > 0) {
+        zap_set_resize_to(r, s->cap);
+        s = (ZapSet *)sp;
+        /* Same capacity, slot for slot, tombstones included: every member keeps
+         * its probe position, so its chain from the home slot is unchanged. */
+        memcpy(r->buf, s->buf, (size_t)zap_s_bytes(s->cap));
+        r->len = s->len;
+        r->tombs = s->tombs;
+    }
+    return r;
 }
 
 /* Snapshot the live elements into a fresh list (element words copied verbatim),

@@ -66,7 +66,11 @@ fn shadowing_program(ty: &str) -> String {
 #[test]
 fn shadowing_any_prelude_type_leaves_no_dangling_prelude_function() {
     let prelude_fns = prelude_fn_names();
-    let mut types: Vec<&String> = prelude_type_names().iter().collect();
+    // An internal `$Name` (#2478) is unspellable, so no user type can shadow it.
+    let mut types: Vec<&String> = prelude_type_names()
+        .iter()
+        .filter(|n| !n.starts_with('$'))
+        .collect();
     types.sort();
     assert!(types.len() > 20, "prelude type set looks empty: {types:?}");
     let mut failures = Vec::new();

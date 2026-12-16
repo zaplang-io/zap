@@ -76,7 +76,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             } else {
                 expect_strbytes(checker, "parse", &args[0]);
             }
-            Some(Ty::Named("XmlElement".to_string()))
+            Some(Ty::Named("XmlElement".to_string(), vec![]))
         }
         // xml.dumps(e: XmlElement) -> str (deterministic serialization).
         "dumps" => {
@@ -88,7 +88,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 );
             } else {
                 let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Named("XmlElement".to_string())) {
+                if !assignable(&t, &Ty::Named("XmlElement".to_string(), vec![])) {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!("xml.dumps() expects an XmlElement, found {}", t.display()),
@@ -116,7 +116,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     );
                 }
             }
-            Some(Ty::Named("XmlElement".to_string()))
+            Some(Ty::Named("XmlElement".to_string(), vec![]))
         }
         // Internal tokenizer-cursor primitive: xml._lex_new(s) -> bytes (handle).
         "_lex_new" => {

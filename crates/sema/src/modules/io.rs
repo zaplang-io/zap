@@ -67,7 +67,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `io.readline` surface is unchanged.
         "lines" => {
             expect_argc(checker, "io", method, args, 1, span);
-            Ty::Named("LineReader".to_string())
+            Ty::Named("LineReader".to_string(), vec![])
         }
         // Buffered writer / file-object (#1071, D-0240) — the write twin of the
         // #969 reader. `writer(fd)` wraps an open, writable fd in the prelude
@@ -77,7 +77,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // io.writer(fd) -> Writer
         "writer" => {
             expect_argc(checker, "io", method, args, 1, span);
-            Ty::Named("Writer".to_string())
+            Ty::Named("Writer".to_string(), vec![])
         }
         // --- Flat runtime entry points (used by the prelude `Writer`) --------
         // io._writer_write(handle, data) -> int64 (bytes written)

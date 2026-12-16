@@ -566,7 +566,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             } else {
                 expect_data(checker, method, &args[0]);
             }
-            Some(Ty::Named("KeyInfo".to_string()))
+            Some(Ty::Named("KeyInfo".to_string(), vec![]))
         }
         // crypto.rsa_public_key_pem(n_bytes, e_bytes) -> bytes (#643): build a
         // validated SPKI PEM public key from the RSA JWK integer components.

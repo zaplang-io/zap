@@ -371,7 +371,7 @@ impl Checker {
                 let owns_scoped = info
                     .fields
                     .iter()
-                    .any(|f| matches!(&f.ty, Ty::Named(n) if self.scoped_types.contains(n)));
+                    .any(|f| matches!(&f.ty, Ty::Named(n, _) if self.scoped_types.contains(n)));
                 if owns_scoped {
                     added.push(name.clone());
                 }

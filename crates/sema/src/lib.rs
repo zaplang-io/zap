@@ -143,10 +143,16 @@ fn subst_type(t: &Type, subst: &HashMap<&str, &Type>) -> Type {
 /// is the `Ty`-level counterpart of [`subst_type`] (which works on AST `Type`s).
 fn subst_ty(ty: &Ty, subst: &HashMap<&str, &Ty>) -> Ty {
     match ty {
-        Ty::Named(name) => subst
+        Ty::Named(name, args) if args.is_empty() => subst
             .get(name.as_str())
             .map(|t| (*t).clone())
             .unwrap_or(ty.clone()),
+        // A generic struct / enum instance substitutes inside its type
+        // arguments (#2476): `Node[T]` with `T := int64` is `Node[int64]`.
+        Ty::Named(name, args) => Ty::Named(
+            name.clone(),
+            args.iter().map(|a| subst_ty(a, subst)).collect(),
+        ),
         Ty::List(e) => Ty::List(Box::new(subst_ty(e, subst))),
         Ty::Set(e) => Ty::Set(Box::new(subst_ty(e, subst))),
         Ty::Heap(e) => Ty::Heap(Box::new(subst_ty(e, subst))),
@@ -184,7 +190,10 @@ fn subst_ty(ty: &Ty, subst: &HashMap<&str, &Ty>) -> Ty {
 /// Does `ty` mention one of the type parameters `generics` as a bare name?
 fn ty_mentions_tyvar(ty: &Ty, generics: &[String]) -> bool {
     match ty {
-        Ty::Named(n) => generics.iter().any(|g| g == n),
+        Ty::Named(n, args) => {
+            (args.is_empty() && generics.iter().any(|g| g == n))
+                || args.iter().any(|a| ty_mentions_tyvar(a, generics))
+        }
         Ty::List(e)
         | Ty::Set(e)
         | Ty::Heap(e)
@@ -251,7 +260,7 @@ fn collect_tyvar_pairs_inner(
     match (pty, aty) {
         // A bare type parameter binds to the whole argument type (which may itself
         // be a `Type[..]` value, as in `opt[T](T kind)` receiving `int64`).
-        (Ty::Named(g), _) if generics.iter().any(|x| x == g) => {
+        (Ty::Named(g, _), _) if generics.iter().any(|x| x == g) => {
             out.push((g.clone(), aty.clone(), from_type_value));
         }
         // A `Type[T]` parameter binds `T` to the represented type of a type-value
@@ -615,6 +624,17 @@ struct TyBound {
     args: Vec<Ty>,
 }
 
+/// The un-erased surface of a generic struct or enum (#2476): its type
+/// parameter names and its field / method signatures with those parameters
+/// kept as `Ty::Named(param)` type variables, ready for substitution by an
+/// instance's type arguments.
+#[derive(Clone, Debug, Default)]
+struct GenericTypeSurface {
+    params: Vec<String>,
+    fields: HashMap<String, Ty>,
+    methods: HashMap<String, FnSig>,
+}
+
 /// A generic function's or method's call-site surface (#1545/#1622/#1623): its
 /// type-parameter names and its *un-erased* parameter and return types (type
 /// parameters preserved as `Ty::Named(param)`), used to bind each type parameter
@@ -664,6 +684,18 @@ struct Checker {
     generic_enums: HashSet<String>,
     /// Registered structs, keyed by type name (operator overloading, D-0047).
     structs: HashMap<String, StructInfo>,
+    /// Type-parameter names of every generic struct and enum, keyed by type
+    /// name (#2476). Filled in the first (name-registration) pass so an
+    /// annotation `Box[int64]` resolves to `Ty::Named("Box", [Int64])` wherever
+    /// it appears, even before `Box` itself is collected.
+    generic_type_params: HashMap<String, Vec<String>>,
+    /// The un-erased surface of each generic struct / enum (#2476): field and
+    /// method signatures with the type's own parameters kept as
+    /// `Ty::Named(param)` type variables (`resolve_type_scoped`), so a use site
+    /// on an instance `Box[int64]` substitutes `T := int64` into a field read or
+    /// a method call. The erased `StructInfo` / `EnumInfo` stay the source of
+    /// truth for everything else.
+    generic_type_surface: HashMap<String, GenericTypeSurface>,
     /// Registered structural interfaces, keyed by name (D-0016). A struct is
     /// assignable to an interface type iff it structurally conforms.
     interfaces: HashMap<String, InterfaceInfo>,
@@ -1813,11 +1845,11 @@ fn non_c_abi_field_reason(ty: &Ty, repr_c_names: &HashSet<&str>) -> Option<Strin
         // C layout — the nested struct's bytes sit at the member's offset — is
         // correct. It stays a collector leaf (a `@repr(c)` aggregate holds no GC
         // references, so an inline `@repr(c)` member adds none). Allowed.
-        Ty::Named(n) if repr_c_names.contains(n.as_str()) => None,
+        Ty::Named(n, _) if repr_c_names.contains(n.as_str()) => None,
         // Any other named type (a non-`@repr(c)` struct, an enum, an interface) is
         // not a C-ABI field: a non-`@repr(c)` struct has an unspecified Zap layout
         // (D-0051) that must not be embedded in a C aggregate.
-        Ty::Named(n) => Some(format!(
+        Ty::Named(n, _) => Some(format!(
             "`{n}` is not a C-ABI type (only fixed-width ints, `float32`/`float64`, \
              `bool`, `char`, the `c_*` aliases, `cptr[T]`/`cstr`, and a nested \
              `@repr(c)` struct are allowed)"
@@ -1890,10 +1922,10 @@ fn non_c_abi_extern_reason(ty: &Ty, repr_c_names: &HashSet<&str>, is_ret: bool) 
         // INTEGER/SSE, AAPCS HFA/GPR/indirect) and emits the coerced register /
         // `byval` / `sret` form. Passing it by pointer (`cptr[T]`) is of course
         // still fine. Allowed.
-        Ty::Named(n) if repr_c_names.contains(n.as_str()) => None,
+        Ty::Named(n, _) if repr_c_names.contains(n.as_str()) => None,
         // Any other named type — a non-`@repr(c)` struct, an enum, an interface —
         // has an unspecified Zap layout (D-0051) and cannot cross the boundary.
-        Ty::Named(n) => Some(format!(
+        Ty::Named(n, _) => Some(format!(
             "`{n}` is not a C-ABI type; cross the boundary with a `cptr[T]`/`cstr` \
              (only fixed-width ints, `float32`/`float64`, `bool`, `char`, the \
              `c_*` aliases, `cptr[T]`/`cstr`/`cvoid`, and `@repr(c)` by pointer \
@@ -2334,6 +2366,8 @@ impl Checker {
             enums: HashMap::new(),
             generic_enums: HashSet::new(),
             structs: HashMap::new(),
+            generic_type_params: HashMap::new(),
+            generic_type_surface: HashMap::new(),
             interfaces: HashMap::new(),
             aliases: HashMap::new(),
             cyclic_aliases: HashSet::new(),
@@ -2718,7 +2752,7 @@ impl Checker {
             return self.name_is_shareable(name);
         }
         match resolved {
-            Ty::Named(n) => self.name_is_shareable(n),
+            Ty::Named(n, _) => self.name_is_shareable(n),
             _ => false,
         }
     }
@@ -2849,9 +2883,21 @@ impl Checker {
             match item {
                 Item::Struct(s) => {
                     self.user_types.insert(s.name.clone());
+                    if !s.generics.is_empty() {
+                        self.generic_type_params.insert(
+                            s.name.clone(),
+                            s.generics.iter().map(|g| g.name.clone()).collect(),
+                        );
+                    }
                 }
                 Item::Enum(e) => {
                     self.user_types.insert(e.name.clone());
+                    if !e.generics.is_empty() {
+                        self.generic_type_params.insert(
+                            e.name.clone(),
+                            e.generics.iter().map(|g| g.name.clone()).collect(),
+                        );
+                    }
                 }
                 Item::Interface(i) => {
                     self.user_types.insert(i.name.clone());
@@ -2940,6 +2986,13 @@ impl Checker {
                     }
                     if !e.generics.is_empty() {
                         self.generic_enums.insert(e.name.clone());
+                        let surface = self.generic_surface_of(
+                            &e.name,
+                            &e.generics,
+                            std::iter::empty(),
+                            &e.methods,
+                        );
+                        self.generic_type_surface.insert(e.name.clone(), surface);
                     }
                     self.enums.insert(
                         e.name.clone(),
@@ -2961,6 +3014,15 @@ impl Checker {
                     }
                     let info = self.struct_info_of(s);
                     self.structs.insert(s.name.clone(), info);
+                    if !s.generics.is_empty() {
+                        let surface = self.generic_surface_of(
+                            &s.name,
+                            &s.generics,
+                            s.fields.iter().map(|f| (f.name.as_str(), &f.ty)),
+                            &s.methods,
+                        );
+                        self.generic_type_surface.insert(s.name.clone(), surface);
+                    }
                     // Record a `@shareable` assertion (#664, D-0113) for the
                     // sharing lint and reflection. A trusted, unverified claim.
                     if s.decorators.iter().any(|d| d.name == SHAREABLE_MARKER) {
@@ -3046,7 +3108,7 @@ impl Checker {
             }
         }
         for name in to_inject {
-            let named = Ty::Named(name.clone());
+            let named = Ty::Named(name.clone(), vec![]);
             if let Some(info) = self.structs.get_mut(&name) {
                 info.methods.insert(
                     "__eq__".into(),
@@ -3119,9 +3181,9 @@ impl Checker {
                         | Ty::Float32
                         | Ty::UntypedInt
                         | Ty::UntypedFloat
-                ) || matches!(e.as_ref(), Ty::Named(n) if self.enums.get(n).is_some_and(|en| !en.is_sum))
+                ) || matches!(e.as_ref(), Ty::Named(n, _) if self.enums.get(n).is_some_and(|en| !en.is_sum))
             }
-            Ty::Named(n) => {
+            Ty::Named(n, _) => {
                 if let Some(e) = self.enums.get(n) {
                     // Tier-1 enums hash as their backing int; tier-3 (sum) enums
                     // are a value aggregate deferred to #809.
@@ -3321,15 +3383,21 @@ impl Checker {
             )
         };
         let eq_sig = FnSig {
-            params: vec![param(Ty::Named("Equatable".into())), param(Ty::Unknown)],
+            params: vec![
+                param(Ty::Named("Equatable".into(), vec![])),
+                param(Ty::Unknown),
+            ],
             ret: Ty::Bool,
         };
         let hash_sig = FnSig {
-            params: vec![param(Ty::Named("Hashable".into()))],
+            params: vec![param(Ty::Named("Hashable".into(), vec![]))],
             ret: Ty::Int64,
         };
         let cmp_sig = FnSig {
-            params: vec![param(Ty::Named("Comparable".into())), param(Ty::Unknown)],
+            params: vec![
+                param(Ty::Named("Comparable".into(), vec![])),
+                param(Ty::Unknown),
+            ],
             ret: Ty::Int64,
         };
         for (name, info) in [
@@ -3368,8 +3436,8 @@ impl Checker {
             methods: vec![(
                 "__iter__".to_string(),
                 FnSig {
-                    params: vec![param(Ty::Named("Iterable".to_string()))],
-                    ret: Ty::Named("Iterator".to_string()),
+                    params: vec![param(Ty::Named("Iterable".to_string(), vec![]))],
+                    ret: Ty::Named("Iterator".to_string(), vec![]),
                 },
             )],
             supertypes: Vec::new(),
@@ -3380,8 +3448,8 @@ impl Checker {
             methods: vec![(
                 "__next__".to_string(),
                 FnSig {
-                    params: vec![param(Ty::Named("Iterator".to_string()))],
-                    ret: Ty::Tuple(vec![Ty::Named("T".to_string()), Ty::Bool]),
+                    params: vec![param(Ty::Named("Iterator".to_string(), vec![]))],
+                    ret: Ty::Tuple(vec![Ty::Named("T".to_string(), vec![]), Ty::Bool]),
                 },
             )],
             supertypes: Vec::new(),
@@ -3449,7 +3517,7 @@ impl Checker {
             .iter()
             .map(|p| {
                 let ty = if p.name == "self" {
-                    Ty::Named(iname.to_string())
+                    Ty::Named(iname.to_string(), vec![])
                 } else {
                     p.ty.as_ref()
                         .map(|t| self.resolve_type_scoped(t, iname, generics))
@@ -3513,7 +3581,7 @@ impl Checker {
     /// interface, and for a concrete conformer of one.
     fn is_hashable_key_iface(&self, ty: &Ty) -> bool {
         let name = match ty {
-            Ty::Named(n) | Ty::Iface(n, _) => n.as_str(),
+            Ty::Named(n, _) | Ty::Iface(n, _) => n.as_str(),
             _ => return false,
         };
         self.is_interface(name) && (name == "Hashable" || self.interface_refines(name, "Hashable"))
@@ -3548,7 +3616,7 @@ impl Checker {
     /// key / `list[Exception]` element is the same runtime object.
     fn exception_upcast(&self, from: &Ty, to: &Ty) -> bool {
         match (from, to) {
-            (Ty::Named(a), Ty::Named(b)) => {
+            (Ty::Named(a, _), Ty::Named(b, _)) => {
                 self.is_exception_name(a)
                     && self.is_exception_name(b)
                     && self.exception_is_subclass(a, b)
@@ -3624,7 +3692,7 @@ impl Checker {
             | Ty::UntypedFloat => true,
             // A tier-1 (constant) enum hashes as its backing int; a tier-3 (sum)
             // enum is a value aggregate, handled by conformance, not here.
-            Ty::Named(n) => self.enums.get(n).is_some_and(|e| !e.is_sum),
+            Ty::Named(n, _) => self.enums.get(n).is_some_and(|e| !e.is_sum),
             _ => false,
         }
     }
@@ -3671,7 +3739,7 @@ impl Checker {
             return true;
         }
         let bn = match b {
-            Ty::Named(n) => n.as_str(),
+            Ty::Named(n, _) => n.as_str(),
             Ty::Iface(n, _) => n.as_str(),
             _ => return false,
         };
@@ -3679,8 +3747,8 @@ impl Checker {
             return false;
         }
         match a {
-            Ty::Named(an) if self.is_interface(an) => self.interface_refines(an, bn),
-            Ty::Named(an) => self.conforms(an, bn).is_ok(),
+            Ty::Named(an, _) if self.is_interface(an) => self.interface_refines(an, bn),
+            Ty::Named(an, _) => self.conforms(an, bn).is_ok(),
             Ty::Iface(an, _) => self.interface_refines(an, bn),
             _ => false,
         }
@@ -3758,7 +3826,7 @@ impl Checker {
             // pointer. An interface value (also a `Ty::Named`) is deferred to the
             // unbox epic (#1727); a tier-1 enum is a scalar discriminant with no
             // dedicated descriptor yet, so it too is a documented follow-up.
-            Ty::Named(n) => {
+            Ty::Named(n, _) => {
                 if self.is_interface(n) {
                     return false;
                 }
@@ -3802,7 +3870,7 @@ impl Checker {
             // struct` and an interface value are handled by `is_identity_ty`
             // (which admits only non-value `struct`s), so only the enum case is
             // left to decide here, and a tier-1 (scalar-tag) enum stays rejected.
-            Ty::Named(n) => matches!(self.enums.get(n), Some(e) if e.is_sum),
+            Ty::Named(n, _) => matches!(self.enums.get(n), Some(e) if e.is_sum),
             _ => false,
         }
     }
@@ -3850,10 +3918,10 @@ impl Checker {
         // compatibility with code written when a handler bound only the
         // message — an exception value is usable where a `str` is expected,
         // standing for its message.
-        if let Ty::Named(a) = from {
+        if let Ty::Named(a, _) = from {
             if self.is_exception_name(a) {
                 match to {
-                    Ty::Named(b) if self.is_exception_name(b) => {
+                    Ty::Named(b, _) if self.is_exception_name(b) => {
                         return self.exception_is_subclass(a, b);
                     }
                     Ty::Str => return true,
@@ -3888,14 +3956,16 @@ impl Checker {
             // conforms likewise (#731): a tier-3 enum boxes its tagged-struct
             // pointer, a tier-1 enum boxes its scalar tag into a heap cell. All
             // boxing is emitted in lowering.
-            (Ty::Named(s), Ty::Named(i)) if self.is_interface(i) => self.conforms(s, i).is_ok(),
+            (Ty::Named(s, _), Ty::Named(i, _)) if self.is_interface(i) => {
+                self.conforms(s, i).is_ok()
+            }
             // A concrete struct/enum used where a GENERIC interface instantiation
             // `Iface[Arg]` is expected (#1428): conformance is checked against the
             // real instantiation — `conforms_with_args(s, i, args)` substitutes the
             // interface's type parameters, so a struct conforms to `Container[int64]`
             // iff it provides `Container`'s methods with `E := int64`, and a wrong
             // instantiation (`Container[str]`) is rejected.
-            (Ty::Named(s), Ty::Iface(i, args)) if self.is_interface(i) => {
+            (Ty::Named(s, _), Ty::Iface(i, args)) if self.is_interface(i) => {
                 self.conforms_with_args(s, i, args).is_ok()
             }
             // Element-wise interface coercion at collection VALUE positions
@@ -3944,7 +4014,7 @@ impl Checker {
             // hold `{1, "a", 3.0}`. Admitted only for the `Hashable`/`Equatable`/
             // `Comparable` capability interfaces, never an arbitrary user
             // interface (a scalar has no user methods to satisfy one).
-            (from, Ty::Named(i) | Ty::Iface(i, _))
+            (from, Ty::Named(i, _) | Ty::Iface(i, _))
                 if self.is_capability_iface(i) && self.primitive_satisfies_capability(from, i) =>
             {
                 true
@@ -4027,7 +4097,7 @@ impl Checker {
     /// supertype 'Equatable')".
     fn conformance_detail(&self, from: &Ty, to: &Ty) -> String {
         match (from, to) {
-            (Ty::Named(s), Ty::Named(i)) if self.is_interface(i) => {
+            (Ty::Named(s, _), Ty::Named(i, _)) if self.is_interface(i) => {
                 if let Err(reasons) = self.conforms(s, i) {
                     return format!(" ({s} does not satisfy '{i}': {})", reasons.join("; "));
                 }
@@ -4037,7 +4107,7 @@ impl Checker {
             // (`Container[str]`) alongside the per-method reasons (#1428), so a
             // rejected value-position conformance says which instantiation it
             // failed and why.
-            (Ty::Named(s), Ty::Iface(i, args)) if self.is_interface(i) => {
+            (Ty::Named(s, _), Ty::Iface(i, args)) if self.is_interface(i) => {
                 if let Err(reasons) = self.conforms_with_args(s, i, args) {
                     return format!(
                         " ({s} does not satisfy '{}': {})",
@@ -4143,7 +4213,7 @@ impl Checker {
     /// (non-)conformer that must be re-verified against a declared interface.
     fn ty_mentions_interface(&self, t: &Ty) -> bool {
         match t {
-            Ty::Named(n) => self.is_interface(n),
+            Ty::Named(n, _) => self.is_interface(n),
             // A generic interface instantiation at a value position is an
             // interface mention too (#1428), so an `Unknown`-widened literal
             // element against `list[Container[int64]]` is re-verified.
@@ -4224,7 +4294,7 @@ impl Checker {
             // instantiation's arguments flow through `coercible`/
             // `conformance_detail` so a wrong `list[Container[str]]` element is
             // rejected with the instantiation named.
-            (_, Ty::Named(iname) | Ty::Iface(iname, _)) if self.is_interface(iname) => {
+            (_, Ty::Named(iname, _) | Ty::Iface(iname, _)) if self.is_interface(iname) => {
                 let et = self.infer(el);
                 let ok = if is_key {
                     self.coercible_key(&et, elem_ty)
@@ -4432,6 +4502,167 @@ impl Checker {
         out
     }
 
+    /// Type-check the arguments of a call through an interface value or a
+    /// bounded type parameter against the interface method's signature `sig`
+    /// (#2479), exactly as the struct (#1653) and enum (#1642) method paths do:
+    /// `sig.params[0]` is `self`, so positional argument `i` is checked
+    /// `coercible` against `sig.params[i + 1]` (ZAP4021) and a keyword against
+    /// its named parameter (ZAP4022). A keyword-only parameter cannot be filled
+    /// positionally (#2469). `sig` already has the bound's type arguments
+    /// substituted (`subst_iface_sig`); any interface type variable still left
+    /// (an unbound parameter of a generic interface, an associated type or its
+    /// `T.Out` projection) is a wildcard here. Arity stays loose, like the other
+    /// receiver paths. Every argument is inferred exactly once.
+    fn check_iface_method_args(&mut self, iname: &str, sig: &FnSig, key: &str, args: &[Arg]) {
+        let mut vars: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![iname.to_string()];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(info) = self.interfaces.get(&cur) {
+                vars.extend(info.generics.iter().cloned());
+                vars.extend(info.assoc_types.iter().cloned());
+                stack.extend(info.supertypes.iter().cloned());
+            }
+        }
+        let wild = Ty::Unknown;
+        let mut subst: HashMap<&str, &Ty> = HashMap::new();
+        for v in &vars {
+            subst.insert(v.as_str(), &wild);
+        }
+        let mut sig = if subst.is_empty() {
+            sig.clone()
+        } else {
+            subst_fn_sig(sig, &subst)
+        };
+        // An associated-type projection `T.Out` of a bounded receiver.
+        for p in &mut sig.params {
+            if matches!(&p.ty, Ty::Named(n, _) if n.contains('.') && !self.user_types.contains(n)) {
+                p.ty = Ty::Unknown;
+            }
+        }
+        let mut pidx = 0usize;
+        for a in args {
+            let at = self.infer(&a.value);
+            let aspan = expr_span(&a.value);
+            if a.spread != ArgSpread::None {
+                continue;
+            }
+            match &a.name {
+                Some(n) => self.check_keyword_arg(&sig, key, n, &at, aspan),
+                None => {
+                    if !self.reject_keyword_only_positional(&sig, pidx + 1, key, aspan) {
+                        if let Some(p) = sig.params.get(pidx + 1) {
+                            if !p.variadic
+                                && !p.kwargs
+                                && !self.tyvar_satisfies_iface(&at, &p.ty)
+                                && !self.coercible(&at, &p.ty)
+                            {
+                                self.error(
+                                    ErrorCode::ZAP4021,
+                                    format!(
+                                        "argument {} to '{}' has type {}, expected {}{}",
+                                        pidx + 1,
+                                        key,
+                                        at.display(),
+                                        p.ty.display(),
+                                        self.conformance_detail(&at, &p.ty),
+                                    ),
+                                    aspan,
+                                );
+                            }
+                        }
+                    }
+                    pidx += 1;
+                }
+            }
+        }
+    }
+
+    /// A method call `recv.name(args)` whose receiver type `bt` is an interface
+    /// value (D-0016, dynamic dispatch; `Ty::Iface` carries a parametrized
+    /// interface's arguments, #1428) or a value of a bounded type parameter
+    /// `T: Iface` (I#164, static dispatch after monomorphization). Both resolve
+    /// the call against the interface's declared set *and its refined
+    /// supertypes* (D-0139/#806): the call is typed by the method's return type,
+    /// a method the interface/bound does not provide is ZAP4080, and the
+    /// arguments are type-checked against the signature (#2479). For a
+    /// parametrized bound the interface's type parameters are substituted by the
+    /// bound's arguments (#1206) so the call's result is typed precisely
+    /// (e.g. `Out := T`); for a bounded type parameter an interface method that
+    /// returns an associated type projects to `T.Out` (#1207). `None` when `bt`
+    /// is neither, so the caller continues with the other receiver paths.
+    fn try_iface_method_call(
+        &mut self,
+        bt: &Ty,
+        name: &str,
+        args: &[Arg],
+        span: Span,
+    ) -> Option<Ty> {
+        let (tn, value_args) = match bt {
+            Ty::Named(tn, _) => (tn.clone(), Vec::new()),
+            Ty::Iface(tn, a) => (tn.clone(), a.clone()),
+            _ => return None,
+        };
+        let is_iface = self.interfaces.contains_key(&tn);
+        let (iname, bound_args) = if is_iface {
+            (tn.clone(), value_args)
+        } else {
+            let b = self.tyvar_bounds.get(&tn)?;
+            (b.iface.clone(), b.args.clone())
+        };
+        let receiver = if is_iface { None } else { Some(tn.as_str()) };
+        match self.iface_method(&iname, name) {
+            Some(sig) => {
+                let key = format!("{iname}.{name}");
+                let typed = self.subst_iface_sig(&iname, &bound_args, receiver, &sig);
+                self.check_iface_method_args(&iname, &typed, &key, args);
+                Some(typed.ret)
+            }
+            None => {
+                let what = if is_iface {
+                    format!("interface '{tn}' has no method '{name}'")
+                } else {
+                    format!("type parameter '{tn}' (bound '{iname}') has no method '{name}'")
+                };
+                self.error(ErrorCode::ZAP4080, what, span);
+                for a in args {
+                    self.infer(&a.value);
+                }
+                Some(Ty::Unknown)
+            }
+        }
+    }
+
+    /// Is `at` a bounded type parameter whose bound is the interface `want` or
+    /// refines it (D-0139)? Such a value satisfies an interface-typed parameter
+    /// (`Self` of the bound's own method, #2479): after monomorphization it is
+    /// a concrete conformer.
+    fn tyvar_satisfies_iface(&self, at: &Ty, want: &Ty) -> bool {
+        let (Ty::Named(tv, _), Ty::Named(want, _)) = (at, want) else {
+            return false;
+        };
+        let Some(b) = self.tyvar_bounds.get(tv) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        let mut stack = vec![b.iface.clone()];
+        while let Some(cur) = stack.pop() {
+            if &cur == want {
+                return true;
+            }
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(info) = self.interfaces.get(&cur) {
+                stack.extend(info.supertypes.iter().cloned());
+            }
+        }
+        false
+    }
+
     /// Substitute interface `iname`'s type parameters by `args` in `sig`
     /// (#1206). Used to type a call through a parametrized-bound type parameter:
     /// the interface's declared signature carries its type variables
@@ -4460,7 +4691,7 @@ impl Checker {
             Some(recv) => info
                 .assoc_types
                 .iter()
-                .map(|a| (a.clone(), Ty::Named(format!("{recv}.{a}"))))
+                .map(|a| (a.clone(), Ty::Named(format!("{recv}.{a}"), vec![])))
                 .collect(),
             None => Vec::new(),
         };
@@ -4544,7 +4775,7 @@ impl Checker {
         // Dunders `@derive(...)` generates (D-0047) — registered so an operator
         // on a derived type resolves and is typed, unless the user hand-wrote the
         // method (then their signature wins).
-        let named = Ty::Named(s.name.clone());
+        let named = Ty::Named(s.name.clone(), vec![]);
         let unary = |ret: Ty| FnSig {
             params: vec![param(named.clone())],
             ret,
@@ -5410,7 +5641,7 @@ impl Checker {
             .iter()
             .map(|p| {
                 let ty = if p.name == "self" {
-                    Ty::Named(sname.to_string())
+                    Ty::Named(sname.to_string(), vec![])
                 } else {
                     p.ty.as_ref()
                         .map(|t| self.resolve_type_self(t, sname))
@@ -5437,10 +5668,174 @@ impl Checker {
 
     /// Like [`resolve_type`], but resolves the `Self` type name to the enclosing
     /// struct (used in dunder signatures such as `__add__(self, other: Self)`).
+    /// Build a generic struct / enum's un-erased surface (#2476): every field
+    /// and method signature resolved with the type's own parameters in scope as
+    /// `Ty::Named(param)` type variables. `self` (and `Self`) is the bare type.
+    fn generic_surface_of<'f>(
+        &self,
+        tname: &str,
+        generics: &[TypeParam],
+        fields: impl Iterator<Item = (&'f str, &'f Type)>,
+        methods: &[Function],
+    ) -> GenericTypeSurface {
+        let params: Vec<String> = generics.iter().map(|g| g.name.clone()).collect();
+        let fields = fields
+            .map(|(n, t)| (n.to_string(), self.resolve_type_scoped(t, tname, &params)))
+            .collect();
+        let mut msigs = HashMap::new();
+        for m in methods {
+            let mut sig = self.sig_of_method(m, tname);
+            for (p, decl) in sig.params.iter_mut().zip(m.params.iter()) {
+                if decl.name != "self" {
+                    if let Some(t) = &decl.ty {
+                        p.ty = self.resolve_type_scoped(t, tname, &params);
+                    }
+                }
+            }
+            if let Some(t) = &m.ret {
+                sig.ret = self.resolve_type_scoped(t, tname, &params);
+            }
+            msigs.entry(m.name.clone()).or_insert(sig);
+        }
+        GenericTypeSurface {
+            params,
+            fields,
+            methods: msigs,
+        }
+    }
+
+    /// The substitution `param := arg` for an instance `Named(tname, args)` of a
+    /// generic struct / enum (#2476), or `None` when `ty` is not such an
+    /// instance (no arguments, or not a generic user type). A missing argument
+    /// maps its parameter to `Unknown` (a wildcard).
+    fn instance_subst(&self, ty: &Ty) -> Option<(&GenericTypeSurface, Vec<(String, Ty)>)> {
+        let Ty::Named(tname, args) = ty else {
+            return None;
+        };
+        if args.is_empty() {
+            return None;
+        }
+        let surface = self.generic_type_surface.get(tname)?;
+        let pairs = surface
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.clone(), args.get(i).cloned().unwrap_or(Ty::Unknown)))
+            .collect();
+        Some((surface, pairs))
+    }
+
+    /// A store into a user struct's data field `recv.f = value` (#2476): the
+    /// value must be coercible to the field's type — for a generic struct
+    /// instance the field's type with the instance's arguments substituted
+    /// (`Box[int64]`'s `T v` takes an `int64`). `field_ty` is the target as
+    /// inferred (the field read type). Only a declared data field of a user
+    /// struct is checked; every other target keeps its existing handling.
+    fn check_struct_field_store(&mut self, target: &Expr, value: &Expr, vt: &Ty, field_ty: &Ty) {
+        let Expr::Attr { base, name, .. } = target else {
+            return;
+        };
+        // A named receiver (`b.v = ...`, `self.v = ...`) is looked up without
+        // re-inferring it; a computed receiver keeps the loose handling.
+        let Expr::Name(n, _) = base.as_ref() else {
+            return;
+        };
+        let Some(bt) = self.lookup(n) else {
+            return;
+        };
+        let Some(info) = self.struct_info(&bt) else {
+            return;
+        };
+        if !info.fields.iter().any(|f| f.name == *name) {
+            return;
+        }
+        if !self.coercible(vt, field_ty) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!(
+                    "cannot assign value of type {} to field '{}' of type {}{}",
+                    vt.display(),
+                    name,
+                    field_ty.display(),
+                    self.conformance_detail(vt, field_ty),
+                ),
+                expr_span(value),
+            );
+        }
+    }
+
+    /// Check the field arguments of an explicit-type-argument struct
+    /// construction `Box[int64](v=...)` against the instance's substituted field
+    /// types (#2476): a positional argument `i` initializes the `i`-th declared
+    /// field, a keyword its named field. A mismatch is ZAP4021 at the argument.
+    /// Arity and unknown keywords stay with the existing constructor checks.
+    fn check_instance_ctor_args(&mut self, ty: &Ty, sname: &str, args: &[Arg], arg_tys: &[Ty]) {
+        let Some(field_names) = self
+            .structs
+            .get(sname)
+            .map(|i| i.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>())
+        else {
+            return;
+        };
+        let mut pidx = 0usize;
+        for (a, at) in args.iter().zip(arg_tys) {
+            if a.spread != ArgSpread::None {
+                continue;
+            }
+            let field = match &a.name {
+                Some(n) => Some(n.clone()),
+                None => {
+                    let f = field_names.get(pidx).cloned();
+                    pidx += 1;
+                    f
+                }
+            };
+            let Some(field) = field else { continue };
+            let Some(want) = self.instance_field_ty(ty, &field) else {
+                continue;
+            };
+            if !self.coercible(at, &want) {
+                self.error(
+                    ErrorCode::ZAP4021,
+                    format!(
+                        "field '{field}' of {} has type {}, got {}{}",
+                        ty.display(),
+                        want.display(),
+                        at.display(),
+                        self.conformance_detail(at, &want),
+                    ),
+                    expr_span(&a.value),
+                );
+            }
+        }
+    }
+
+    /// The type of field `field` read from an instance `ty` of a generic struct
+    /// (#2476), with the instance's type arguments substituted (`Box[int64]`'s
+    /// `v: T` reads as `int64`). `None` when `ty` is not a generic instance or
+    /// has no such field, so the caller keeps its erased typing.
+    fn instance_field_ty(&self, ty: &Ty, field: &str) -> Option<Ty> {
+        let (surface, pairs) = self.instance_subst(ty)?;
+        let fty = surface.fields.get(field)?;
+        let map: HashMap<&str, &Ty> = pairs.iter().map(|(p, a)| (p.as_str(), a)).collect();
+        Some(subst_ty(fty, &map))
+    }
+
+    /// Method `name`'s signature on an instance `ty` of a generic struct / enum
+    /// (#2476), with the instance's type arguments substituted into its
+    /// parameters and return (`Box[int64].get() -> T` is `-> int64`). `None`
+    /// when `ty` is not a generic instance or has no such method.
+    fn instance_method_sig(&self, ty: &Ty, name: &str) -> Option<FnSig> {
+        let (surface, pairs) = self.instance_subst(ty)?;
+        let sig = surface.methods.get(name)?;
+        let map: HashMap<&str, &Ty> = pairs.iter().map(|(p, a)| (p.as_str(), a)).collect();
+        Some(subst_fn_sig(sig, &map))
+    }
+
     fn resolve_type_self(&self, t: &Type, sname: &str) -> Ty {
         if let Type::Named { name, .. } = t {
             if name == "Self" {
-                return Ty::Named(sname.to_string());
+                return Ty::Named(sname.to_string(), vec![]);
             }
         }
         self.resolve_type(t)
@@ -5461,10 +5856,10 @@ impl Checker {
         match t {
             Type::Named { name, args, .. } => {
                 if name == "Self" {
-                    return Ty::Named(iname.to_string());
+                    return Ty::Named(iname.to_string(), vec![]);
                 }
                 if args.is_empty() && generics.iter().any(|g| g == name) {
-                    return Ty::Named(name.clone());
+                    return Ty::Named(name.clone(), vec![]);
                 }
                 let elem = |idx: usize| {
                     args.get(idx)
@@ -5513,6 +5908,17 @@ impl Checker {
                     }
                     "Type" if args.is_empty() => self.resolve_type(t),
                     "Type" => Ty::TypeVal(Box::new(elem(0))),
+                    // A generic struct / enum instance resolves its arguments in
+                    // the same generic scope (#2476), so `Node[T]` inside
+                    // `struct Node[T]` keeps the type variable for substitution.
+                    other
+                        if !args.is_empty()
+                            && self.generic_type_params.contains_key(other)
+                            && self.user_types.contains(other)
+                            && !self.aliases.contains_key(other) =>
+                    {
+                        Ty::Named(other.to_string(), (0..args.len()).map(elem).collect())
+                    }
                     _ => self.resolve_type(t),
                 }
             }
@@ -5731,7 +6137,7 @@ impl Checker {
                     let gen_name = genanalysis::gen_state_name(&f.name);
                     self.register_generator_iter_type(&gen_name);
                     if let Some(sig) = self.sigs.get_mut(&f.name) {
-                        sig.ret = Ty::Named(gen_name.clone());
+                        sig.ret = Ty::Named(gen_name.clone(), vec![]);
                     }
                     // A generic generator (#2460): the generic call surface's
                     // un-erased return is the generator's iterator too, or
@@ -5754,7 +6160,7 @@ impl Checker {
                         self.register_generator_iter_type(&gen_name);
                         if let Some(info) = self.structs.get_mut(name) {
                             if let Some(sig) = info.methods.get_mut(&m.name) {
-                                sig.ret = Ty::Named(gen_name.clone());
+                                sig.ret = Ty::Named(gen_name.clone(), vec![]);
                             }
                         }
                         self.set_generic_generator_ret(&format!("{name}.{}", m.name), gen_name);
@@ -5778,7 +6184,7 @@ impl Checker {
                         self.register_generator_iter_type(&gen_name);
                         if let Some(info) = self.enums.get_mut(name) {
                             if let Some(sig) = info.methods.get_mut(&m.name) {
-                                sig.ret = Ty::Named(gen_name.clone());
+                                sig.ret = Ty::Named(gen_name.clone(), vec![]);
                             }
                         }
                         self.set_generic_generator_ret(&format!("{name}.{}", m.name), gen_name);
@@ -5794,7 +6200,7 @@ impl Checker {
     /// non-generic generator has no entry, so this is a no-op for it.
     fn set_generic_generator_ret(&mut self, key: &str, gen_name: String) {
         if let Some(info) = self.generic_fns.get_mut(key) {
-            info.ret = Ty::Named(gen_name);
+            info.ret = Ty::Named(gen_name, vec![]);
         }
     }
 
@@ -5814,14 +6220,14 @@ impl Checker {
         methods.insert(
             "__iter__".to_string(),
             FnSig {
-                params: vec![self_param(Ty::Named(gen_name.to_string()))],
-                ret: Ty::Named(gen_name.to_string()),
+                params: vec![self_param(Ty::Named(gen_name.to_string(), vec![]))],
+                ret: Ty::Named(gen_name.to_string(), vec![]),
             },
         );
         methods.insert(
             "__next__".to_string(),
             FnSig {
-                params: vec![self_param(Ty::Named(gen_name.to_string()))],
+                params: vec![self_param(Ty::Named(gen_name.to_string(), vec![]))],
                 ret: Ty::Tuple(vec![Ty::Unknown, Ty::Bool]),
             },
         );
@@ -5884,12 +6290,15 @@ impl Checker {
             Type::Named { name, args, .. }
                 if args.is_empty() && zapc_syntax::seam::sync_type(name).is_some() =>
             {
-                Ty::Named(zapc_syntax::seam::sync_type(name).unwrap().into())
+                Ty::Named(zapc_syntax::seam::sync_type(name).unwrap().into(), vec![])
             }
             Type::Named { name, args, .. }
                 if args.is_empty() && zapc_syntax::seam::logging_handle_type(name).is_some() =>
             {
-                Ty::Named(zapc_syntax::seam::logging_handle_type(name).unwrap().into())
+                Ty::Named(
+                    zapc_syntax::seam::logging_handle_type(name).unwrap().into(),
+                    vec![],
+                )
             }
             Type::Named { name, args, span } => match name.as_str() {
                 // Reserved numeric-width type names (#1654, ADR
@@ -5937,7 +6346,7 @@ impl Checker {
                     && is_exception_type(name)
                     && !self.user_types.contains(name) =>
                 {
-                    Ty::Named(name.to_string())
+                    Ty::Named(name.to_string(), vec![])
                 }
                 "bytes" => Ty::Bytes,
                 // Mutable growable byte buffer (#1385), the mutable sibling of `bytes`.
@@ -6205,7 +6614,7 @@ impl Checker {
                 {
                     Ty::TypeHandle
                 }
-                "Type" if args.is_empty() => Ty::Named("Type".to_string()),
+                "Type" if args.is_empty() => Ty::Named("Type".to_string(), vec![]),
                 "Type" => {
                     let inner = args
                         .first()
@@ -6266,7 +6675,15 @@ impl Checker {
                             let resolved = args.iter().map(|a| self.resolve_type(a)).collect();
                             return Ty::Iface(other.to_string(), resolved);
                         }
-                        return Ty::Named(other.to_string());
+                        // A generic struct / enum instance carries its type
+                        // arguments (#2476), so its field reads and method
+                        // results are typed through them and two instances with
+                        // different concrete arguments are distinct types.
+                        if !args.is_empty() && self.generic_type_params.contains_key(other) {
+                            let resolved = args.iter().map(|a| self.resolve_type(a)).collect();
+                            return Ty::Named(other.to_string(), resolved);
+                        }
+                        return Ty::Named(other.to_string(), vec![]);
                     }
                     // An associated-type projection `T.Out` (#1207): a bounded
                     // type parameter `T` in scope whose bound interface declares
@@ -6282,7 +6699,7 @@ impl Checker {
                                     .get(&b.iface)
                                     .is_some_and(|i| i.assoc_types.iter().any(|a| a == proj))
                                 {
-                                    return Ty::Named(other.to_string());
+                                    return Ty::Named(other.to_string(), vec![]);
                                 }
                             }
                         }
@@ -6396,7 +6813,7 @@ impl Checker {
             // `$…` type (a generator state, an iface fat-pointer layout) is
             // registered as a struct but is not user-nameable, so it is not
             // introspectable.
-            Ty::Named(n) if !n.starts_with('$') => {
+            Ty::Named(n, _) if !n.starts_with('$') => {
                 if let Some(info) = self.structs.get(n) {
                     Ok(TypeInfo {
                         shape: TypeShape::Struct {
@@ -6453,9 +6870,9 @@ impl Checker {
                 "char" => Ty::Char,
                 "bigint" => Ty::Bigint,
                 "complex" => Ty::Complex,
-                other if self.user_types.contains(other) => Ty::Named(other.to_string()),
+                other if self.user_types.contains(other) => Ty::Named(other.to_string(), vec![]),
                 // An exception value element (#2070): `channel[Exception](1)`.
-                other if self.is_exception_name(other) => Ty::Named(other.to_string()),
+                other if self.is_exception_name(other) => Ty::Named(other.to_string(), vec![]),
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,
@@ -6517,7 +6934,7 @@ impl Checker {
                         && !f.params[0].kwargs
                         && !f.params[0].keyword_only
                         && f.params[0].ty.as_ref().is_some_and(
-                            |ty| matches!(self.resolve_type(ty), Ty::Named(n) if n == "Signal"),
+                            |ty| matches!(self.resolve_type(ty), Ty::Named(n, _) if n == "Signal"),
                         ));
                 let returns_none = f
                     .ret
@@ -7433,8 +7850,8 @@ impl Checker {
     fn check_reflect_receiver(&mut self, fname: &str, recv: &Ty, span: Span) -> bool {
         match recv {
             Ty::Unknown => true,
-            Ty::Named(n) if self.reflect_types.contains(n) => true,
-            Ty::Named(n) if self.structs.contains_key(n) => {
+            Ty::Named(n, _) if self.reflect_types.contains(n) => true,
+            Ty::Named(n, _) if self.structs.contains_key(n) => {
                 self.error(
                     ErrorCode::ZAP4095,
                     format!(
@@ -7490,11 +7907,11 @@ impl Checker {
             // dynamic path unchanged (an `Any` receiver is rejected there, as
             // before — #1731 needs a concrete `@reflect` struct).
             Ty::Unknown | Ty::Any => TypedAttrRecv::Dynamic,
-            Ty::Named(n) if self.reflect_types.contains(n) => TypedAttrRecv::Dynamic,
+            Ty::Named(n, _) if self.reflect_types.contains(n) => TypedAttrRecv::Dynamic,
             // A plain (non-`@reflect`) struct — the typed fast path. An enum is
             // also `Ty::Named` but is not in `self.structs`, so it falls through
             // to `NoNamedFields` below.
-            Ty::Named(n) if self.structs.contains_key(n) => TypedAttrRecv::PlainStruct {
+            Ty::Named(n, _) if self.structs.contains_key(n) => TypedAttrRecv::PlainStruct {
                 name: n.clone(),
                 is_value: self.is_value_struct(n),
             },
@@ -7544,7 +7961,11 @@ impl Checker {
         val_ty: &Ty,
         val_span: Span,
     ) -> Ty {
-        if self.reject_exact_number_field_store(&Ty::Named(sname.to_string()), field, name_span) {
+        if self.reject_exact_number_field_store(
+            &Ty::Named(sname.to_string(), vec![]),
+            field,
+            name_span,
+        ) {
             return Ty::Unit;
         }
         if is_value {
@@ -8129,14 +8550,14 @@ impl Checker {
             }
         }
         if let Some(name) = self_ty {
-            self.declare_param("self", Ty::Named(name.to_string()), f.span);
+            self.declare_param("self", Ty::Named(name.to_string(), vec![]), f.span);
         }
         for p in &f.params {
             if p.name == "self" {
                 self.declare_param(
                     "self",
                     self_ty
-                        .map(|n| Ty::Named(n.to_string()))
+                        .map(|n| Ty::Named(n.to_string(), vec![]))
                         .unwrap_or(Ty::Unknown),
                     p.span,
                 );
@@ -8150,7 +8571,7 @@ impl Checker {
                 Some(Type::Named { name, args, .. })
                     if args.is_empty() && self.tyvar_bounds.contains_key(name) =>
                 {
-                    Ty::Named(name.clone())
+                    Ty::Named(name.clone(), vec![])
                 }
                 Some(t) => self.resolve_type(t),
                 None => Ty::Unknown,
@@ -8223,7 +8644,7 @@ impl Checker {
                         for e in elems {
                             let et = self.infer(e);
                             modules::signal::check_subscription(self, e);
-                            if !matches!(&et, Ty::Named(n) if n == "Signal")
+                            if !matches!(&et, Ty::Named(n, _) if n == "Signal")
                                 && !matches!(et, Ty::Unknown)
                             {
                                 self.error(
@@ -8390,7 +8811,8 @@ impl Checker {
                         ),
                     }
                 } else if !self.check_builtin_property_store(target, value, &vt) {
-                    self.infer(target);
+                    let tt = self.infer(target);
+                    self.check_struct_field_store(target, value, &vt, &tt);
                 }
             }
             Stmt::AssignChain { targets, value, .. } => {
@@ -8650,7 +9072,7 @@ impl Checker {
                             );
                             Ty::Unknown
                         } else {
-                            Ty::Named(n.clone())
+                            Ty::Named(n.clone(), vec![])
                         }
                     } else {
                         let it = self.infer(iter);
@@ -8728,7 +9150,7 @@ impl Checker {
                 // one upgrade over Python applies only to enum scrutinees;
                 // non-enum matches stay Python-like (no-op on no match).
                 let _ = guarded_catch_all;
-                if let Ty::Named(ename) = &scrut {
+                if let Ty::Named(ename, _) = &scrut {
                     if let Some(info) = self.enums.get(ename).cloned() {
                         if !has_catch_all {
                             let missing: Vec<String> = info
@@ -9154,8 +9576,8 @@ impl Checker {
                                 .map(|sig| sig.ret.clone())
                                 .unwrap_or(Ty::Unknown)
                         };
-                        let is_pin_alias =
-                            is_pin_with_head(&it.expr) && matches!(&mt, Ty::Named(n) if n == "Pin");
+                        let is_pin_alias = is_pin_with_head(&it.expr)
+                            && matches!(&mt, Ty::Named(n, _) if n == "Pin");
                         self.declare(a, bind_ty, it.span);
                         // Record AFTER `declare` (which clears any stale entry for
                         // the alias in this frame); typed only for a directly-pinned
@@ -9374,7 +9796,7 @@ impl Checker {
                 // `LinearRegression` result stays unpackable as `(slope,
                 // intercept)` while also offering `.slope` / `.intercept`. It
                 // generalizes to any struct whose fields are named here.
-                Ty::Named(name) if self.structs.contains_key(name) => {
+                Ty::Named(name, _) if self.structs.contains_key(name) => {
                     let field_tys: Vec<Ty> = self.structs[name]
                         .fields
                         .iter()
@@ -9549,7 +9971,7 @@ impl Checker {
             return false;
         }
         let receiver = self.infer(base);
-        let Ty::Named(wrapper) = &receiver else {
+        let Ty::Named(wrapper, _) = &receiver else {
             return false;
         };
         if !self.struct_info(&receiver).is_some_and(|s| s.is_prelude) {
@@ -9701,7 +10123,7 @@ impl Checker {
                 | Ty::Unknown
                 | Ty::Py
                 | Ty::Unit
-                | Ty::Named(_)
+                | Ty::Named(_, _)
                 | Ty::Tuple(_)
                 | Ty::List(_)
                     | Ty::Heap(_) | Ty::Deque(_)
@@ -10067,7 +10489,7 @@ impl Checker {
                 self.check_comp_clauses(clauses);
                 let _ = self.infer(elem);
                 self.pop_comp_scope();
-                Ty::Named(GENEXPR_ITER_TYPE.to_string())
+                Ty::Named(GENEXPR_ITER_TYPE.to_string(), vec![])
             }
             Expr::Unary { op, expr, span } => {
                 let t = self.infer(expr);
@@ -10551,7 +10973,7 @@ impl Checker {
                                 if tyname == "Optional" {
                                     return Ty::Optional(Box::new(Ty::Unknown));
                                 }
-                                return Ty::Named(tyname.clone());
+                                return Ty::Named(tyname.clone(), vec![]);
                             }
                             Some(_) => {
                                 self.error(
@@ -10562,7 +10984,7 @@ impl Checker {
                                     ),
                                     *span,
                                 );
-                                return Ty::Named(tyname.clone());
+                                return Ty::Named(tyname.clone(), vec![]);
                             }
                             None => {
                                 self.error(
@@ -10674,7 +11096,7 @@ impl Checker {
                                     Some(v) if v.fields.is_empty() && g == "Optional" => {
                                         Ty::Optional(Box::new(Ty::Unknown))
                                     }
-                                    Some(v) if v.fields.is_empty() => Ty::Named(g.clone()),
+                                    Some(v) if v.fields.is_empty() => Ty::Named(g.clone(), vec![]),
                                     Some(_) => {
                                         self.error(
                                             ErrorCode::ZAP4061,
@@ -10684,7 +11106,7 @@ impl Checker {
                                             ),
                                             *span,
                                         );
-                                        Ty::Named(g.clone())
+                                        Ty::Named(g.clone(), vec![])
                                     }
                                     None => {
                                         self.error(
@@ -10730,11 +11152,11 @@ impl Checker {
                     );
                     return Ty::Unknown;
                 }
-                if name == "value" && matches!(&b, Ty::Named(n) if n == "Signal") {
+                if name == "value" && matches!(&b, Ty::Named(n, _) if n == "Signal") {
                     return Ty::Int64;
                 }
                 // `.name` on an enum value yields its member name (D-0018).
-                if matches!(&b, Ty::Named(n) if self.enums.contains_key(n)) && name == "name" {
+                if matches!(&b, Ty::Named(n, _) if self.enums.contains_key(n)) && name == "name" {
                     return Ty::Str;
                 }
                 // `.name` on a `Type` handle yields the human type name (#1730),
@@ -10770,7 +11192,7 @@ impl Checker {
                 // yielding `cptr[cvoid]` / `int64` exactly as before. The runtime
                 // path (`zap_ffi_array_ptr`) is unchanged — this is front-end
                 // typing only.
-                if name == "ptr" && matches!(&b, Ty::Named(n) if n == "Pin") {
+                if name == "ptr" && matches!(&b, Ty::Named(n, _) if n == "Pin") {
                     if let Expr::Name(pname, _) = base.as_ref() {
                         if let Some(d) = self.lookup_pin_ptr_dtype(pname) {
                             return Ty::CPtr(Box::new(dtype_scalar_ty(d)));
@@ -10780,7 +11202,7 @@ impl Checker {
                 if matches!(b, Ty::Deque(_)) && name == "maxlen" {
                     return Ty::Optional(Box::new(Ty::Int64));
                 }
-                if name == "parents" && matches!(&b, Ty::Named(n) if n == "ChainMap") {
+                if name == "parents" && matches!(&b, Ty::Named(n, _) if n == "ChainMap") {
                     return b;
                 }
                 // A struct field read yields the field's declared type (#1337).
@@ -10796,7 +11218,7 @@ impl Checker {
                 // exactly as before. An unknown attribute still falls through to
                 // `Unknown` here (its reporting is unchanged).
                 if let Some(info) = self.struct_info(&b) {
-                    if let (true, Ty::Named(wrapper)) = (info.is_prelude, &b) {
+                    if let (true, Ty::Named(wrapper, _)) = (info.is_prelude, &b) {
                         if let Some(getter) =
                             zapc_syntax::parser::threading_property_getter(wrapper, name)
                         {
@@ -10806,6 +11228,12 @@ impl Checker {
                         }
                     }
                     if let Some(f) = info.fields.iter().find(|f| f.name == *name) {
+                        // A generic struct instance reads its parameter-typed
+                        // field through its type arguments (#2476):
+                        // `Box[int64]`'s `T v` reads as `int64`.
+                        if let Some(t) = self.instance_field_ty(&b, name) {
+                            return t;
+                        }
                         return f.ty.clone();
                     }
                 }
@@ -11381,7 +11809,7 @@ impl Checker {
     }
 
     fn struct_info(&self, t: &Ty) -> Option<&StructInfo> {
-        if let Ty::Named(n) = t {
+        if let Ty::Named(n, _) = t {
             // #2215: a `Ty::Named(n)` whose `n` is an in-scope (bounded) type
             // variable is that type parameter, not a module-level user struct of
             // the same name. A bounded type parameter and a user struct share the
@@ -11458,7 +11886,7 @@ impl Checker {
             Ty::Iface(n, args) if n == "Iterator" || n == "Iterable" => {
                 Some(args.first().cloned().unwrap_or(Ty::Unknown))
             }
-            Ty::Named(_) => {
+            Ty::Named(_, _) => {
                 let info = self.struct_info(it)?;
                 let iter_ty = if let Some(sig) = info.methods.get("__iter__") {
                     sig.ret.clone()
@@ -11496,7 +11924,7 @@ impl Checker {
             Ty::Iface(n, args) if n == "Iterable" => {
                 return Some(Ty::Iface("Iterator".to_string(), args.clone()))
             }
-            Ty::Named(_) => {
+            Ty::Named(_, _) => {
                 let ret = self.struct_info(x).and_then(|info| {
                     if let Some(sig) = info.methods.get("__iter__") {
                         Some(sig.ret.clone())
@@ -11552,14 +11980,14 @@ impl Checker {
             methods.insert(
                 "__iter__".to_string(),
                 FnSig {
-                    params: vec![self_param(Ty::Named(name.clone()))],
-                    ret: Ty::Named(name.clone()),
+                    params: vec![self_param(Ty::Named(name.clone(), vec![]))],
+                    ret: Ty::Named(name.clone(), vec![]),
                 },
             );
             methods.insert(
                 "__next__".to_string(),
                 FnSig {
-                    params: vec![self_param(Ty::Named(name.clone()))],
+                    params: vec![self_param(Ty::Named(name.clone(), vec![]))],
                     ret: Ty::Tuple(vec![elem.clone(), Ty::Bool]),
                 },
             );
@@ -11575,7 +12003,7 @@ impl Checker {
                 },
             );
         }
-        Ty::Named(name)
+        Ty::Named(name, vec![])
     }
 
     /// The element type `next(it)` yields (#1382 phase 2), or `None` when `it` is
@@ -11590,7 +12018,7 @@ impl Checker {
             Ty::Iface(n, args) if n == "Iterator" => {
                 Some(args.first().cloned().unwrap_or(Ty::Unknown))
             }
-            Ty::Named(_) => {
+            Ty::Named(_, _) => {
                 let info = self.struct_info(it)?;
                 let next = info.methods.get("__next__")?;
                 Some(next_elem(&next.ret))
@@ -11794,18 +12222,18 @@ impl Checker {
     }
 
     fn is_decimal(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Named(name) if name == "Decimal")
+        matches!(ty, Ty::Named(name, _) if name == "Decimal")
             && self.struct_info(ty).is_some_and(|s| s.is_prelude)
     }
 
     fn is_fraction(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Named(name) if name == "Fraction")
+        matches!(ty, Ty::Named(name, _) if name == "Fraction")
             && self.struct_info(ty).is_some_and(|s| s.is_prelude)
     }
 
     fn decimal_integer_pair(&self, l: &Ty, r: &Ty) -> Option<Ty> {
         if (self.is_decimal(l) && r.is_int()) || (l.is_int() && self.is_decimal(r)) {
-            Some(Ty::Named("Decimal".to_string()))
+            Some(Ty::Named("Decimal".to_string(), vec![]))
         } else {
             None
         }
@@ -12004,7 +12432,15 @@ impl Checker {
         // lowering only where `==` is used, never as an eagerly-instantiated
         // `__eq__` method — that would demand `==` of every value type, even
         // one (a struct without `__eq__`) that is never compared.
-        if matches!(op, Eq | Ne) && l == r && is_lazy_eq_mapping_name(l) {
+        // The two sides are the same mapping type: identical, or two instances
+        // of it whose type arguments are compatible (#2476: one side may carry
+        // an untyped literal or an erased argument).
+        let same_mapping = l == r
+            || matches!((l, r), (Ty::Named(a, xs), Ty::Named(b, ys))
+                if a == b
+                    && (zapc_sema_types::generic_args_compatible(xs, ys)
+                        || zapc_sema_types::generic_args_compatible(ys, xs)));
+        if matches!(op, Eq | Ne) && same_mapping && is_lazy_eq_mapping_name(l) {
             return Some(Ty::Bool);
         }
         if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
@@ -12192,7 +12628,7 @@ impl Checker {
     /// only covers the case where an operand's type is a bounded type variable,
     /// which `struct_info` never matches.
     fn bound_dunder_sig(&self, operand: &Ty, other: &Ty, dunder: &str) -> Option<FnSig> {
-        let Ty::Named(n) = operand else {
+        let Ty::Named(n, _) = operand else {
             return None;
         };
         let b = self.tyvar_bounds.get(n)?;
@@ -12263,7 +12699,7 @@ impl Checker {
     /// mangled `Named("Optional$…")` monomorph instance.
     fn is_optional_ty(t: &Ty) -> bool {
         matches!(t, Ty::Optional(_))
-            || matches!(t, Ty::Named(n) if n == "Optional" || n.starts_with("Optional$"))
+            || matches!(t, Ty::Named(n, _) if n == "Optional" || n.starts_with("Optional$"))
     }
 
     /// The payload type `T` of a currently-visible binding `name` typed
@@ -12458,7 +12894,7 @@ impl Checker {
     fn is_nullable_ty(&self, t: &Ty) -> bool {
         match t {
             Ty::Str | Ty::Bytes | Ty::ByteArray => true,
-            Ty::Named(n) if self.is_interface(n) => true,
+            Ty::Named(n, _) if self.is_interface(n) => true,
             _ => self.is_identity_ty(t),
         }
     }
@@ -12490,8 +12926,8 @@ impl Checker {
             _ if modules::random::is_random_instance(t) => true,
             _ if Self::is_optional_ty(t) => true,
             // An exception value (#2070) is the runtime exception object.
-            Ty::Named(n) if self.is_exception_name(n) => true,
-            Ty::Named(n) => self.structs.get(n).is_some_and(|s| !s.is_value),
+            Ty::Named(n, _) if self.is_exception_name(n) => true,
+            Ty::Named(n, _) => self.structs.get(n).is_some_and(|s| !s.is_value),
             _ => false,
         }
     }
@@ -12821,7 +13257,7 @@ impl Checker {
                     for a in args {
                         self.infer(&a.value);
                     }
-                    return Ty::Named("Pin".to_string());
+                    return Ty::Named("Pin".to_string(), vec![]);
                 }
                 let at = self.infer(&args[0].value);
                 // Pin the inline byte-buffer layouts `bytes`/`str` (`{len; data[]}`)
@@ -12861,7 +13297,7 @@ impl Checker {
                         expr_span(&args[0].value),
                     );
                 }
-                return Ty::Named("Pin".to_string());
+                return Ty::Named("Pin".to_string(), vec![]);
             }
         }
         // `leaf(n)` — the C FFI atomic-leaf region head (FFI-4 / #544): the sole
@@ -12884,7 +13320,7 @@ impl Checker {
                     for a in args {
                         self.infer(&a.value);
                     }
-                    return Ty::Named("Leaf".to_string());
+                    return Ty::Named("Leaf".to_string(), vec![]);
                 }
                 let nt = self.infer(&args[0].value);
                 if !assignable(&nt, &Ty::Int64) {
@@ -12894,7 +13330,7 @@ impl Checker {
                         expr_span(&args[0].value),
                     );
                 }
-                return Ty::Named("Leaf".to_string());
+                return Ty::Named("Leaf".to_string(), vec![]);
             }
         }
         // Spread call arguments (`*expr` / `**expr`, #597) are supported in this
@@ -13022,7 +13458,7 @@ impl Checker {
                                 );
                             }
                         }
-                        return Ty::Named(tyname.clone());
+                        return Ty::Named(tyname.clone(), vec![]);
                     }
                     return self.check_variant_construction(tyname, name, &info, args, span);
                 }
@@ -13062,7 +13498,7 @@ impl Checker {
                                 );
                             }
                         }
-                        return Ty::Named(tyname.clone());
+                        return Ty::Named(tyname.clone(), vec![]);
                     }
                 }
                 // Built-in `signal`/`gc`/`runtime` module calls (ticket #77,
@@ -13087,7 +13523,7 @@ impl Checker {
                         "decimal".to_string()
                     } else if tyname == "Fraction"
                         && matches!(name.as_str(), "from_float" | "from_decimal")
-                        && self.is_fraction(&Ty::Named(tyname.clone()))
+                        && self.is_fraction(&Ty::Named(tyname.clone(), vec![]))
                     {
                         "fractions".to_string()
                     } else {
@@ -13100,7 +13536,7 @@ impl Checker {
                     let qualified = format!("{module_name}.{name}");
                     if is_exception_type(&qualified) {
                         self.check_builtin_exception_constructor(&qualified, args, span);
-                        return Ty::Named(qualified);
+                        return Ty::Named(qualified, vec![]);
                     }
                     if let Some(ty) =
                         modules::check_builtin_module_call(self, &module_name, name, args, span)
@@ -13135,7 +13571,7 @@ impl Checker {
                     for a in args {
                         self.infer(&a.value);
                     }
-                    return Ty::Named(tyname.clone());
+                    return Ty::Named(tyname.clone(), vec![]);
                 }
             }
         }
@@ -13664,15 +14100,24 @@ impl Checker {
                 if let Expr::Attr { base: recv, .. } = base.as_ref() {
                     self.infer(recv);
                 }
-                for a in args {
-                    self.infer(&a.value);
-                }
+                let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(&a.value)).collect();
                 return match base.as_ref() {
                     Expr::Name(n, _) => {
                         if let Some(sig) = self.sigs.get(n) {
                             sig.ret.clone()
+                        } else if self.generic_type_params.contains_key(n)
+                            && self.structs.contains_key(n)
+                        {
+                            // `Box[int64](v=1)` constructs the instance
+                            // `Box[int64]` (#2476), and each field argument is
+                            // checked against the field's substituted type.
+                            let ty = expr_type_arg(callee)
+                                .map(|t| self.resolve_type(&t))
+                                .unwrap_or_else(|| Ty::Named(n.clone(), vec![]));
+                            self.check_instance_ctor_args(&ty, n, args, &arg_tys);
+                            ty
                         } else if self.user_types.contains(n) || self.enums.contains_key(n) {
-                            Ty::Named(n.clone())
+                            Ty::Named(n.clone(), vec![])
                         } else {
                             Ty::Unknown
                         }
@@ -13689,7 +14134,7 @@ impl Checker {
                     if self.user_types.contains(name) {
                         return Ty::Unknown;
                     }
-                    return Ty::Named(name.to_string());
+                    return Ty::Named(name.to_string(), vec![]);
                 }
                 "deque" => return self.check_deque_ctor(args, None, span),
                 "sum" => {
@@ -14668,7 +15113,7 @@ impl Checker {
                                 // `sorted(bytes)` sorts the byte values ascending
                                 // into a fresh `list[int64]` (#1355).
                                 Ty::Bytes => result = Ty::List(Box::new(Ty::Int64)),
-                                Ty::Named(name)
+                                Ty::Named(name, _)
                                     if matches!(
                                         name.as_str(),
                                         "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap"
@@ -14858,7 +15303,7 @@ impl Checker {
                             span,
                         );
                     }
-                    return Ty::Named("File".to_string());
+                    return Ty::Named("File".to_string(), vec![]);
                 }
                 // REPL session-binding slot intrinsics (I#159, design/0025-repl.md).
                 // Synthesized only by the `zap repl` driver, never written by
@@ -15240,7 +15685,7 @@ impl Checker {
                                 | Ty::Unknown
                                 | Ty::Py
                 | Ty::Unit
-                                | Ty::Named(_)
+                                | Ty::Named(_, _)
                                 | Ty::Tuple(_)
                                 | Ty::List(_)
                                 | Ty::Heap(_)
@@ -15287,7 +15732,7 @@ impl Checker {
                                 | Ty::Unknown
                                 | Ty::Py
                 | Ty::Unit
-                                | Ty::Named(_)
+                                | Ty::Named(_, _)
                                 | Ty::Tuple(_)
                                 | Ty::List(_)
                                 | Ty::Heap(_)
@@ -15524,7 +15969,7 @@ impl Checker {
                         );
                     }
                     let at = self.infer(&args[0].value);
-                    if matches!(&at, Ty::Named(name) if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap"))
+                    if matches!(&at, Ty::Named(name, _) if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap"))
                     {
                         if let Some(FnSig {
                             ret: Ty::List(pair),
@@ -16113,8 +16558,8 @@ impl Checker {
                     // so an upstream error does not cascade.
                     match &subject {
                         Ty::Unknown => {}
-                        Ty::Named(n) if self.structs.contains_key(n) => {}
-                        Ty::Named(n) if self.enums.contains_key(n) => {
+                        Ty::Named(n, _) if self.structs.contains_key(n) => {}
+                        Ty::Named(n, _) if self.enums.contains_key(n) => {
                             let _ = n;
                         }
                         // An interface *type name* (#2188): `dir(Shape)` lists the
@@ -16122,7 +16567,7 @@ impl Checker {
                         // supertype closure's, de-duplicated). An interface *value*
                         // is not recoverable from the erased fat-pointer ZIR type,
                         // so it is a #1383 follow-up, nudged to the type-name form.
-                        Ty::Named(n) if self.is_interface(n) => {
+                        Ty::Named(n, _) if self.is_interface(n) => {
                             if arg_is_value {
                                 self.error(
                                     ErrorCode::ZAP4096,
@@ -16339,10 +16784,10 @@ impl Checker {
                     // genuine runtime test of the object's dynamic class (a value
                     // held as `Exception` may be a `ValueError`), answered by the
                     // runtime's exception hierarchy — never folded.
-                    if let Ty::Named(rn) = &recv {
+                    if let Ty::Named(rn, _) = &recv {
                         if self.is_exception_name(rn) {
                             if let Some(ast_ty) = expr_type_arg(&args[1].value) {
-                                if let Ty::Named(tn) = self.resolve_type(&ast_ty) {
+                                if let Ty::Named(tn, _) = self.resolve_type(&ast_ty) {
                                     if self.is_exception_name(&tn) {
                                         return Ty::Bool;
                                     }
@@ -16351,7 +16796,7 @@ impl Checker {
                         }
                     }
                     if !recv_dynamic {
-                        if let Ty::Named(rn) = &recv {
+                        if let Ty::Named(rn, _) = &recv {
                             if self.enums.contains_key(rn) {
                                 let second_is_value = match &args[1].value {
                                     Expr::Name(n, _) => self.lookup(n).is_some(),
@@ -16443,7 +16888,7 @@ impl Checker {
                     };
                     let target = self.resolve_type(&ast_ty);
                     let target_is_iface = match &target {
-                        Ty::Named(n) => self.is_interface(n),
+                        Ty::Named(n, _) => self.is_interface(n),
                         Ty::Iface(..) => true,
                         _ => false,
                     };
@@ -16887,7 +17332,7 @@ impl Checker {
                                 );
                             }
                         }
-                        return Ty::Named(fname.clone());
+                        return Ty::Named(fname.clone(), vec![]);
                     }
                     // Struct construction: `StructName(fields...)`.
                     if self.user_types.contains(fname) {
@@ -16904,7 +17349,7 @@ impl Checker {
                             for a in args {
                                 self.infer(&a.value);
                             }
-                            return Ty::Named(fname.clone());
+                            return Ty::Named(fname.clone(), vec![]);
                         }
                         // #1464 (Phase 2 of #1452) + #1467: type/arity/unknown-field
                         // check an ordinary struct constructor, bringing it in line
@@ -16953,7 +17398,7 @@ impl Checker {
                                 self.infer(&a.value);
                             }
                         }
-                        return Ty::Named(fname.clone());
+                        return Ty::Named(fname.clone(), vec![]);
                     }
                     // (An in-scope local binding of this name was already handled as
                     // an indirect/callable-value call at the top of this arm, so a
@@ -16973,77 +17418,14 @@ impl Checker {
         }
         // Dynamic dispatch on an interface-typed receiver (D-0016): resolve the
         // method against the interface's declared set so the call is typed by its
-        // return type and a misspelled method is caught at compile time. Handled
-        // for a simple `name.method(...)` receiver (a binding or parameter), the
-        // form interface values take today.
+        // return type and a misspelled method is caught at compile time. A
+        // simple `name.method(...)` receiver (a binding or parameter) is looked
+        // up without inferring it; any other receiver expression (a field, a
+        // call result, ...) is handled after it is inferred below (#2479).
         if let Expr::Attr { base, name, span } = callee {
             if let Expr::Name(bn, _) = base.as_ref() {
-                if let Some(Ty::Named(tn)) = self.lookup(bn) {
-                    // The receiver is either an interface-typed value (D-0016,
-                    // dynamic dispatch) or a value of a bounded type parameter
-                    // `T: Iface` (I#164, static dispatch after monomorphization).
-                    // Both resolve the call against the interface's declared set:
-                    // the call is typed by the method's return type and a method
-                    // the interface/bound does not provide is caught here.
-                    let is_iface = self.interfaces.contains_key(&tn);
-                    // The bound interface name and, for a parametrized bound
-                    // `[T: Iface[A, …]]`, its type arguments (#1206). An interface
-                    // *value* has none (generic-interface values are out of scope).
-                    let bound: Option<(String, Vec<Ty>)> = if is_iface {
-                        Some((tn.clone(), Vec::new()))
-                    } else {
-                        self.tyvar_bounds
-                            .get(&tn)
-                            .map(|b| (b.iface.clone(), b.args.clone()))
-                    };
-                    if let Some((iname, bound_args)) = bound {
-                        // Resolve against the bound/interface *and its refined
-                        // supertypes* (D-0139/#806): a supertype method is
-                        // callable on a value of a bounded type parameter. For a
-                        // parametrized bound, substitute the interface's type
-                        // parameters by the bound's arguments (#1206) so the
-                        // call's result is typed precisely (e.g. `Out := T`).
-                        // For a bounded type parameter, an interface method that
-                        // returns an associated type projects to `T.Out` (#1207);
-                        // an interface value has no projection receiver.
-                        let receiver = if is_iface { None } else { Some(tn.as_str()) };
-                        let ret = match self.iface_method(&iname, name) {
-                            Some(sig) => {
-                                // A keyword-only parameter of an interface method
-                                // cannot be filled positionally (#2469); the
-                                // interface signature carries `self` first.
-                                let key = format!("{iname}.{name}");
-                                for (pidx, a) in args
-                                    .iter()
-                                    .filter(|a| a.name.is_none() && a.spread == ArgSpread::None)
-                                    .enumerate()
-                                {
-                                    self.reject_keyword_only_positional(
-                                        &sig,
-                                        pidx + 1,
-                                        &key,
-                                        expr_span(&a.value),
-                                    );
-                                }
-                                self.subst_iface_sig(&iname, &bound_args, receiver, &sig)
-                                    .ret
-                            }
-                            None => {
-                                let what = if is_iface {
-                                    format!("interface '{tn}' has no method '{name}'")
-                                } else {
-                                    format!(
-                                        "type parameter '{tn}' (bound '{iname}') has no \
-                                         method '{name}'"
-                                    )
-                                };
-                                self.error(ErrorCode::ZAP4080, what, *span);
-                                Ty::Unknown
-                            }
-                        };
-                        for a in args {
-                            self.infer(&a.value);
-                        }
+                if let Some(bt) = self.lookup(bn) {
+                    if let Some(ret) = self.try_iface_method_call(&bt, name, args, *span) {
                         return ret;
                     }
                 }
@@ -17060,6 +17442,11 @@ impl Checker {
         } = callee
         {
             let bt = self.infer(base);
+            if !matches!(base.as_ref(), Expr::Name(..)) {
+                if let Some(ret) = self.try_iface_method_call(&bt, name, args, *attr_span) {
+                    return ret;
+                }
+            }
             if modules::crypto::is_hash(&bt) {
                 return modules::crypto::check_hash_method(self, &bt, name, args, span);
             }
@@ -17084,7 +17471,7 @@ impl Checker {
             // the generic struct-method path, because the first argument is a *type*
             // (not a value) and the result type is derived from it, and because
             // leaf-only is enforced at this site (ZAP5130).
-            if matches!(&bt, Ty::Named(n) if n == "arena") {
+            if matches!(&bt, Ty::Named(n, _) if n == "arena") {
                 return self.check_arena_method(name, args, *span);
             }
             // A capability dunder `__hash__()` on an intrinsic (scalar / str /
@@ -17268,6 +17655,13 @@ impl Checker {
                 let elem = (**elem).clone();
                 return self.check_deque_method(name, args, &elem, *span);
             }
+            // Built-in `set[T]` methods (#2480): the mutation surface and the
+            // named set algebra, typed precisely (pop -> T, union -> set[T],
+            // issubset -> bool).
+            if let Ty::Set(elem) = &bt {
+                let elem = (**elem).clone();
+                return self.check_set_method(name, args, &elem, *span);
+            }
             // Built-in `oset[T]` methods (#983): add/contains/get, typed precisely.
             if let Ty::OSet(elem) = &bt {
                 let elem = (**elem).clone();
@@ -17334,7 +17728,7 @@ impl Checker {
             // the built-in int64 bitwise rule. Args stay inferred but otherwise
             // unconstrained, matching the loose arity behavior other receiver paths
             // rely on. An unknown method keeps the former loose `Unknown` fallback.
-            if matches!(&bt, Ty::Named(owner) if owner == "CounterMap")
+            if matches!(&bt, Ty::Named(owner, _) if owner == "CounterMap")
                 && matches!(name.as_str(), "update" | "subtract")
             {
                 self.check_counter_update(name, args, *span);
@@ -17357,6 +17751,11 @@ impl Checker {
                 .and_then(|i| i.methods.get(name))
                 .cloned()
             {
+                // On a generic struct instance (`Box[int64]`) the method's
+                // signature carries the instance's type arguments (#2476), so
+                // `b.get() -> T` is typed `int64` and `b.put(x)` checks `x`
+                // against `int64`.
+                let sig = self.instance_method_sig(&bt, name).unwrap_or(sig);
                 // A receiverless `def` is an associated function (#1260): it is
                 // callable only as `Type.func(...)`, never on an instance. Reject
                 // `value.func(...)` with ZAP4085 before typing it as a method. A
@@ -17364,7 +17763,7 @@ impl Checker {
                 // *unnamed* receiver, not a real parameter, so it is NOT associated
                 // and stays a normal instance method call.
                 if sig_is_associated(&sig) {
-                    if let Ty::Named(owner) = &bt {
+                    if let Ty::Named(owner, _) = &bt {
                         self.error(
                             ErrorCode::ZAP4085,
                             format!(
@@ -17382,7 +17781,7 @@ impl Checker {
                 // `@deprecated` method (I#472, D-0109): warn at the call site,
                 // keyed `"Type.method"`. The receiver type of a user struct is
                 // `Ty::Named(TypeName)` (see `struct_info`).
-                if let Ty::Named(owner) = &bt {
+                if let Ty::Named(owner, _) = &bt {
                     self.warn_deprecated_call(&format!("{owner}.{name}"), *span);
                 }
                 // Per-argument type check + generic type-parameter consistency
@@ -17398,7 +17797,7 @@ impl Checker {
                 // as a fixed positional — matching the other receiver paths. The
                 // method's return type is bound from the arguments when the method
                 // is generic (#1643), otherwise it stays loose (`sig.ret`).
-                let key = if let Ty::Named(owner) = &bt {
+                let key = if let Ty::Named(owner, _) = &bt {
                     format!("{owner}.{name}")
                 } else {
                     name.to_string()
@@ -17458,7 +17857,7 @@ impl Checker {
                 // not bind (`Unknown`) keep the loose `sig.ret`. Keeping those loose
                 // preserves the method-chain operator typing this path drives
                 // `&`/`|`/`~` dispatch off the returned struct from.
-                let bound_ret = if matches!(&bt, Ty::Named(_)) {
+                let bound_ret = if matches!(&bt, Ty::Named(_, _)) {
                     self.refine_generic_lambda_tys(
                         &key,
                         args,
@@ -17489,13 +17888,16 @@ impl Checker {
             // missing argument is not flagged here), matching the struct path and
             // the other receiver paths. An unknown method keeps the loose `Unknown`
             // fallback below.
-            if let Ty::Named(owner) = &bt {
+            if let Ty::Named(owner, _) = &bt {
                 if let Some(sig) = self
                     .enums
                     .get(owner)
                     .and_then(|i| i.methods.get(name))
                     .cloned()
                 {
+                    // A generic enum instance's method signature carries the
+                    // instance's type arguments (#2476).
+                    let sig = self.instance_method_sig(&bt, name).unwrap_or(sig);
                     let owner = owner.clone();
                     let key = format!("{owner}.{name}");
                     // A receiverless `def` is an associated function (#1260):
@@ -17785,7 +18187,7 @@ impl Checker {
                 match elem {
                     // Non-leaf structs already reported in `arena_type_arg`; recover
                     // to the named type so downstream use does not cascade.
-                    ArenaElem::LeafStruct(n) => Ty::Named(n),
+                    ArenaElem::LeafStruct(n) => Ty::Named(n, vec![]),
                     ArenaElem::Bad => Ty::Unknown,
                     ArenaElem::Bytes => {
                         self.error(
@@ -17824,7 +18226,7 @@ impl Checker {
                         self.infer(&a.value);
                     }
                 }
-                Ty::Named("CArena".to_string())
+                Ty::Named("CArena".to_string(), vec![])
             }
             other => {
                 self.error(
@@ -19222,6 +19624,186 @@ impl Checker {
         })
     }
 
+    /// Built-in `set[T]` methods (#2480), Python's `set` surface. Every
+    /// argument is positional-only (as in CPython), so a keyword is ZAP4023.
+    ///   `add(x)` / `remove(x)` / `discard(x)`      (-> unit; x assignable to T)
+    ///   `pop()`                                     (-> T)
+    ///   `clear()`                                   (-> unit)
+    ///   `copy()`                                    (-> set[T])
+    ///   `reserve(n)`                                (-> unit; #1083)
+    ///   `union` / `intersection` / `difference`(*others)          (-> set[T])
+    ///   `update` / `intersection_update` / `difference_update`(*others) (-> unit)
+    ///   `symmetric_difference(other)` (-> set[T]); `symmetric_difference_update(other)` (-> unit)
+    ///   `issubset` / `issuperset` / `isdisjoint`(other)           (-> bool)
+    /// An `other` operand is any iterable whose element is assignable to `T`.
+    fn check_set_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Ty {
+        const SUPPORTED: &str = "add, remove, discard, pop, clear, copy, reserve, update, \
+                                 union, intersection, difference, symmetric_difference, \
+                                 intersection_update, difference_update, \
+                                 symmetric_difference_update, issubset, issuperset, isdisjoint";
+        let check_val = |s: &mut Self, a: &Arg| {
+            let vt = s.infer(&a.value);
+            if !assignable(&vt, elem)
+                && !s.exception_upcast(&vt, elem)
+                && !matches!(vt, Ty::Unknown)
+                && !s.coercible(&vt, elem)
+            {
+                s.error(
+                    ErrorCode::ZAP4024,
+                    format!("set[{}] element has type {}", elem.display(), vt.display()),
+                    expr_span(&a.value),
+                );
+            }
+        };
+        let check_other = |s: &mut Self, a: &Arg| {
+            let at = s.infer(&a.value);
+            if matches!(at, Ty::Unknown) {
+                return;
+            }
+            let et = s.iter_element(&at, expr_span(&a.value));
+            // A set literal receiver (`{3, 4}.issubset(b)`) has an untyped
+            // element that adopts the operand's numeric type.
+            let literal_elem =
+                matches!(elem, Ty::UntypedInt | Ty::UntypedFloat) && assignable(elem, &et);
+            if !matches!(et, Ty::Unknown)
+                && !literal_elem
+                && !assignable(&et, elem)
+                && !s.exception_upcast(&et, elem)
+                && !s.coercible(&et, elem)
+            {
+                s.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "set.{name}() operand has elements of type {}, expected {}",
+                        et.display(),
+                        elem.display()
+                    ),
+                    expr_span(&a.value),
+                );
+            }
+        };
+        let known = matches!(
+            name,
+            "add"
+                | "remove"
+                | "discard"
+                | "pop"
+                | "clear"
+                | "copy"
+                | "reserve"
+                | "update"
+                | "union"
+                | "intersection"
+                | "difference"
+                | "symmetric_difference"
+                | "intersection_update"
+                | "difference_update"
+                | "symmetric_difference_update"
+                | "issubset"
+                | "issuperset"
+                | "isdisjoint"
+        );
+        if !known {
+            self.error(
+                ErrorCode::ZAP4080,
+                format!("set has no method '{name}' (supported: {SUPPORTED})"),
+                span,
+            );
+            for a in args {
+                self.infer(&a.value);
+            }
+            return Ty::Unknown;
+        }
+        if let Some(a) = args.iter().find(|a| a.name.is_some()) {
+            self.error(
+                ErrorCode::ZAP4023,
+                format!(
+                    "set.{name}() takes no keyword arguments (its arguments are \
+                     positional-only); unknown keyword `{}`",
+                    a.name.as_deref().unwrap_or_default()
+                ),
+                expr_span(&a.value),
+            );
+            for a in args {
+                self.infer(&a.value);
+            }
+            return self.set_method_result(name, elem);
+        }
+        let arity = |s: &mut Self, want: usize, sig: &str| -> bool {
+            if args.len() != want {
+                s.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "set.{sig} takes {} argument{}, got {}",
+                        if want == 0 {
+                            "no".to_string()
+                        } else {
+                            want.to_string()
+                        },
+                        if want == 1 { "" } else { "s" },
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    s.infer(&a.value);
+                }
+                return false;
+            }
+            true
+        };
+        match name {
+            "add" | "remove" | "discard" => {
+                if arity(self, 1, &format!("{name}(x)")) {
+                    check_val(self, &args[0]);
+                }
+            }
+            "pop" | "clear" | "copy" => {
+                arity(self, 0, &format!("{name}()"));
+            }
+            "reserve" => {
+                if arity(self, 1, "reserve(n)") {
+                    let at = self.infer(&args[0].value);
+                    if !at.is_int() && !matches!(at, Ty::Unknown) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            format!("set.reserve(n) expects an integer, found {}", at.display()),
+                            expr_span(&args[0].value),
+                        );
+                    }
+                }
+            }
+            "symmetric_difference"
+            | "symmetric_difference_update"
+            | "issubset"
+            | "issuperset"
+            | "isdisjoint" => {
+                if arity(self, 1, &format!("{name}(other)")) {
+                    check_other(self, &args[0]);
+                }
+            }
+            // `*others`: zero or more iterables.
+            _ => {
+                for a in args {
+                    check_other(self, a);
+                }
+            }
+        }
+        self.set_method_result(name, elem)
+    }
+
+    /// The result type of a (known) built-in `set[T]` method (#2480).
+    fn set_method_result(&self, name: &str, elem: &Ty) -> Ty {
+        match name {
+            "pop" => elem.clone(),
+            "copy" | "union" | "intersection" | "difference" | "symmetric_difference" => {
+                Ty::Set(Box::new(elem.clone()))
+            }
+            "issubset" | "issuperset" | "isdisjoint" => Ty::Bool,
+            _ => Ty::Unit,
+        }
+    }
+
     /// Built-in `oset[T]` methods (#983):
     ///   `add(x)`        (-> unit; x assignable to T)
     ///   `contains(x)`   (-> bool; `x in s` is the idiomatic form)
@@ -20296,7 +20878,7 @@ impl Checker {
 
     /// Is `t` a tier-1 (all-constant) enum, convertible to/from an integer?
     fn is_tier1_enum(&self, t: &Ty) -> bool {
-        matches!(t, Ty::Named(n) if self.enums.get(n).is_some_and(|e| !e.is_sum))
+        matches!(t, Ty::Named(n, _) if self.enums.get(n).is_some_and(|e| !e.is_sum))
     }
 
     /// Type-check and arity-check a struct field constructor `StructName(args)`
@@ -20399,7 +20981,7 @@ impl Checker {
             for a in args {
                 self.infer(&a.value);
             }
-            return Ty::Named(enum_name.to_string());
+            return Ty::Named(enum_name.to_string(), vec![]);
         };
         let positional = args.iter().filter(|a| a.name.is_none()).count();
         if positional > v.fields.len() {
@@ -20464,7 +21046,7 @@ impl Checker {
         if enum_name == "Optional" {
             return Ty::Optional(Box::new(optional_payload.unwrap_or(Ty::Unknown)));
         }
-        Ty::Named(enum_name.to_string())
+        Ty::Named(enum_name.to_string(), vec![])
     }
 
     /// Type-check one `match` arm's pattern against the scrutinee type,
@@ -20640,7 +21222,7 @@ impl Checker {
                 // check. A non-enum scrutinee (`Unknown`, a scalar) is left
                 // unchecked here, as before.
                 let scrut_mismatch = match scrut {
-                    Ty::Named(sn) => sn != enum_name,
+                    Ty::Named(sn, _) => sn != enum_name,
                     _ if Self::is_optional_ty(scrut) => enum_name != "Optional",
                     _ => false,
                 };
@@ -20814,7 +21396,7 @@ fn mirror_rich_order(dunder: &str) -> &'static str {
 fn is_lazy_eq_mapping_name(ty: &Ty) -> bool {
     matches!(
         ty,
-        Ty::Named(name) if matches!(name.as_str(), "DefaultDict" | "OrderedMap" | "ChainMap")
+        Ty::Named(name, _) if matches!(name.as_str(), "DefaultDict" | "OrderedMap" | "ChainMap")
     )
 }
 
@@ -20823,7 +21405,7 @@ fn is_lazy_eq_mapping_name(ty: &Ty) -> bool {
 fn is_collection_mapping_name(ty: &Ty) -> bool {
     matches!(
         ty,
-        Ty::Named(name)
+        Ty::Named(name, _)
             if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap")
     )
 }
@@ -27731,7 +28313,7 @@ def main():
         let info = c.interfaces.get("Container").expect("Container registered");
         assert_eq!(info.generics, vec!["E".to_string()]);
         let (_, get) = info.methods.iter().find(|(n, _)| n == "get").unwrap();
-        assert_eq!(get.ret, Ty::Named("E".to_string()));
+        assert_eq!(get.ret, Ty::Named("E".to_string(), vec![]));
     }
 
     #[test]
@@ -27799,12 +28381,12 @@ def main():
         let (_, next) = it.methods.iter().find(|(n, _)| n == "__next__").unwrap();
         assert_eq!(
             next.ret,
-            Ty::Tuple(vec![Ty::Named("T".to_string()), Ty::Bool])
+            Ty::Tuple(vec![Ty::Named("T".to_string(), vec![]), Ty::Bool])
         );
         let ib = c.interfaces.get("Iterable").expect("Iterable registered");
         assert_eq!(ib.generics, vec!["T".to_string()]);
         let (_, iter) = ib.methods.iter().find(|(n, _)| n == "__iter__").unwrap();
-        assert_eq!(iter.ret, Ty::Named("Iterator".to_string()));
+        assert_eq!(iter.ret, Ty::Named("Iterator".to_string(), vec![]));
     }
 
     #[test]
@@ -28477,7 +29059,10 @@ def main():
         let (name, bound) = &bounds[0];
         assert_eq!(name, "T");
         assert_eq!(bound.iface, "Scaler");
-        assert_eq!(bound.args, vec![Ty::Float64, Ty::Named("T".to_string())]);
+        assert_eq!(
+            bound.args,
+            vec![Ty::Float64, Ty::Named("T".to_string(), vec![])]
+        );
     }
 
     #[test]
@@ -28526,7 +29111,7 @@ def main():
         let info = c.interfaces.get("Producer").expect("Producer registered");
         assert_eq!(info.assoc_types, vec!["Out".to_string()]);
         let (_, make) = info.methods.iter().find(|(n, _)| n == "make").unwrap();
-        assert_eq!(make.ret, Ty::Named("Out".to_string()));
+        assert_eq!(make.ret, Ty::Named("Out".to_string(), vec![]));
     }
 
     #[test]

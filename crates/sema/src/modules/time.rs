@@ -58,7 +58,7 @@ fn expect_duration1(checker: &mut Checker, method: &str, args: &[Arg], span: Spa
         return;
     }
     let at = checker.infer(&args[0].value);
-    if !matches!(&at, Ty::Named(n) if n == DURATION) && !matches!(at, Ty::Unknown) {
+    if !matches!(&at, Ty::Named(n, _) if n == DURATION) && !matches!(at, Ty::Unknown) {
         checker.error(
             ErrorCode::ZAP4024,
             format!("time.{method}() expects a Duration, found {}", at.display()),
@@ -126,7 +126,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "get_clock_info" => {
             positional_only(checker, method, args);
             expect_typed_args(checker, "time", method, args, 1, &[Ty::Str], span);
-            Some(Ty::Named("ClockInfo".to_string()))
+            Some(Ty::Named("ClockInfo".to_string(), vec![]))
         }
         "gmtime" | "localtime" | "ctime" => {
             positional_only(checker, method, args);
@@ -220,18 +220,18 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // tick delivers the monotonic-ns instant, on a fixed schedule.
         "ticker" => {
             expect_duration1(checker, "ticker", args, span);
-            Some(Ty::Named("Ticker".to_string()))
+            Some(Ty::Named("Ticker".to_string(), vec![]))
         }
         // time.since(start_ns) -> Duration: elapsed since a saved monotonic_ns()
         // reading, as a typed Duration (#1055).
         "since" => {
             expect_numeric1(checker, method, args, span, false);
-            Some(Ty::Named(DURATION.to_string()))
+            Some(Ty::Named(DURATION.to_string(), vec![]))
         }
         // --- duration unit constructors (-> Duration, #1047) ---
         "seconds" | "millis" | "micros" | "nanos" => {
             expect_numeric1(checker, method, args, span, method != "nanos");
-            Some(Ty::Named(DURATION.to_string()))
+            Some(Ty::Named(DURATION.to_string(), vec![]))
         }
         // --- duration unit converters (Duration -> unit as float, #1047) ---
         "to_seconds" | "to_millis" | "to_micros" => {
@@ -297,7 +297,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     }
                 }
             }
-            Some(Ty::Named(DURATION.to_string()))
+            Some(Ty::Named(DURATION.to_string(), vec![]))
         }
         // Internal: Python-normalized `timedelta` accessors backing the prelude
         // `Duration.days()` / `.seconds()` / `.microseconds()` methods (#1750) —
@@ -320,5 +320,5 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
 }
 
 fn struct_time_ty() -> Ty {
-    Ty::Named("StructTime".to_string())
+    Ty::Named("StructTime".to_string(), vec![])
 }

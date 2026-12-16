@@ -30,21 +30,21 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 pub(crate) const LOGGER: &str = "$logging_logger";
 
 fn logger_ty() -> Ty {
-    Ty::Named(LOGGER.into())
+    Ty::Named(LOGGER.into(), vec![])
 }
 
 pub(crate) fn is_logger(ty: &Ty) -> bool {
-    matches!(ty, Ty::Named(name) if name == LOGGER)
+    matches!(ty, Ty::Named(name, _) if name == LOGGER)
 }
 
 pub(crate) const HANDLER: &str = "$logging_handler";
 
 fn handler_ty() -> Ty {
-    Ty::Named(HANDLER.into())
+    Ty::Named(HANDLER.into(), vec![])
 }
 
 pub(crate) fn is_handler(ty: &Ty) -> bool {
-    matches!(ty, Ty::Named(name) if name == HANDLER)
+    matches!(ty, Ty::Named(name, _) if name == HANDLER)
 }
 
 pub(crate) const FORMATTER: &str = "$logging_formatter";
@@ -52,12 +52,12 @@ pub(crate) const FILTER: &str = "$logging_filter";
 pub(crate) const RECORD: &str = "$logging_record";
 
 fn object_type(name: &str) -> Ty {
-    Ty::Named(name.into())
+    Ty::Named(name.into(), vec![])
 }
 
 pub(crate) fn record_kind(ty: &Ty) -> Option<&'static str> {
     match ty {
-        Ty::Named(name) => match name.as_str() {
+        Ty::Named(name, _) => match name.as_str() {
             FORMATTER => Some("Formatter"),
             FILTER => Some("Filter"),
             RECORD => Some("LogRecord"),
