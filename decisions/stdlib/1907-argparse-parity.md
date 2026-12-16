@@ -11,3 +11,17 @@ A string default for a list destination is a single list element, and
 and `extend` accumulate. Zap exposes these results through a flat
 `list[str]`, including when `append` consumes more than one value per
 occurrence. Python retains the individual occurrences as nested lists.
+
+## Static types (#1916)
+
+`type="bool"` accepts case-insensitive `true` and `false`. Use
+`get_bool(name)` or `get_bool_list(name)` to read the result. Other strings
+raise a parse error. Python's `type=bool` tests string truthiness, so even
+`"false"` is true there. A default used during parsing is checked against
+the same type and choices as an argv value.
+
+Numeric arities and declaration defaults keep the string spelling
+(`nargs="2"`, `default="3"`), and list defaults use the scalar seed
+described above. Use `has(name)` before calling a numeric getter on an
+optional argument with no default. Typed scalar getters retain their return
+types.

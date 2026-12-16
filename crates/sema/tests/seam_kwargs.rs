@@ -3009,6 +3009,22 @@ fn argparse_add_argument_unknown_keyword_rejected() {
     );
 }
 
+#[test]
+fn argparse_namespace_bool_getters_bind_name() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    p.add_argument(\"--flag\", type=\"bool\")\n    \
+         auto ns = p.parse_args([\"--flag\", \"TRUE\"])\n    \
+         ns.get_bool(name=\"flag\")\n    ns.get_bool_list(name=\"flag\")\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = argparse.ArgumentParser()\n    auto ns = p.parse_args([])\n    \
+             ns.get_bool(dest=\"flag\")\n",
+        ),
+        "ZAP4023",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // xml — DOM parse / serialize / construct.
 // ---------------------------------------------------------------------------

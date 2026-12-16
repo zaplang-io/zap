@@ -4761,7 +4761,17 @@ struct Namespace:
 
     # A boolean flag's value (True once the flag was seen, else its default).
     def get_flag(self, str name) -> bool:
-        return self._vals[name] == \"true\"
+        return self._vals[name].lower() == \"true\"
+
+    # Read a boolean value or convert the elements of a boolean list.
+    def get_bool(self, str name) -> bool:
+        return __argparse_bool(self._vals[name]) == \"true\"
+
+    def get_bool_list(self, str name) -> list[bool]:
+        list[bool] out = []
+        for value in self.get_list(name):
+            out.append(__argparse_bool(value) == \"true\")
+        return out
 
     # The value as `bytes` — the raw argument string's UTF-8 encoding (#1655).
     def get_bytes(self, str name) -> bytes:
@@ -5533,6 +5543,8 @@ struct ArgumentParser:
     # `get`/`get_str` work even for a list binding.
     def _bind_value(self, Namespace ns, Argument a, str val):
         __argparse_check(a, val)
+        if a.kind == \"bool\":
+            val = __argparse_bool(val)
         if a.is_list:
             list[str] cur = []
             if a.dest in ns._lists:
@@ -5736,6 +5748,15 @@ struct ArgumentParser:
                         pos_i = pos_i + 1
         if not ns._help and not ns._version:
             self._check_required(ns, pos_i, mx_seen)
+            self._validate_defaults(ns)
+
+    def _validate_defaults(self, Namespace ns):
+        dict[str, bool] checked = {}
+        for a in self._ordered_args():
+            if a.dest not in checked:
+                checked[a.dest] = True
+                if not ns.has(a.dest) and (a.has_default or a.dest in self._defaults):
+                    __argparse_check(a, ns._vals[a.dest])
 
     # Enforce unmet positionals, required optionals, required mutually-exclusive
     # groups, and a required subparser (all as catchable raises). A `*`/`?`/`...`
@@ -5921,6 +5942,13 @@ def __argparse_is_negnum(str tok) -> bool:
         return True
     return ip.isdigit()
 
+# Zap boolean arguments accept explicit true/false spellings.
+def __argparse_bool(str value) -> str:
+    auto lowered = value.lower()
+    if lowered != \"true\" and lowered != \"false\":
+        raise ValueError(\"invalid bool value: \" + repr(value))
+    return lowered
+
 # Convert a value to the canonical form used for choice comparison (#1713 G10),
 # so e.g. an int choice \"1\" matches the supplied \"01\".
 def __argparse_canon(str kind, str v) -> str:
@@ -5930,6 +5958,8 @@ def __argparse_canon(str kind, str v) -> str:
         return str(float(v))
     elif kind == \"bigint\":
         return str(bigint(v))
+    elif kind == \"bool\":
+        return __argparse_bool(v)
     return v
 
 # Validate a value against an argument's declared type and choices (raises a
@@ -5945,6 +5975,8 @@ def __argparse_check(Argument a, str val):
         bigint(val)
     elif a.kind == \"complex\":
         complex(val)
+    elif a.kind == \"bool\":
+        __argparse_bool(val)
     elif a.kind == \"char\":
         if len(val) != 1:
             raise \"argument \" + a.name + \": invalid char value: '\" + val + \"'\"

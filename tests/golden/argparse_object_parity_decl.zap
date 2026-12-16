@@ -102,6 +102,38 @@ def list_and_shared_defaults():
     assert p.parse_args([]).get_list("tag") == ["base"]
 
 
+def bool_values_and_defaults():
+    auto p = argparse.ArgumentParser(prog="p")
+    p.add_argument("--enable", type="bool", default="TRUE", choices=["true", "false"])
+    p.add_argument("--items", type="bool", action="append")
+    assert p.parse_args([]).get_bool(name="enable")
+    auto ns = p.parse_args(["--enable", "FaLsE", "--items", "True", "--items", "false"])
+    assert not ns.get_flag("enable")
+    assert ns.get_bool_list("items") == [True, False]
+    auto q = argparse.ArgumentParser(prog="q")
+    q.add_argument("--number", type="int", default="bad")
+    assert q.parse_args(["--number", "3"]).get_int("number") == 3
+    try:
+        q.parse_args([])
+        print("unexpected default")
+    except ValueError:
+        pass
+    try:
+        p.parse_args(["--enable", "banana"])
+        print("unexpected boolean")
+    except ValueError:
+        pass
+    q.set_default("number", "2")
+    assert q.parse_args([]).get_int("number") == 2
+    auto r = argparse.ArgumentParser(prog="r")
+    r.add_argument("--number", type="int", choices=["1", "2"], default="3")
+    try:
+        r.parse_args([])
+        print("unexpected default choice")
+    except Exception:
+        pass
+
+
 def main():
     store_const_count_append()
     print("---")
@@ -113,3 +145,4 @@ def main():
     print("---")
     version_action()
     list_and_shared_defaults()
+    bool_values_and_defaults()
