@@ -5,7 +5,7 @@ use zapc_syntax::ast;
 
 use super::support::{
     call_bool, call_bool_throwing, call_ret, call_void, line_reader_wrap, lower_args,
-    writer_new_wrap,
+    stream_handle, wrap_handle, writer_new_wrap,
 };
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
@@ -53,8 +53,67 @@ fn lower(
         let arg = args
             .first()
             .ok_or_else(|| err("io.lines expects 1 argument"))?;
-        let (h, _) = lowerer.expr(&arg.value)?;
+        let (h, t) = lowerer.expr(&arg.value)?;
+        // #1805: a LineReader argument passes through unchanged.
+        if matches!(t, Ty::Struct(_)) {
+            return Ok(Some((h, t)));
+        }
         return Ok(Some(line_reader_wrap(lowerer, h)?));
+    }
+    // io.readline / readall / readn take an io.Reader or a LineReader (#1805):
+    // read the handle out of the struct.
+    if matches!(method, "readline" | "readall" | "readn") {
+        let mut vals = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let (v, t) = lowerer.expr(&a.value)?;
+            vals.push(if i == 0 {
+                stream_handle(lowerer, v, t)
+            } else {
+                lowerer.coerce(v, t, Ty::I64)
+            });
+        }
+        let func = match method {
+            "readline" => "zap_io_readline",
+            "readall" => "zap_io_readall",
+            _ => "zap_io_readn",
+        };
+        return Ok(Some(call_ret(lowerer, func, vals, Ty::Ptr, true)));
+    }
+    // io.StringIO(initial_value="", newline="\n") / io.BytesIO(initial_bytes=b"")
+    // (#1809): build the runtime buffer and wrap it in the prelude struct. The
+    // seam binder leaves omitted trailing optionals absent, so pad them here;
+    // newline=None selects universal translation.
+    if method == "StringIO" {
+        let initial = match args.first() {
+            Some(a) => lowerer.expr(&a.value)?.0,
+            None => str_const(lowerer, b""),
+        };
+        let newline = match args.get(1) {
+            Some(a) if matches!(a.value, ast::Expr::None(_)) => {
+                str_const(lowerer, b"__zap_newline_default__")
+            }
+            Some(a) => lowerer.expr(&a.value)?.0,
+            None => str_const(lowerer, b"\n"),
+        };
+        let h = lowerer.new_value(Ty::Bytes);
+        lowerer.throwing_call(Some(h), "zap_io_sio_new", vec![initial, newline]);
+        return Ok(Some(wrap_handle(lowerer, "StringIO", h)?));
+    }
+    if method == "BytesIO" {
+        let initial = match args.first() {
+            Some(a) => lowerer.expr(&a.value)?.0,
+            None => {
+                let d = lowerer.new_value(Ty::Bytes);
+                lowerer.emit(Inst::StrConst {
+                    dest: d,
+                    bytes: Vec::new(),
+                });
+                d
+            }
+        };
+        let h = lowerer.new_value(Ty::Bytes);
+        lowerer.throwing_call(Some(h), "zap_io_bio_new", vec![initial]);
+        return Ok(Some(wrap_handle(lowerer, "BytesIO", h)?));
     }
     // `io.writer(fd)` builds a prelude `Writer` wrapper over a fresh buffered
     // writer handle (#1071, D-0240). Its argument is the fd; the allocation
@@ -114,9 +173,7 @@ fn lower(
         // kinds (#1074, D-0241). `readline`/`readall`/`readn`/`read` return the
         // data read (`str`), so they stay `Ty::Ptr`.
         "reader" => call_ret(lowerer, "zap_io_reader_new", a, Ty::Bytes, false),
-        "readline" => call_ret(lowerer, "zap_io_readline", a, Ty::Ptr, true),
-        "readall" => call_ret(lowerer, "zap_io_readall", a, Ty::Ptr, true),
-        "readn" => call_ret(lowerer, "zap_io_readn", a, Ty::Ptr, true),
+
         // Flat writer entry points (#1071, D-0240), called by the prelude
         // `Writer`. They do I/O and raise (closed writer / I/O error), so they
         // are throwing calls — a plain Call would make try/except unable to
@@ -130,6 +187,31 @@ fn lower(
         // #1807: LineReader.close_() / closed().
         "_reader_close" => call_void(lowerer, "zap_io_reader_close_", a, true),
         "_reader_closed" => call_bool_throwing(lowerer, "zap_io_reader_closed", a),
+        // #1811: LineReader.read / readline(size).
+        "_reader_read" => call_ret(lowerer, "zap_io_reader_read", a, Ty::Ptr, true),
+        "_reader_readline" => call_ret(lowerer, "zap_io_reader_readline_n", a, Ty::Ptr, true),
+        // #1809: StringIO / BytesIO delegates. All can raise (closed stream,
+        // bad seek), except the closed() queries.
+        "_sio_read" => call_ret(lowerer, "zap_io_sio_read", a, Ty::Ptr, true),
+        "_sio_readline" => call_ret(lowerer, "zap_io_sio_readline", a, Ty::Ptr, true),
+        "_sio_write" => call_ret(lowerer, "zap_io_sio_write", a, Ty::I64, true),
+        "_sio_seek" => call_ret(lowerer, "zap_io_sio_seek", a, Ty::I64, true),
+        "_sio_tell" => call_ret(lowerer, "zap_io_sio_tell", a, Ty::I64, true),
+        "_sio_truncate" => call_ret(lowerer, "zap_io_sio_truncate", a, Ty::I64, true),
+        "_sio_getvalue" => call_ret(lowerer, "zap_io_sio_getvalue", a, Ty::Ptr, true),
+        "_sio_close" => call_void(lowerer, "zap_io_sio_close", a, true),
+        "_sio_check" => call_void(lowerer, "zap_io_sio_check", a, true),
+        "_sio_closed" => call_bool(lowerer, "zap_io_sio_closed", a),
+        "_bio_read" => call_ret(lowerer, "zap_io_bio_read", a, Ty::Bytes, true),
+        "_bio_readline" => call_ret(lowerer, "zap_io_bio_readline", a, Ty::Bytes, true),
+        "_bio_write" => call_ret(lowerer, "zap_io_bio_write", a, Ty::I64, true),
+        "_bio_seek" => call_ret(lowerer, "zap_io_bio_seek", a, Ty::I64, true),
+        "_bio_tell" => call_ret(lowerer, "zap_io_bio_tell", a, Ty::I64, true),
+        "_bio_truncate" => call_ret(lowerer, "zap_io_bio_truncate", a, Ty::I64, true),
+        "_bio_getvalue" => call_ret(lowerer, "zap_io_bio_getvalue", a, Ty::Bytes, true),
+        "_bio_close" => call_void(lowerer, "zap_io_bio_close", a, true),
+        "_bio_check" => call_void(lowerer, "zap_io_bio_check", a, true),
+        "_bio_closed" => call_bool(lowerer, "zap_io_bio_closed", a),
         // Unified file object (#1791 #1796 #1798 #1794). All do I/O and can raise
         // (open failure, decode fault, closed-file / wrong-direction op, I/O
         // error), so they are throwing calls — except `_file_closed`, a pure

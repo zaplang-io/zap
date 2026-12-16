@@ -209,6 +209,14 @@ failure surfaces as an exception at the `print`.
 shared guarded writes and the stdout-before-raw-write ordering helper. File
 and owned-reader handles use their own pointer-free type descriptors so the
 collector never moves them and their fd-releasing finalizers stay valid.
+The same file holds the `io.StringIO` / `io.BytesIO` buffers (UCS-4 /
+byte arrays in `malloc`'d memory, freed by a finalizer). In sema, the io and
+sys handles are `Ty::IoHandle(kind)` (`zapc_sema_types::IoHandleKind`), the
+`NetHandle` / `TlsHandle` pattern: sema-only, `Ty::Bytes` at the IR level. The
+stream interfaces (`TextWriter`, …) and the `StdStream` / `StringIO` /
+`BytesIO` objects are prelude Zap in `crates/syntax/src/parser.rs`.
+`print(file=<object>)` lowers to that object's `write` / `flush` (direct call,
+or itable dispatch for an interface value).
 
 `hex` and its `crypto` aliases share type checking and lowering in the two
 `modules/hex.rs` facets. [`runtime/hex.inc.c`](../crates/codegen/src/runtime/hex.inc.c)

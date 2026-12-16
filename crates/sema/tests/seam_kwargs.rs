@@ -7732,3 +7732,37 @@ fn open_builtin_rejects_bad_arguments() {
         "ZAP4024",
     );
 }
+
+#[test]
+fn io_stringio_bytesio_keywords() {
+    // #1809: io.StringIO(initial_value="", newline="\n") / io.BytesIO(initial_bytes=b"").
+    assert_ok(&prog("    auto s = io.StringIO(initial_value=\"x\")\n"));
+    assert_ok(&prog("    auto s = io.StringIO(newline=\"\")\n"));
+    assert_ok(&prog("    auto s = io.StringIO(newline=None)\n"));
+    assert_ok(&prog(
+        "    auto s = io.StringIO(newline=\"\\r\\n\", initial_value=\"x\")\n",
+    ));
+    assert_ok(&prog("    auto s = io.StringIO(\"x\", newline=\"\\r\")\n"));
+    assert_ok(&prog(
+        "    auto s = io.StringIO()\n    auto t = io.StringIO(\"x\", \"\\n\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto b = io.BytesIO(initial_bytes=b\"x\")\n    auto c = io.BytesIO()\n",
+    ));
+    assert_code(
+        &prog("    auto s = io.StringIO(initial=\"x\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto s = io.StringIO(newlines=\"\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto b = io.BytesIO(initial=b\"x\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto s = io.StringIO(\"a\", initial_value=\"b\")\n"),
+        "ZAP4023",
+    );
+}

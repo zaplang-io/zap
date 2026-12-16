@@ -266,6 +266,11 @@ descriptor, and `seek` / `tell` / `truncate` / `seekable` with
 `with fs.open_reader(path) as r:` closes the file. See
 [open() modes](decisions/lang/1793-open-modes-signature.md) and
 [broken pipes and output order](decisions/stdlib/1801-broken-pipe-and-output-order.md).
+`io.StringIO` and `io.BytesIO` provide in-memory streams. Functions can
+accept any stream through the `TextWriter`, `TextReader`, `BinaryWriter` and
+`BinaryReader` interfaces, and `print(file=...)` accepts any `TextWriter`
+(`sys.stderr()`, a `File`, a `StringIO`, or your own type). See
+[stream interfaces](decisions/stdlib/1811-stream-interfaces.md).
 
 The experimental `threading` module helps migrate Python code that needs
 dedicated OS threads. It includes `Thread`, locks, events, conditions,

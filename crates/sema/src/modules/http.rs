@@ -41,6 +41,9 @@ enum ArgKind {
     Int,
     Bool,
     Handle,
+    /// An `io.Reader` handle (#1805): `request_from`'s body source and
+    /// `close_reader`'s argument.
+    Reader,
     Body,
     Headers,
     /// `respond`'s headers argument (#1998): a `dict[str, str]` **or** a
@@ -98,6 +101,10 @@ fn kind_accepts(kind: ArgKind, t: &Ty) -> bool {
                 | Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Conn)
                 | Ty::Unknown
         ),
+        ArgKind::Reader => matches!(
+            t,
+            Ty::IoHandle(zapc_sema_types::IoHandleKind::Reader) | Ty::Unknown
+        ),
         ArgKind::Body => {
             matches!(
                 t,
@@ -128,6 +135,7 @@ fn kind_name(kind: ArgKind) -> &'static str {
         ArgKind::Int => "int64",
         ArgKind::Bool => "bool",
         ArgKind::Handle => "a response/request/connection handle (bytes)",
+        ArgKind::Reader => "an io.Reader (io.reader(fd) / http.body_reader)",
         ArgKind::Body => "str or bytes",
         ArgKind::Headers => "dict[str, str]",
         ArgKind::RepeatableHeaders => "dict[str, str] or list[(str, str)]",
@@ -201,7 +209,7 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    use ArgKind::{Body, Bool, Handle, Headers, Int, RepeatableHeaders, Str};
+    use ArgKind::{Body, Bool, Handle, Headers, Int, Reader, RepeatableHeaders, Str};
     Some(match method {
         // --- client ---------------------------------------------------------
         // http.get(url[, headers], timeout=ms) -> response handle (#986/#280).
@@ -486,15 +494,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 method,
                 args,
                 3,
-                &[Str, Str, Handle, Headers, Int],
+                &[Str, Str, Reader, Headers, Int],
                 span,
             );
             Ty::Bytes
         }
-        // http.body_reader(resp) -> io reader handle over the response body.
+        // http.body_reader(resp) -> io.Reader over the response body (#1805).
         "body_reader" => {
             check_http(checker, method, args, 1, &[Handle], span);
-            Ty::Bytes
+            Ty::IoHandle(zapc_sema_types::IoHandleKind::Reader)
         }
         // http.read_request_stream(conn) -> request handle (body read on demand).
         "read_request_stream" => {
@@ -504,11 +512,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // http.req_body_reader(req) -> io reader handle over the request body.
         "req_body_reader" => {
             check_http(checker, method, args, 1, &[Handle], span);
-            Ty::Bytes
+            Ty::IoHandle(zapc_sema_types::IoHandleKind::Reader)
         }
         // http.close_reader(reader) -> unit: release an abandoned stream backend.
         "close_reader" => {
-            check_http(checker, method, args, 1, &[Handle], span);
+            check_http(checker, method, args, 1, &[Reader], span);
             Ty::Unit
         }
         // --- internal client-pool primitives (#990, prelude-only) -----------

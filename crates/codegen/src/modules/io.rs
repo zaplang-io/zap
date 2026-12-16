@@ -44,6 +44,56 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_io_reader_open", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_io_reader_close_", &[p.into()], None);
     cg.declare_rt("zap_io_reader_closed", &[p.into()], Some(i.into()));
+    // #1811: LineReader.read / readline(size).
+    cg.declare_rt("zap_io_reader_read", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_io_reader_readline_n",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
+    // #1809: io.StringIO / io.BytesIO buffers.
+    cg.declare_rt("zap_io_sio_new", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_io_bio_new", &[p.into()], Some(p.into()));
+    for kind in ["sio", "bio"] {
+        cg.declare_rt(
+            &format!("zap_io_{kind}_read"),
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        cg.declare_rt(
+            &format!("zap_io_{kind}_readline"),
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        cg.declare_rt(
+            &format!("zap_io_{kind}_write"),
+            &[p.into(), p.into()],
+            Some(i.into()),
+        );
+        cg.declare_rt(
+            &format!("zap_io_{kind}_seek"),
+            &[p.into(), i.into(), i.into()],
+            Some(i.into()),
+        );
+        cg.declare_rt(&format!("zap_io_{kind}_tell"), &[p.into()], Some(i.into()));
+        cg.declare_rt(
+            &format!("zap_io_{kind}_truncate"),
+            &[p.into(), i.into(), i.into()],
+            Some(i.into()),
+        );
+        cg.declare_rt(
+            &format!("zap_io_{kind}_getvalue"),
+            &[p.into()],
+            Some(p.into()),
+        );
+        cg.declare_rt(&format!("zap_io_{kind}_close"), &[p.into()], None);
+        cg.declare_rt(&format!("zap_io_{kind}_check"), &[p.into()], None);
+        cg.declare_rt(
+            &format!("zap_io_{kind}_closed"),
+            &[p.into()],
+            Some(i.into()),
+        );
+    }
     // Unified file object (#1791 #1796 #1798 #1794). `open()` builds a prelude
     // `File` over the handle `zap_io_file_open` returns; the flat `_file_*` ops
     // back the File methods. The handle is an opaque `bytes` pointer.
