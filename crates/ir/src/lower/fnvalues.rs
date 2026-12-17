@@ -533,7 +533,13 @@ impl<'a> FnLower<'a> {
         for name in free_names_of(params, body) {
             if let Some((slot, ty)) = self.lookup(&name) {
                 captures.names.push(name);
-                captures.values.push(self.load(slot, ty));
+                // A closure captures by value and may outlive this frame or be
+                // built again by a later loop iteration (#2508): an inline value
+                // struct / tuple local can point at a call's reused stack spill,
+                // so the closure record keeps a heap copy.
+                let cur = self.load(slot, ty);
+                let cur = self.persist_inline_aggregate(cur, ty);
+                captures.values.push(cur);
                 captures.types.push(ty);
             }
         }

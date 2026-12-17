@@ -32,15 +32,6 @@ fn lower_ok(src: &str) -> Module {
     module
 }
 
-/// Parse + lower `src`, returning the lower-error messages (empty on success).
-fn lower_errs(src: &str) -> Vec<String> {
-    let (ast, perrs, lerrs) = parse_str(src);
-    assert!(lerrs.is_empty(), "lex errors: {lerrs:?}");
-    assert!(perrs.is_empty(), "parse errors: {perrs:?}");
-    let (_m, errs) = lower_module(&ast);
-    errs.iter().map(|e| e.message.clone()).collect()
-}
-
 /// The ZIR type of the value produced by the first `Call`/`Invoke` to `symbol`
 /// anywhere in the module (its `dest`), looked up through the owning function's
 /// value-type table.
@@ -261,20 +252,21 @@ fn unbuffered_struct_channel_across_coroutines() {
     ));
 }
 
-/// A tuple channel element is still rejected cleanly (never an ICE): a tuple is
-/// a value aggregate whose channel-ABI boxing is a documented follow-up (#703).
+/// A tuple channel element lowers (#2514; it was rejected in #703): it interns
+/// as a struct element, so the receive reads back the tuple type.
 #[test]
-fn tuple_channel_element_still_rejected() {
-    let errs = lower_errs(
+fn tuple_channel_element_lowers() {
+    let m = lower_ok(
         "def main():\n\
-        \x20   auto c = channel[int, int]()\n\
-        \x20   print(0)\n",
+        \x20   auto c = channel[int, int](1)\n\
+        \x20   c <- (1, 2)\n\
+        \x20   auto got = <-c\n\
+        \x20   print(got[0] + got[1])\n",
     );
-    assert!(
-        errs.iter()
-            .any(|e| e.contains("tuple elements are not supported")),
-        "expected a clean tuple-element rejection, got {errs:?}"
-    );
+    assert!(matches!(
+        recv_result_ty(&m, "zap_chan_recv_ptr"),
+        Some(Ty::Struct(_))
+    ));
 }
 
 #[test]

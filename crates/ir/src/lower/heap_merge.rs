@@ -213,7 +213,11 @@ impl<'a> FnLower<'a> {
         let key = if let Some((sig, param)) = layout.key {
             let selector = b.field_get(0, layout.state, KEY, Ty::Func(sig));
             let arg = b.coerce(item, layout.element, param);
-            b.emit_closure_call(selector, sig, vec![arg])?.0
+            // The selector's result is held in the priority record past the
+            // next call of this site (#2508): an inline tuple key is a stack
+            // spill, so the record keeps a heap copy.
+            let (k, kt) = b.emit_closure_call(selector, sig, vec![arg])?;
+            b.persist_inline_aggregate(k, kt)
         } else {
             item
         };

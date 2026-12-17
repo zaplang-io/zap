@@ -4629,17 +4629,11 @@ def main():\n    \
     }
 
     #[test]
-    fn channel_ctor_tuple_element_is_clean_error_not_ice() {
-        // A channel stores uniform words; a tuple is a value aggregate whose
-        // delivery across the channel ABI is unimplemented, so the constructor
-        // rejects it cleanly (never an ICE) with a specific message.
-        let errs = lower_errs("def main():\n    auto c = channel[(int64, int64)]()\n");
-        assert!(!errs.is_empty(), "channel[(..)]() should be a clean error");
-        assert!(
-            errs.iter()
-                .any(|e| e.message.contains("tuple elements are not supported")),
-            "expected a channel-tuple diagnostic, got: {errs:?}"
-        );
+    fn channel_ctor_tuple_element_lowers() {
+        // A tuple element interns as a struct element (#2514; rejected before,
+        // #703): the send boxes it onto the heap, so it needs no special ABI.
+        let m = lower_ok("def main():\n    auto c = channel[(int64, int64)]()\n    print(0)\n");
+        assert!(format!("{m}").contains("@zap_chan_new"), "text:\n{m}");
     }
 
     #[test]
