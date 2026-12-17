@@ -1997,6 +1997,7 @@ impl Checker {
         // struct key is judged by its `__hash__` / `__eq__` once known.
         let resolved = self.resolve_type(ty);
         self.check_unhashable_keys(&resolved, span);
+        self.check_heap_elements(&resolved, span);
         // An `f32`/`float32` slot is a representation gap iff some collection node
         // gated for it holds `f32`/`float32` as a *direct* type argument — e.g.
         // `dict[f32, _]`, `set[f32]`, `list[list[f32]]` (the inner `list`). It is
@@ -2099,6 +2100,7 @@ impl Checker {
         // walk, since every collection expression's type flows through here.
         self.check_any_key_value(ty, span);
         self.check_unhashable_keys(ty, span);
+        self.check_heap_elements(ty, span);
         // `complex` is admitted as a *value* element (#928): a `list` element, a
         // `dict` VALUE, or a `channel` element — but not as a `dict`/`set` key or a
         // `heap` element (a hashed/ordered position; complex-as-key is a follow-up).
@@ -2168,6 +2170,39 @@ impl Checker {
         self.check_ctor_keys_inner(container, index, span, false)
     }
 
+    /// The element checks of an explicit-type constructor (`list`-like
+    /// `C[T]()` or `dict[K, V]()`) on the fully resolved written type
+    /// (#2517/#2518): the constructor itself resolves only simple names.
+    fn check_ctor_elements(&mut self, container: &str, index: &Expr, span: Span) {
+        let full = match (container, index) {
+            ("dict", Expr::Tuple(xs, _)) if xs.len() == 2 => {
+                match (ctor_type_expr(&xs[0]), ctor_type_expr(&xs[1])) {
+                    (Some(k), Some(v)) => Ty::Dict(
+                        Box::new(self.resolve_type(&k)),
+                        Box::new(self.resolve_type(&v)),
+                    ),
+                    _ => return,
+                }
+            }
+            (_, e) => match ctor_type_expr(e) {
+                Some(t) => {
+                    let t = Box::new(self.resolve_type(&t));
+                    match container {
+                        "heap" => Ty::Heap(t),
+                        "channel" => Ty::Chan(t),
+                        "deque" => Ty::Deque(t),
+                        "oset" => Ty::OSet(t),
+                        _ => Ty::Set(t),
+                    }
+                }
+                None => return,
+            },
+        };
+        if container == "heap" {
+            self.check_heap_elements(&full, span);
+        }
+    }
+
     fn check_ctor_keys_inner(&mut self, container: &str, index: &Expr, span: Span, names: bool) {
         let ty_expr = ctor_type_expr;
         // A bare name resolves in the constructor itself, and its key is
@@ -2184,6 +2219,51 @@ impl Checker {
         if let Some(t) = key {
             let k = self.resolve_type(&t);
             self.check_unhashable_keys(&Ty::Set(Box::new(k)), span);
+        }
+    }
+
+    /// A `heap[T]` element must be orderable (#2517): the #2490 sort rule
+    /// (numbers, `bool`, `char`, `str`, `bytes`, tier-1 enums, tuples of those,
+    /// ordered structs). Before, any other element (a list, an `Optional`,
+    /// `complex`) passed sema and failed in lowering with an unlocated
+    /// ZAP6001. `float32` keeps its own ZAP4027 and an unsigned element its
+    /// own ZAP4024 (#2518).
+    fn check_heap_elements(&mut self, ty: &Ty, span: Span) {
+        fn find(s: &Checker, ty: &Ty) -> Option<Ty> {
+            match ty {
+                Ty::Heap(e) => {
+                    // `float32` and the unsigned widths keep their own
+                    // collection-element errors (ZAP4027, #2518).
+                    let ok =
+                        matches!(e.as_ref(), Ty::Float32) || e.is_unsigned() || s.sort_orderable(e);
+                    if ok {
+                        find(s, e)
+                    } else {
+                        Some((**e).clone())
+                    }
+                }
+                Ty::List(e)
+                | Ty::Set(e)
+                | Ty::OSet(e)
+                | Ty::Chan(e)
+                | Ty::Deque(e)
+                | Ty::Optional(e) => find(s, e),
+                Ty::Dict(k, v) => find(s, k).or_else(|| find(s, v)),
+                Ty::Tuple(es) => es.iter().find_map(|e| find(s, e)),
+                _ => None,
+            }
+        }
+        if let Some(e) = find(self, ty) {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "heap[{}] is not supported: a heap element must be orderable — an int, \
+                     float, str, bytes, char, bool, tier-1 enum, a tuple of those, or a \
+                     struct with @derive(Ord) / __cmp__",
+                    e.display()
+                ),
+                span,
+            );
         }
     }
 
@@ -14946,6 +15026,9 @@ impl Checker {
             // selecting heap direction.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "heap") {
                 let elem = self.heap_type_operand(index);
+                // The written element type, fully resolved (#2517): the
+                // operand above keeps only scalars, names and tuples of them.
+                self.check_ctor_elements("heap", index, span);
                 for (i, a) in args.iter().enumerate() {
                     let at = self.infer(&a.value);
                     match a.name.as_deref() {
@@ -23017,7 +23100,7 @@ fn expr_span(e: &Expr) -> Span {
 }
 
 /// A constructor's written type argument (`set[T]()`, `heap[T]()`) as an
-/// [`ast::Type`] (#2516): like [`expr_type_arg`], plus a parenthesized
+/// [`ast::Type`] (#2516/#2517): like [`expr_type_arg`], plus a parenthesized
 /// tuple type, which the subscript parses as a tuple expression.
 fn ctor_type_expr(e: &Expr) -> Option<Type> {
     match e {
