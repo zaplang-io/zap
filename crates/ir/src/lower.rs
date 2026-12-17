@@ -8025,7 +8025,12 @@ fn lower_init_globals(
         let shareable = match ty {
             Some(ast::Type::Named { name, .. }) => ctx.name_is_shareable(name),
             _ => match declared {
-                Ty::Struct(sid) => ctx.name_is_shareable(&ctx.names[sid as usize]),
+                // A tuple global (#2513) has an interned tuple sid past the
+                // named-struct table, and no nominal name to be `@shareable`.
+                Ty::Struct(sid) => ctx
+                    .names
+                    .get(sid as usize)
+                    .is_some_and(|n| ctx.name_is_shareable(n)),
                 _ => false,
             },
         };
