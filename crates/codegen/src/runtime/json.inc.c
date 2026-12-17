@@ -348,6 +348,33 @@ static int64_t zap_json_byte_offset(const unsigned char *data, int64_t len, int6
     return seen == chars ? len : -1;
 }
 
+/* The byte offset where the first ill-formed UTF-8 sequence in data[from, to)
+ * starts, or -1. Strict like zap_utf8_valid (no overlongs, surrogates or code
+ * points above U+10FFFF), but it always reports the sequence's first byte:
+ * zap_utf8_valid reports the offending continuation byte instead, which is not
+ * the position CPython's decoder names. */
+static int64_t zap_json_utf8_bad(const unsigned char *data, int64_t from, int64_t to) {
+    int64_t i = from;
+    while (i < to) {
+        unsigned char c = data[i];
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        int width = (c >= 0xc2 && c <= 0xdf) ? 2 : (c >= 0xe0 && c <= 0xef) ? 3
+            : (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
+        if (width == 0 || i + width > to) return i;
+        unsigned char lo = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80;
+        unsigned char hi = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+        if (data[i + 1] < lo || data[i + 1] > hi) return i;
+        for (int k = 2; k < width; k++) {
+            if ((data[i + k] & 0xc0) != 0x80) return i;
+        }
+        i += width;
+    }
+    return -1;
+}
+
 /* CPython's UnicodeDecodeError text for the invalid UTF-8 sequence that
  * starts at byte `bad`: a byte that cannot start a sequence, a sequence cut
  * off by the end of the input, or a byte that cannot continue it. Like
@@ -418,14 +445,12 @@ static void *zap_json_open(void *s, int prefix, int64_t idx) {
         }
         int ok = zap_json_check_value(&check, 0);
         int64_t stop = ok ? check.pos : check.len;
-        if (!zap_utf8_valid(check.data + start, stop - start, &bad)) {
-            zap_json_raise_utf8(check.data, check.len, start + bad);
-        }
+        bad = zap_json_utf8_bad(check.data, start, stop);
+        if (bad >= 0) zap_json_raise_utf8(check.data, check.len, bad);
         if (!ok) zap_json_raise_error(s, &check);
     } else {
-        if (!zap_utf8_valid(check.data, check.len, &bad)) {
-            zap_json_raise_utf8(check.data, check.len, bad);
-        }
+        bad = zap_json_utf8_bad(check.data, 0, check.len);
+        if (bad >= 0) zap_json_raise_utf8(check.data, check.len, bad);
         if (check.len >= 3 && memcmp(check.data, "\xef\xbb\xbf", 3) == 0) {
             zap_json_invalid(&check, "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0);
             zap_json_raise_error(s, &check);

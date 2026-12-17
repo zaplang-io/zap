@@ -95,29 +95,6 @@ void zap_panic_typed(int64_t type_id, void *message) {
     zap_panic(message);
 }
 
-/* Strict UTF-8 check with the runtime's contract (bytes.inc.c): returns 0 and
- * sets *bad to the start of the first ill-formed sequence. */
-int zap_utf8_valid(const unsigned char *d, int64_t n, int64_t *bad) {
-    int64_t i = 0;
-    while (i < n) {
-        unsigned char c = d[i];
-        int w = c < 0x80 ? 1 : (c >= 0xc2 && c <= 0xdf) ? 2
-            : (c >= 0xe0 && c <= 0xef) ? 3 : (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
-        if (w == 0 || i + w > n) break;
-        unsigned char lo = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80;
-        unsigned char hi = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
-        int ok = 1;
-        for (int k = 1; k < w && ok; k++) {
-            unsigned char cc = d[i + k];
-            ok = k == 1 ? (cc >= lo && cc <= hi) : (cc & 0xc0) == 0x80;
-        }
-        if (!ok) break;
-        i += w;
-    }
-    if (i == n) return 1;
-    if (bad) *bad = i;
-    return 0;
-}
 int zap_utf8_encode(int32_t cp, char *out) {
     (void)cp;
     (void)out;
