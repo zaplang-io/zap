@@ -903,6 +903,13 @@ struct Checker {
     /// error the program never mentions. Set only around definition-time
     /// signature/field collection in [`Self::collect_types`]; empty elsewhere.
     def_type_params: Vec<String>,
+    /// How many `comptime for` bodies enclose the statement being checked
+    /// (#2516/#2517/#2518). A body unrolled per reflected field holds
+    /// branches that only instantiate for a matching field type (`if comptime
+    /// f.ty.elem.name == "uint64": list[uint64] xs = []` in the bundled
+    /// `serde`), so the collection element checks skip it; lowering still
+    /// refuses an element type that an instantiated branch really uses.
+    comptime_for_depth: u32,
     ret_ty: Ty,
     /// `true` while checking the body of a generator function (a free `def`
     /// whose body contains `yield`, I#67/D-0026). Gates `yield`/`return`
@@ -1032,6 +1039,10 @@ impl AnalysisFacts {
 /// [`Checker::register_generators`]). Prefixed with `$` so it can never collide
 /// with a user type.
 const GENEXPR_ITER_TYPE: &str = "$genexpr";
+
+/// The methods of the built-in `dict`, for the "has no method" diagnostic.
+const DICT_METHODS: &str =
+    "keys, values, items, copy, get, reserve, update, pop, popitem, setdefault, clear";
 
 const BUILTINS: &[&str] = &[
     "print",
@@ -1993,6 +2004,12 @@ impl Checker {
         let span = match ty {
             Type::Named { span, .. } | Type::Tuple { span, .. } | Type::Func { span, .. } => *span,
         };
+        // An unhashable key / element in an annotation (#2516): resolved, so a
+        // struct key is judged by its `__hash__` / `__eq__` once known.
+        let resolved = self.resolve_type(ty);
+        self.check_unhashable_keys(&resolved, span);
+        self.check_heap_elements(&resolved, span);
+        self.check_unsigned_elements(&resolved, span);
         // An `f32`/`float32` slot is a representation gap iff some collection node
         // gated for it holds `f32`/`float32` as a *direct* type argument — e.g.
         // `dict[f32, _]`, `set[f32]`, `list[list[f32]]` (the inner `list`). It is
@@ -2094,6 +2111,9 @@ impl Checker {
         // `Any` as a hashed/ordered KEY (#1728) is gated on the same resolved-type
         // walk, since every collection expression's type flows through here.
         self.check_any_key_value(ty, span);
+        self.check_unhashable_keys(ty, span);
+        self.check_heap_elements(ty, span);
+        self.check_unsigned_elements(ty, span);
         // `complex` is admitted as a *value* element (#928): a `list` element, a
         // `dict` VALUE, or a `channel` element — but not as a `dict`/`set` key or a
         // `heap` element (a hashed/ordered position; complex-as-key is a follow-up).
@@ -2132,6 +2152,301 @@ impl Checker {
                 span,
             );
         }
+    }
+
+    /// Reject an unhashable `dict` key / `set` / `oset` element (#2516), as
+    /// CPython raises `TypeError: unhashable type`. Before, `dict[list[int64],
+    /// V]` compiled and hashed the list pointer as a `str`, and `set[list[..]]`
+    /// or a struct key without `__hash__` failed in lowering, unlocated.
+    /// `collections.Counter[K]` / `defaultdict[K, V]` / `ChainMap[K, V]` key a
+    /// dict by their first type argument, so it is checked too.
+    fn check_unhashable_keys(&mut self, ty: &Ty, span: Span) {
+        if self.comptime_for_depth > 0 {
+            return;
+        }
+        let mut found: Option<(Ty, String)> = None;
+        self.find_unhashable_key(ty, &mut found);
+        if let Some((key, why)) = found {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "{} cannot be a dict key or a set / oset element: {why}",
+                    key.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// The unhashable-key check (#2516) for an explicit-type constructor
+    /// `set[T]()` / `oset[T]()` / `dict[K, V]()`, whose element types the
+    /// constructor itself resolves only for simple names: resolve the written
+    /// type argument fully (a `list[..]`, a tuple, an `Optional[..]`) here.
+    fn check_ctor_unhashable_keys(&mut self, container: &str, index: &Expr, span: Span) {
+        self.check_ctor_keys_inner(container, index, span, false)
+    }
+
+    /// The element checks of an explicit-type constructor (`list`-like
+    /// `C[T]()` or `dict[K, V]()`) on the fully resolved written type
+    /// (#2517/#2518): the constructor itself resolves only simple names.
+    fn check_ctor_elements(&mut self, container: &str, index: &Expr, span: Span) {
+        let full = match (container, index) {
+            ("dict", Expr::Tuple(xs, _)) if xs.len() == 2 => {
+                match (ctor_type_expr(&xs[0]), ctor_type_expr(&xs[1])) {
+                    (Some(k), Some(v)) => Ty::Dict(
+                        Box::new(self.resolve_type(&k)),
+                        Box::new(self.resolve_type(&v)),
+                    ),
+                    _ => return,
+                }
+            }
+            (_, e) => match ctor_type_expr(e) {
+                Some(t) => {
+                    let t = Box::new(self.resolve_type(&t));
+                    match container {
+                        "heap" => Ty::Heap(t),
+                        "channel" => Ty::Chan(t),
+                        "deque" => Ty::Deque(t),
+                        "oset" => Ty::OSet(t),
+                        _ => Ty::Set(t),
+                    }
+                }
+                None => return,
+            },
+        };
+        self.check_unsigned_elements(&full, span);
+        if container == "heap" {
+            self.check_heap_elements(&full, span);
+        }
+    }
+
+    fn check_ctor_keys_inner(&mut self, container: &str, index: &Expr, span: Span, names: bool) {
+        let ty_expr = ctor_type_expr;
+        // A bare name resolves in the constructor itself, and its key is
+        // checked with the constructed type; only a compound argument is new.
+        let key = match (container, index) {
+            ("dict", Expr::Tuple(xs, _))
+                if xs.len() == 2 && (names || !matches!(xs[0], Expr::Name(..))) =>
+            {
+                ty_expr(&xs[0])
+            }
+            ("set" | "oset", e) if names || !matches!(e, Expr::Name(..)) => ty_expr(e),
+            _ => None,
+        };
+        if let Some(t) = key {
+            let k = self.resolve_type(&t);
+            self.check_unhashable_keys(&Ty::Set(Box::new(k)), span);
+        }
+    }
+
+    /// A `heap[T]` element must be orderable (#2517): the #2490 sort rule
+    /// (numbers, `bool`, `char`, `str`, `bytes`, tier-1 enums, tuples of those,
+    /// ordered structs). Before, any other element (a list, an `Optional`,
+    /// `complex`) passed sema and failed in lowering with an unlocated
+    /// ZAP6001. `float32` keeps its own ZAP4027 and an unsigned element its
+    /// own ZAP4024 (#2518).
+    fn check_heap_elements(&mut self, ty: &Ty, span: Span) {
+        if self.comptime_for_depth > 0 {
+            return;
+        }
+        fn find(s: &Checker, ty: &Ty) -> Option<Ty> {
+            match ty {
+                Ty::Heap(e) => {
+                    // `float32` and the unsigned widths keep their own
+                    // collection-element errors (ZAP4027, #2518).
+                    let ok =
+                        matches!(e.as_ref(), Ty::Float32) || e.is_unsigned() || s.sort_orderable(e);
+                    if ok {
+                        find(s, e)
+                    } else {
+                        Some((**e).clone())
+                    }
+                }
+                Ty::List(e)
+                | Ty::Set(e)
+                | Ty::OSet(e)
+                | Ty::Chan(e)
+                | Ty::Deque(e)
+                | Ty::Optional(e) => find(s, e),
+                Ty::Dict(k, v) => find(s, k).or_else(|| find(s, v)),
+                Ty::Tuple(es) => es.iter().find_map(|e| find(s, e)),
+                _ => None,
+            }
+        }
+        if let Some(e) = find(self, ty) {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "heap[{}] is not supported: a heap element must be orderable — an int, \
+                     float, str, bytes, char, bool, tier-1 enum, a tuple of those, or a \
+                     struct with @derive(Ord) / __cmp__",
+                    e.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// An unsigned integer is not yet a collection element (#2518, a
+    /// follow-up of #552): the uniform element word reads back as a signed
+    /// `int64`, so a `uint64` above `INT64_MAX` would mis-render. Rejected in
+    /// sema at the type, like a `bigint` element, instead of an unlocated
+    /// ZAP6001 from lowering. A struct / tuple / `Optional` *field* of an
+    /// unsigned type is fine; only a direct element, key or value is not.
+    fn check_unsigned_elements(&mut self, ty: &Ty, span: Span) {
+        if self.comptime_for_depth > 0 {
+            return;
+        }
+        fn find(ty: &Ty) -> Option<Ty> {
+            let direct = |e: &Ty| -> Option<Ty> {
+                if e.is_unsigned() {
+                    Some(e.clone())
+                } else {
+                    find(e)
+                }
+            };
+            match ty {
+                Ty::List(e)
+                | Ty::Set(e)
+                | Ty::OSet(e)
+                | Ty::Heap(e)
+                | Ty::Deque(e)
+                | Ty::Chan(e)
+                | Ty::VarTuple(e) => direct(e),
+                Ty::Dict(k, v) => direct(k).or_else(|| direct(v)),
+                Ty::Tuple(es) => es.iter().find_map(find),
+                Ty::Optional(e) => find(e),
+                _ => None,
+            }
+        }
+        if let Some(e) = find(ty) {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "{} is not supported as a collection element yet: an element word \
+                     reads back as a signed int64 (use int64, a struct / tuple field, or \
+                     array[{}] for dense data)",
+                    e.display(),
+                    e.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    fn find_unhashable_key(&self, ty: &Ty, found: &mut Option<(Ty, String)>) {
+        if found.is_some() {
+            return;
+        }
+        let key = |s: &Self, k: &Ty, found: &mut Option<(Ty, String)>| {
+            if let Some(why) = s.unhashable_reason(k, &mut HashSet::new()) {
+                *found = Some((k.clone(), why));
+            }
+        };
+        match ty {
+            Ty::Set(e) | Ty::OSet(e) => {
+                key(self, e, found);
+                self.find_unhashable_key(e, found);
+            }
+            Ty::Dict(k, v) => {
+                key(self, k, found);
+                self.find_unhashable_key(k, found);
+                self.find_unhashable_key(v, found);
+            }
+            Ty::List(e) | Ty::Chan(e) | Ty::Deque(e) | Ty::Heap(e) | Ty::Optional(e) => {
+                self.find_unhashable_key(e, found)
+            }
+            Ty::Tuple(es) => es.iter().for_each(|e| self.find_unhashable_key(e, found)),
+            Ty::Named(n, args)
+                if matches!(n.as_str(), "CounterMap" | "DefaultDict" | "ChainMap")
+                    && self.structs.get(n).is_some_and(|i| i.is_prelude) =>
+            {
+                if let Some(k) = args.first() {
+                    key(self, k, found);
+                }
+                args.iter().for_each(|a| self.find_unhashable_key(a, found));
+            }
+            _ => {}
+        }
+    }
+
+    /// Why `t` is certainly not hashable as a key (#2516), or `None` when it
+    /// is (or when sema cannot tell, leaving the lowering's key plan to
+    /// decide). A mutable collection is never hashable; a tuple / `Optional`
+    /// is unhashable when a part is; a struct (reference or value) needs
+    /// `__hash__` and `__eq__` (a value struct derives them when every field is
+    /// hashable, D-0139); a tier-1 or tier-3 enum and an exception (identity)
+    /// are hashable.
+    fn unhashable_reason(&self, t: &Ty, seen: &mut HashSet<String>) -> Option<String> {
+        match t {
+            Ty::List(_)
+            | Ty::Dict(..)
+            | Ty::Set(_)
+            | Ty::OSet(_)
+            | Ty::Deque(_)
+            | Ty::Heap(_)
+            | Ty::ByteArray
+            | Ty::Chan(_) => Some(format!(
+                "a {} is mutable and so unhashable (use a tuple, or a frozen value)",
+                t.display()
+            )),
+            Ty::Tuple(es) => es.iter().find_map(|e| self.unhashable_reason(e, seen)),
+            Ty::Optional(e) => self.unhashable_reason(e, seen),
+            Ty::Named(n, _) => {
+                // A generic type parameter (`K` of `ConcurrentMap[K: Hashable,
+                // V]`) is not the user struct of the same name.
+                if self.enums.contains_key(n)
+                    || self.is_exception_name(n)
+                    || self.tyvar_bounds.contains_key(n)
+                    || self.def_type_params.contains(n)
+                    || self.is_declared_type_param(n)
+                    || !seen.insert(n.clone())
+                {
+                    return None;
+                }
+                let info = self.structs.get(n)?;
+                if info.is_prelude {
+                    return None;
+                }
+                let has_hash = info.methods.contains_key("__hash__");
+                let has_eq = info.methods.contains_key("__eq__");
+                if has_hash && has_eq {
+                    return None;
+                }
+                if info.is_value && !has_hash && !has_eq {
+                    // A value struct auto-derives Eq/Hash unless a field is
+                    // unhashable; name that field.
+                    for f in info.fields.clone() {
+                        if let Some(why) = self.unhashable_reason(&f.ty, seen) {
+                            return Some(format!(
+                                "value struct '{n}' field '{}' is not hashable ({why})",
+                                f.name
+                            ));
+                        }
+                    }
+                    return None;
+                }
+                Some(format!(
+                    "'{n}' needs '__hash__' and '__eq__' (use @derive(Hash, Eq) or define \
+                     them; D-0047)"
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Is `n` the name of a type parameter of any generic struct, enum or
+    /// function (#2516)? The unhashable-key check runs on annotations before
+    /// a generic scope is entered, so `K` of a prelude `ConcurrentMap[K:
+    /// Hashable, V]` must not be judged as a user `struct K` of the same name.
+    fn is_declared_type_param(&self, n: &str) -> bool {
+        self.generic_type_params
+            .values()
+            .any(|ps| ps.iter().any(|p| p == n))
+            || self
+                .generic_fns
+                .values()
+                .any(|g| g.generics.iter().any(|p| p == n))
     }
 
     /// Reject `Any` in a hashed/ordered collection **key** position (#1728,
@@ -2424,6 +2739,7 @@ impl Checker {
             enclosing_type_bounds: Vec::new(),
             enclosing_type_params: Vec::new(),
             def_type_params: Vec::new(),
+            comptime_for_depth: 0,
             ret_ty: Ty::Unit,
             in_generator: false,
             in_internal_fn: false,
@@ -9564,9 +9880,11 @@ impl Checker {
                 if let Expr::Name(n, s) = target {
                     self.declare(n, Ty::Unknown, *s);
                 }
+                self.comptime_for_depth += 1;
                 for st in &body.stmts {
                     self.check_stmt(st);
                 }
+                self.comptime_for_depth -= 1;
                 self.pop_scope();
             }
             Stmt::For {
@@ -14625,6 +14943,7 @@ impl Checker {
             // D-0031). The element type `T` appears as the subscript; an optional
             // single argument is the buffer capacity (an integer).
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "channel") {
+                self.check_ctor_elements("channel", index, span);
                 let elem = self.chan_elem_from_expr(index);
                 if args.len() > 1 {
                     self.error(
@@ -14778,6 +15097,9 @@ impl Checker {
             // selecting heap direction.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "heap") {
                 let elem = self.heap_type_operand(index);
+                // The written element type, fully resolved (#2517): the
+                // operand above keeps only scalars, names and tuples of them.
+                self.check_ctor_elements("heap", index, span);
                 for (i, a) in args.iter().enumerate() {
                     let at = self.infer(&a.value);
                     match a.name.as_deref() {
@@ -14846,6 +15168,7 @@ impl Checker {
                 return Ty::Heap(Box::new(elem));
             }
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "deque") {
+                self.check_ctor_elements("deque", index, span);
                 return self.check_deque_ctor(args, Some(self.chan_elem_from_expr(index)), span);
             }
             // Ordered-set construction `oset[T]()` / `oset[T](iterable)` (#983):
@@ -14853,19 +15176,11 @@ impl Checker {
             // add order on iteration. The element must be `Hashable`.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "oset") {
                 let elem = self.chan_elem_from_expr(index);
-                // v1 supports `i64` and `str` elements; a float element (though
-                // `Hashable` under D-0139/#803) and struct elements are a
-                // documented follow-up, so reject a float element cleanly here
-                // rather than mis-tagging it as a pointer word at lowering.
-                if matches!(elem, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat) {
-                    self.error(
-                        ErrorCode::ZAP4024,
-                        "oset does not support a float element yet (use int64 or str); \
-                         this is a documented follow-up"
-                            .to_string(),
-                        span,
-                    );
-                }
+                self.check_ctor_unhashable_keys("oset", index, span);
+                self.check_ctor_elements("oset", index, span);
+                // Any `Hashable` element (#2506): numbers, `str` / `bytes`,
+                // enums, structs, tuples and `Optional`s hash as `set` members
+                // do (a float is canonicalized and NaN-rejected, D-0138).
                 match args.len() {
                     0 => {}
                     1 if args[0].name.is_none() => {
@@ -14890,6 +15205,8 @@ impl Checker {
             // Python's `set(xs)`.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "set") {
                 let elem = self.chan_elem_from_expr(index);
+                self.check_ctor_unhashable_keys("set", index, span);
+                self.check_ctor_elements("set", index, span);
                 // Either one positional iterable (`set[T](xs)`, D17 #609) or one
                 // `capacity=` initial-capacity hint (`set[T](capacity=n)`, #1083)
                 // that pre-sizes the empty table. The two forms are not combined
@@ -14957,6 +15274,8 @@ impl Checker {
                 return ty;
             }
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "dict") {
+                self.check_ctor_unhashable_keys("dict", index, span);
+                self.check_ctor_elements("dict", index, span);
                 let (k, v) = match index.as_ref() {
                     Expr::Tuple(elems, _) if elems.len() == 2 => (
                         self.chan_elem_from_expr(&elems[0]),
@@ -15010,6 +15329,19 @@ impl Checker {
             if type_args_callee {
                 if let Expr::Attr { base: recv, .. } = base.as_ref() {
                     self.infer(recv);
+                }
+                // The `collections` constructors key a dict by their first type
+                // argument (#2516): `Counter[K]` / `defaultdict[K, V]` /
+                // `OrderedDict[K, V]` / `ChainMap[K, V]` (seam-rewritten to the
+                // prelude `new_*` functions).
+                if let Expr::Name(n, _) = base.as_ref() {
+                    match n.as_str() {
+                        "new_counter" => self.check_ctor_keys_inner("set", index, span, true),
+                        "new_defaultdict" | "new_ordered_dict" | "new_chain_map" => {
+                            self.check_ctor_keys_inner("dict", index, span, true)
+                        }
+                        _ => {}
+                    }
                 }
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(&a.value)).collect();
                 return match base.as_ref() {
@@ -20867,6 +21199,7 @@ impl Checker {
             if !assignable(&vt, elem)
                 && !s.exception_upcast(&vt, elem)
                 && !matches!(vt, Ty::Unknown)
+                && !s.coercible(&vt, elem)
             {
                 s.error(
                     ErrorCode::ZAP4024,
@@ -20983,6 +21316,194 @@ impl Checker {
         }
     }
 
+    /// The Python mutation methods of `dict` (#2505): `update`, `pop`,
+    /// `popitem`, `setdefault` and `clear`, typed as in CPython. Arguments are
+    /// positional-only (CPython: "takes no keyword arguments"), except that
+    /// `update(k=v, ...)` sets string keys, as `dict.update(**kwargs)` does,
+    /// when the dict is keyed by `str`. A key goes through the probe coercion
+    /// of `d[k]` / `d.get(k)`, including the bare-`K` lift of an
+    /// `Optional[K]` key (#2496).
+    fn check_dict_mutator(&mut self, name: &str, args: &[Arg], k: &Ty, v: &Ty, span: Span) -> Ty {
+        let result = match name {
+            "pop" | "setdefault" => v.clone(),
+            "popitem" => Ty::Tuple(vec![k.clone(), v.clone()]),
+            _ => Ty::Unit,
+        };
+        let (named, positional): (Vec<&Arg>, Vec<&Arg>) =
+            args.iter().partition(|a| a.name.is_some());
+        if !named.is_empty() {
+            let str_keys = matches!(k, Ty::Str | Ty::Unknown);
+            if name == "update" && str_keys {
+                for a in &named {
+                    let at = self.infer(&a.value);
+                    if !matches!(at, Ty::Unknown) && !assignable(&at, v) && !self.coercible(&at, v)
+                    {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "dict.update() keyword `{}` has type {}, but this dict \
+                                 has values of type {}",
+                                a.name.as_deref().unwrap_or_default(),
+                                at.display(),
+                                v.display()
+                            ),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            } else {
+                let a = named[0];
+                let why = if name == "update" {
+                    format!(
+                        "`update(key=value)` sets `str` keys, and this dict is keyed by {}",
+                        k.display()
+                    )
+                } else {
+                    "its arguments are positional-only".to_string()
+                };
+                self.error(
+                    ErrorCode::ZAP4023,
+                    format!(
+                        "dict.{name}() takes no keyword arguments ({why}); unknown keyword `{}`",
+                        a.name.as_deref().unwrap_or_default()
+                    ),
+                    expr_span(&a.value),
+                );
+                for a in &named {
+                    self.infer(&a.value);
+                }
+            }
+        }
+        let (lo, hi, sig) = match name {
+            "update" => (0, 1, "update([other])"),
+            "pop" => (1, 2, "pop(key[, default])"),
+            "setdefault" => (1, 2, "setdefault(key[, default])"),
+            _ => (
+                0,
+                0,
+                if name == "popitem" {
+                    "popitem()"
+                } else {
+                    "clear()"
+                },
+            ),
+        };
+        if positional.len() < lo || positional.len() > hi {
+            let want = match (lo, hi) {
+                (0, 0) => "no arguments".to_string(),
+                (a, b) if a == b => format!("{a} argument{}", if a == 1 { "" } else { "s" }),
+                (a, b) => format!("{a} to {b} arguments"),
+            };
+            self.error(
+                ErrorCode::ZAP4025,
+                format!("dict.{sig} takes {want}, got {}", positional.len()),
+                span,
+            );
+            for a in &positional {
+                self.infer(&a.value);
+            }
+            return result;
+        }
+        match name {
+            "update" => {
+                if let Some(a) = positional.first() {
+                    let at = self.infer(&a.value);
+                    if !self.dict_update_operand_ok(k, v, &at) {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "dict.update() needs a dict or an iterable of ({}, {}) \
+                                 pairs whose types store as this dict's, found {}",
+                                k.display(),
+                                v.display(),
+                                at.display()
+                            ),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+            "pop" | "setdefault" => {
+                let kt = self.infer(&positional[0].value);
+                if !matches!(kt, Ty::Unknown) && !self.coercible_probe_key(&kt, k) {
+                    self.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "dict.{name}() key has type {}, but this dict is keyed by {}",
+                            kt.display(),
+                            k.display()
+                        ),
+                        expr_span(&positional[0].value),
+                    );
+                }
+                match positional.get(1) {
+                    Some(d) => {
+                        let dt = self.infer(&d.value);
+                        if !matches!(dt, Ty::Unknown)
+                            && !assignable(&dt, v)
+                            && !self.coercible(&dt, v)
+                        {
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!(
+                                    "dict.{name}() default has type {}, but this dict has \
+                                     values of type {}",
+                                    dt.display(),
+                                    v.display()
+                                ),
+                                expr_span(&d.value),
+                            );
+                        }
+                    }
+                    // CPython's `setdefault(key)` inserts `None`, so the one-
+                    // argument form needs an `Optional` value type.
+                    None if name == "setdefault"
+                        && !Self::is_optional_ty(v)
+                        && !matches!(v, Ty::Unknown) =>
+                    {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            format!(
+                                "dict.setdefault(key) inserts None, but this dict has values \
+                                 of type {}; pass a default: setdefault(key, default)",
+                                v.display()
+                            ),
+                            span,
+                        );
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    /// Can `d.update(other)` store `other`'s entries in a `dict[k, v]`? The
+    /// same rule as `d |= other` (#2494): a dict whose key and value types
+    /// store as `k` / `v`, or an iterable of such `(key, value)` pairs.
+    fn dict_update_operand_ok(&mut self, k: &Ty, v: &Ty, at: &Ty) -> bool {
+        let d = Ty::Dict(Box::new(k.clone()), Box::new(v.clone()));
+        match at {
+            Ty::Unknown => true,
+            Ty::Dict(..) => {
+                self.coercible(at, &d) && self.elem_reinterpret_container(at, &d).is_none()
+            }
+            _ => match self.iterable_elem(at) {
+                // An empty display (`d.update([])`) has no element type yet.
+                Some(Ty::Unknown) => true,
+                Some(Ty::Tuple(kv)) => {
+                    kv.len() == 2
+                        && self.coercible_key(&kv[0], k)
+                        && self.coercible(&kv[1], v)
+                        && self.elem_reinterpret(&kv[0], k).is_none()
+                        && self.elem_reinterpret(&kv[1], v).is_none()
+                }
+                _ => false,
+            },
+        }
+    }
+
     fn check_dict_method(&mut self, name: &str, args: &[Arg], k: &Ty, v: &Ty, span: Span) -> Ty {
         // `reserve(n)` (#1083): pre-size the table so the next ~n inserts do not
         // regrow. A single positional integer argument (Rust-style — one obvious
@@ -21093,6 +21614,9 @@ impl Checker {
             // the payload — so `Optional[int64] x = counts.get(k)` stays accepted.
             return Ty::Optional(Box::new(default_type(v.clone())));
         }
+        if matches!(name, "update" | "pop" | "popitem" | "setdefault" | "clear") {
+            return self.check_dict_mutator(name, args, k, v, span);
+        }
         let ret = match name {
             "keys" => Ty::List(Box::new(k.clone())),
             "values" => Ty::List(Box::new(v.clone())),
@@ -21103,7 +21627,7 @@ impl Checker {
                     ErrorCode::ZAP4080,
                     format!(
                         "dict has no method '{other}' \
-                         (supported: keys, values, items, copy, get, reserve)"
+                         (supported: {DICT_METHODS})"
                     ),
                     span,
                 );
@@ -22802,6 +23326,19 @@ fn expr_span(e: &Expr) -> Span {
         | Expr::TypeArg { span, .. }
         | Expr::Cast { span, .. }
         | Expr::Comptime { span, .. } => *span,
+    }
+}
+
+/// A constructor's written type argument (`set[T]()`, `heap[T]()`) as an
+/// [`ast::Type`] (#2516/#2517): like [`expr_type_arg`], plus a parenthesized
+/// tuple type, which the subscript parses as a tuple expression.
+fn ctor_type_expr(e: &Expr) -> Option<Type> {
+    match e {
+        Expr::Tuple(xs, sp) => Some(Type::Tuple {
+            elems: xs.iter().map(ctor_type_expr).collect::<Option<Vec<_>>>()?,
+            span: *sp,
+        }),
+        other => expr_type_arg(other),
     }
 }
 
@@ -33607,8 +34144,16 @@ def main():
         // where a reserved sibling is now rejected — it never trips ZAP4091.
         ok("def main():\n    usize n = 0\n    print(n)\n");
         ok("def widen(usize n) -> usize:\n    return n\n");
-        ok("def f(list[usize] xs):\n    pass\n");
-        ok("def f(dict[usize, int64] m):\n    pass\n");
+        // An unsigned collection element is a separate, located ZAP4024
+        // (#2518), never the reserved-name ZAP4091.
+        assert!(!has_code(
+            "def f(list[usize] xs):\n    pass\n",
+            ErrorCode::ZAP4091
+        ));
+        assert!(!has_code(
+            "def f(dict[usize, int64] m):\n    pass\n",
+            ErrorCode::ZAP4091
+        ));
         // And the reservation is specific, not a catch-all for unknown type
         // names: a genuinely-undefined user type does not get ZAP4091.
         assert!(!has_code(

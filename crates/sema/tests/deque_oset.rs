@@ -136,9 +136,9 @@ fn oset_add_wrong_element_rejected() {
 }
 
 #[test]
-fn oset_float_element_rejected() {
-    // v1 `oset` supports i64/str; a float element is a documented follow-up.
-    assert_code("def f():\n    auto s = oset[float64]()\n", "ZAP4024");
+fn oset_float_element_accepted() {
+    // A float element hashes as a `set[float64]` member does (#2506).
+    assert_ok("def f():\n    auto s = oset[float64]()\n    s.add(1.5)\n    print(len(s))\n");
 }
 
 #[test]

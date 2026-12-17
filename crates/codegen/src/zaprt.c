@@ -3485,6 +3485,11 @@ typedef struct {
      * and the next probe for a missing key looped forever (found with #2480).
      * A rehash drops every tombstone. */
     int64_t tombs;
+    /* `popitem()` scan start (#2505): the slot the last `popitem()` removed.
+     * The next one scans down from just below it, so draining a dict with
+     * repeated `popitem()` is linear overall instead of quadratic. Only a hint:
+     * a miss below it wraps to the top of the table. */
+    int64_t pop_hint;
 } ZapDict;
 
 /* SoA region accessors. Each RE-READS `d->buf` and `d->cap`, so if a KEY_FN
@@ -3513,6 +3518,7 @@ void *zap_dict_new(void) {
     d->hashfn = NULL;
     d->eqfn = NULL;
     d->tombs = 0;
+    d->pop_hint = 0;
     return d;
 }
 
@@ -4835,6 +4841,74 @@ void *zap_dict_copy(void *sp) {
     d->len = s->len;
     d->tombs = s->tombs;
     return d;
+}
+
+/* --- dict.clear() / dict.popitem() (#2505) ---------------------------------
+ * `clear()` drops the table: an empty dict is the `cap == 0` state a fresh
+ * dict starts in, so the next insert allocates a new table and aliases of the
+ * dict see it emptied. The key kind and struct-key functions are kept.
+ *
+ * `popitem()` is three steps so the lowering reads the key and value words
+ * with the typed accessors (int / ptr / float) and builds the `(k, v)` tuple:
+ * `zap_dict_popitem_slot` returns the index of a live slot (raising a
+ * catchable `KeyError` on an empty dict, CPython's message), the
+ * `zap_dict_slot_{key,val}_*` accessors read it, and `zap_dict_remove_slot`
+ * tombstones it like `del d[k]`. Which entry is popped is unspecified (#1066):
+ * the dict has no insertion order. */
+void zap_dict_clear(void *dp) {
+    ZapDict *d = (ZapDict *)dp;
+    d->buf = NULL;
+    d->cap = 0;
+    d->len = 0;
+    d->tombs = 0;
+    d->pop_hint = 0;
+}
+
+int64_t zap_dict_popitem_slot(void *dp) {
+    ZapDict *d = (ZapDict *)dp;
+    if (d->len == 0) {
+        static const char msg[] = "'popitem(): dictionary is empty'";
+        zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_str_new(msg, sizeof msg - 1));
+    }
+    const uint8_t *tags = zap_d_tags(d);
+    int64_t start = (d->pop_hint > 0 && d->pop_hint <= d->cap) ? d->pop_hint : d->cap;
+    for (int64_t i = start - 1; i >= 0; i--) {
+        if (tags[i] >= 2) {
+            d->pop_hint = i;
+            return i;
+        }
+    }
+    for (int64_t i = d->cap - 1; i >= start; i--) {
+        if (tags[i] >= 2) {
+            d->pop_hint = i;
+            return i;
+        }
+    }
+    return 0; /* unreachable: len > 0 means a live slot exists */
+}
+
+int64_t zap_dict_slot_key_i64(void *dp, int64_t j) { return zap_d_keys((ZapDict *)dp)[j]; }
+void *zap_dict_slot_key_ptr(void *dp, int64_t j) {
+    return (void *)(intptr_t)zap_d_keys((ZapDict *)dp)[j];
+}
+double zap_dict_slot_key_f64(void *dp, int64_t j) {
+    return zap_f64_from_bits(zap_d_keys((ZapDict *)dp)[j]);
+}
+int64_t zap_dict_slot_val_i64(void *dp, int64_t j) { return zap_d_vals((ZapDict *)dp)[j]; }
+void *zap_dict_slot_val_ptr(void *dp, int64_t j) {
+    return (void *)(intptr_t)zap_d_vals((ZapDict *)dp)[j];
+}
+double zap_dict_slot_val_f64(void *dp, int64_t j) {
+    return zap_f64_from_bits(zap_d_vals((ZapDict *)dp)[j]);
+}
+
+void zap_dict_remove_slot(void *dp, int64_t j) {
+    ZapDict *d = (ZapDict *)dp;
+    zap_d_tags(d)[j] = ZAP_TAG_TOMB; /* keeps later probe chains reachable */
+    zap_d_keys(d)[j] = 0;            /* clear referents so GC can reclaim */
+    zap_d_vals(d)[j] = 0;
+    d->len--;
+    d->tombs++;
 }
 
 /* set[T]: a dict without values — open-addressing hash table of element words.

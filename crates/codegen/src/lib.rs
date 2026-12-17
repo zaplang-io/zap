@@ -3763,6 +3763,41 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             Some(i.into()),
         );
         self.declare_rt("zap_dict_copy", &[p.into()], Some(p.into()));
+        // `d.clear()` / `d.popitem()` (#2505): drop the table; find a live
+        // slot (raising `KeyError` when empty), read its words, tombstone it.
+        self.declare_rt("zap_dict_clear", &[p.into()], None);
+        self.declare_rt("zap_dict_popitem_slot", &[p.into()], Some(i.into()));
+        self.declare_rt(
+            "zap_dict_slot_key_i64",
+            &[p.into(), i.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_dict_slot_key_ptr",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_dict_slot_key_f64",
+            &[p.into(), i.into()],
+            Some(f64t.into()),
+        );
+        self.declare_rt(
+            "zap_dict_slot_val_i64",
+            &[p.into(), i.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_dict_slot_val_ptr",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_dict_slot_val_f64",
+            &[p.into(), i.into()],
+            Some(f64t.into()),
+        );
+        self.declare_rt("zap_dict_remove_slot", &[p.into(), i.into()], None);
         // Pre-size the SoA table for ~n entries without a regrow (#1083): the
         // `dict[K,V](capacity=n)` constructor keyword and the `d.reserve(n)`
         // method both lower to this; `__ht_resize_count()` reads the cumulative

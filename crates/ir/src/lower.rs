@@ -1165,6 +1165,13 @@ impl StructCtx {
     /// by-value calling convention already supplies the value-semantics copy, so
     /// an explicit copy can be dropped. See [`StructLayout::inline`] for why a
     /// nested value-aggregate field keeps the heap representation.
+    /// Is `sid` a tuple with the inline (register / `sret`) layout (#2508)?
+    /// Its call results live in a reused stack spill, so every store that
+    /// outlives the expression copies it to the heap.
+    fn is_inline_tuple(&self, sid: u32) -> bool {
+        self.tuples.borrow().is_tuple(sid) && self.inline_eligible(sid)
+    }
+
     fn inline_eligible(&self, sid: u32) -> bool {
         let is_tuple = self.tuples.borrow().is_tuple(sid);
         if !(self.is_value_struct(sid) || is_tuple) {
@@ -4118,12 +4125,15 @@ fn heap_orderable(elem: Elem) -> bool {
     )
 }
 
-/// The `OSET_ELEM_*` runtime tag for an oset element kind (#983): 0 = i64 word,
-/// 1 = pointer (str). v1 admits only these (floats are not `Hashable`; structs
-/// are a follow-up), enforced by [`FnLower::reject_nonprimitive_elem`].
+/// The `OSET_ELEM_*` runtime tag for an oset element kind (#983, #2506): 0 =
+/// i64 word, 1 = string pointer (hashed by content), 2 = struct / tuple /
+/// `Optional` (hashed through its `__hash__` / `__eq__` function pointers),
+/// 3 = float. It follows the element's dict/set key path ([`Elem::key_suffix`]).
 fn oset_elem_tag(elem: Elem) -> i64 {
-    match elem {
-        Elem::I64 | Elem::Bool | Elem::Char | Elem::Enum(_) => 0,
+    match elem.key_suffix() {
+        "i64" => 0,
+        "fn" => 2,
+        "f64" => 3,
         _ => 1,
     }
 }
@@ -8014,8 +8024,10 @@ fn lower_init_globals(
             }
             None => b.expr(value)?,
         };
-        // A value struct is copied on binding (D-0051), like any `let`.
-        let v = b.copy_if_value(v, declared, value);
+        // A value struct is copied on binding (D-0051), like any `let`; the
+        // global outlives `@__zap_init_globals`' frame, so an inline aggregate
+        // call result (a stack spill) is boxed onto the heap too (#2508).
+        let v = b.box_elem_for_store(v, declared);
         // Does `--race` instrument accesses of this global (#677, epic #665)? It
         // is the ZAP5125 sharing-lint set (#664): a MUTABLE, non-`@shareable`
         // global. A `const` can never race; a `@shareable` cell (user struct or a
@@ -8025,7 +8037,12 @@ fn lower_init_globals(
         let shareable = match ty {
             Some(ast::Type::Named { name, .. }) => ctx.name_is_shareable(name),
             _ => match declared {
-                Ty::Struct(sid) => ctx.name_is_shareable(&ctx.names[sid as usize]),
+                // A tuple global (#2513) has an interned tuple sid past the
+                // named-struct table, and no nominal name to be `@shareable`.
+                Ty::Struct(sid) => ctx
+                    .names
+                    .get(sid as usize)
+                    .is_some_and(|n| ctx.name_is_shareable(n)),
                 _ => false,
             },
         };
@@ -8933,8 +8950,17 @@ impl<'a> FnLower<'a> {
     /// the assignment target's source span, carried to the hook for the engine
     /// (slice 2) to report the racing site.
     fn store_name(&mut self, name: &str, slot: Value, ty: Ty, v: Value, span: Span) {
+        let is_global = self.lookup(name).is_none() && self.ctx.global(name).is_some();
+        // A module global outlives every frame (#2508): an inline value struct /
+        // tuple call result (a stack spill) or an interface / `Any` pair (a
+        // stack alloca) is stored as a heap copy, as a collection element is.
+        let v = if is_global {
+            self.box_elem_for_store(v, ty)
+        } else {
+            v
+        };
         self.store(slot, v);
-        if ty.is_ptr() && self.lookup(name).is_none() && self.ctx.global(name).is_some() {
+        if ty.is_ptr() && is_global {
             self.emit(Inst::Call {
                 dest: None,
                 func: "zap_gc_write_barrier".to_string(),
@@ -9251,6 +9277,14 @@ impl<'a> FnLower<'a> {
             if self.ctx.is_value_struct(sid) && is_lvalue_read(src) {
                 return self.copy_value_struct(v, sid);
             }
+            // An inline tuple (#2508) is immutable, so sharing is harmless —
+            // except that a *variable* may hold a call site's hoisted
+            // `ret.spill` stack slot, which the next execution of that call
+            // overwrites in place. Copying on a plain name read makes the new
+            // binding independent of the slot (`prev = cur; cur = f(v)`).
+            if matches!(src, ast::Expr::Name(..)) && self.ctx.is_inline_tuple(sid) {
+                return self.copy_value_struct(v, sid);
+            }
         }
         v
     }
@@ -9288,6 +9322,12 @@ impl<'a> FnLower<'a> {
                 || (self.ctx.is_value_struct(sid)
                     && (is_lvalue_read(src) || self.ctx.inline_eligible(sid)))
             {
+                return self.copy_value_struct(v, sid);
+            }
+            // An inline tuple field (#2508): a by-value call result is a
+            // reused stack spill, so the field owns a heap copy unless the
+            // value is a tuple display this block just built on the heap.
+            if self.ctx.is_inline_tuple(sid) && !self.is_fresh_heap_struct(v) {
                 return self.copy_value_struct(v, sid);
             }
         }
@@ -9779,8 +9819,46 @@ impl<'a> FnLower<'a> {
             if self.ctx.is_value_struct(sid) {
                 return self.copy_value_struct(v, sid);
             }
+            // An inline tuple (#2508) crosses a by-value call boundary in a
+            // register / `sret` stack spill hoisted to the caller's entry block:
+            // one slot per call site, overwritten by every later execution of
+            // that call and dead once the frame returns. A collection element
+            // must therefore own a heap copy. A tuple display this block just
+            // built with `StructNew` is already a fresh heap object, so it is
+            // stored as is (no second allocation).
+            if self.ctx.is_inline_tuple(sid) && !self.is_fresh_heap_struct(v) {
+                return self.copy_value_struct(v, sid);
+            }
         }
         v
+    }
+
+    /// Copy an inline (register / `sret`) value aggregate onto the heap unless
+    /// it is a fresh heap object built in this block (#2508). Used where a call
+    /// result must survive a later execution of its call site or its frame: a
+    /// local persisted into a generator frame field across a `yield` (the
+    /// suspending `__next__` call's spill), the running best key of
+    /// `min`/`max(key=)`, and a `heapq.merge(key=)` priority record.
+    fn persist_inline_aggregate(&mut self, v: Value, ty: Ty) -> Value {
+        match ty {
+            Ty::Struct(sid) if self.ctx.inline_eligible(sid) && !self.is_fresh_heap_struct(v) => {
+                self.copy_value_struct(v, sid)
+            }
+            _ => v,
+        }
+    }
+
+    /// Is `v` the destination of a heap `StructNew` emitted in the current
+    /// block (#2508)? Such a value — a tuple display or constructor just built —
+    /// is a fresh, uniquely-owned heap object, so a collection / field store
+    /// need not copy it again. Conservative: `false` sends the caller to the
+    /// copying path, which is always correct.
+    fn is_fresh_heap_struct(&self, v: Value) -> bool {
+        self.func.blocks[self.cur as usize]
+            .insts
+            .iter()
+            .rev()
+            .any(|i| matches!(i, Inst::StructNew { dest, .. } if *dest == v))
     }
 
     /// The interface fat-pointer struct id when `elem` is an interface-typed
@@ -11292,10 +11370,21 @@ impl<'a> FnLower<'a> {
                 let expected = match rt {
                     Ty::Dict(kk, _) => kk.ty(),
                     Ty::Set(ek) => ek.ty(),
+                    // `None in o` for an `oset[Optional[T]]` (#2506).
+                    Ty::OSet(ek) => ek.ty(),
+                    // `None in m` for a struct whose `__contains__` takes an
+                    // `Optional[K]` (#2507).
+                    Ty::Struct(sid)
+                        if self
+                            .dunder_param_ty(sid, "__contains__", 1)
+                            .is_some_and(|p| optional_layout(self.ctx, p).is_some()) =>
+                    {
+                        self.dunder_param_ty(sid, "__contains__", 1).unwrap()
+                    }
                     _ => {
                         return Err(err(
-                            "'in' with a `None` left operand requires a dict or set on \
-                             the right",
+                            "'in' with a `None` left operand requires a dict, set or oset, or \
+                             a `__contains__` taking an Optional, on the right",
                         ))
                     }
                 };
@@ -11980,10 +12069,16 @@ impl<'a> FnLower<'a> {
             // `decisions/lang/1724-any-type.md`). `x as Any` boxes (reusing the
             // `Any(x)` path); `anyval as T` is the checked downcast.
             Expr::Cast { expr, ty, .. } => self.lower_cast(expr, ty),
-            Expr::Lambda { .. } => Err(err(
-                "cannot infer this lambda's type here; give it a function-typed \
-                 context, e.g. a `fn(T)->R` parameter, annotation, or return type",
-            )),
+            // Located at the lambda (#2515): sema leaves a lambda untyped
+            // (#2259), so this is where an `auto g = lambda: ...` binding, a
+            // called lambda display or a lambda list element is reported.
+            Expr::Lambda { span, .. } => Err(LowerError {
+                span: Some(*span),
+                ..err(
+                    "cannot infer this lambda's type here; give it a function-typed \
+                     context, e.g. a `fn(T)->R` parameter, annotation, or return type",
+                )
+            }),
             _ => Err(err(
                 "this expression is not supported by codegen yet (Phase 1 slice)",
             )),
@@ -12017,14 +12112,22 @@ impl<'a> FnLower<'a> {
         };
         let (v, vt) = self.expr(value)?;
         let v = self.coerce(v, vt, elem);
+        // The yielded value is returned inside the `(value, true)` pair, a heap
+        // tuple field that outlives this `__next__` frame (#2508): a value
+        // struct / inline tuple call result is a stack spill of this frame.
+        let v = self.copy_field_value(v, elem, value);
 
         // Persist every live local (and the parameters) to its field, so the
-        // next `__next__` resumes with the same values (I#67).
+        // next `__next__` resumes with the same values (I#67). An inline value
+        // aggregate local may point at this frame's stack spill, which is gone
+        // when the generator resumes in a later `__next__` call (#2508), so the
+        // persisted field owns a heap copy.
         let order = self.gen_entry.as_ref().unwrap().order.clone();
         for name in &order {
             let (slot, ty) = self.gen_entry.as_ref().unwrap().slots[name];
             let idx = self.gen_entry.as_ref().unwrap().field_idx[name];
             let cur = self.load(slot, ty);
+            let cur = self.persist_inline_aggregate(cur, ty);
             self.emit(Inst::FieldSet {
                 base: self_val,
                 sid,
@@ -16358,20 +16461,11 @@ impl<'a> FnLower<'a> {
         // access on the received value then failed with "field access on a
         // non-struct value" (ZAP6001). This mirrors the #625/#1074 read-back
         // fixes (a collection element must stay recoverable, never flattened to
-        // `Ptr`). A **tuple** element is a value aggregate whose boxing/unboxing
-        // across the channel ABI this slice does not implement (unlike a set/dict
-        // key, which hashes a tuple through its key functions), so it is rejected
-        // cleanly here with a specific message (#703; tuple channels are a
-        // follow-up) before the generic classifier would intern it as a struct.
-        let elem = match elem_expr {
-            Expr::Tuple(..) => {
-                return Err(err(
-                    "channels of tuple elements are not supported yet (a tuple is a \
-                     value aggregate; channel elements are uniform words)",
-                ))
-            }
-            _ => value_elem_of(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?,
-        };
+        // `Ptr`). A **tuple** element interns as `Elem::Struct(tuple_sid)` like
+        // any struct (#2514): the send boxes it onto the heap
+        // (`box_elem_for_store`, #2508), so the word stays valid after the
+        // sender's frame and its stack spill are gone.
+        let elem = value_elem_of(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let cap = match args.len() {
             0 => self.iconst(Ty::I64, 0),
             1 => {
@@ -17791,6 +17885,21 @@ impl<'a> FnLower<'a> {
             });
             return Ok((self.iconst(NONE_TY, 0), NONE_TY));
         }
+        match name {
+            "update" => return self.lower_dict_update(recv, kk, vk, args),
+            "pop" => return self.lower_dict_pop(recv, kk, vk, args),
+            "popitem" => return self.lower_dict_popitem(recv, kk, vk, args),
+            "setdefault" => return self.lower_dict_setdefault(recv, kk, vk, args),
+            "clear" if args.is_empty() => {
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_dict_clear".to_string(),
+                    args: vec![recv],
+                });
+                return Ok((self.iconst(NONE_TY, 0), NONE_TY));
+            }
+            _ => {}
+        }
         if !args.is_empty() {
             return Err(err(format!("dict.{name}() takes no arguments")));
         }
@@ -17829,9 +17938,254 @@ impl<'a> FnLower<'a> {
                  (ticket #281)",
             )),
             other => Err(err(format!(
-                "dict has no method '{other}' (supported: keys, values, items, copy, get, reserve)"
+                "dict has no method '{other}' (supported: keys, values, items, copy, get, \
+                 reserve, update, pop, popitem, setdefault, clear)"
             ))),
         }
+    }
+
+    /// `d.update([other], **kw)` (#2505): `other` is a dict or an iterable of
+    /// `(key, value)` pairs, merged in place exactly as `d |= other` (#2494,
+    /// [`Self::dict_merge_from`]); a dict display operand is built against
+    /// `d`'s key/value kinds. Keyword arguments set `str` keys (sema admits
+    /// them only for a `str`-keyed dict), after `other`, as in CPython.
+    fn lower_dict_update(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        vk: Elem,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        let dty = Ty::Dict(kk, vk);
+        for a in args.iter().filter(|a| a.name.is_none()) {
+            // An empty display adds nothing and has no element type to lower.
+            if matches!(&a.value, Expr::List(items, _) | Expr::Set(items, _) if items.is_empty()) {
+                continue;
+            }
+            let (src, st) = match a.value {
+                Expr::Dict(..) => self.expr_collection_context(&a.value, dty)?,
+                _ => self.expr(&a.value)?,
+            };
+            self.dict_merge_from(recv, kk, vk, src, st)?;
+        }
+        for a in args.iter().filter(|a| a.name.is_some()) {
+            let key = self.strconst(a.name.as_deref().unwrap_or_default());
+            let key = self.coerce_key_member(key, Ty::Ptr, kk);
+            let v = self.expr_coerced(&a.value, vk.ty(), zapc_diag::ErrorCode::ZAP4001)?;
+            let v = self.box_elem_for_store(v, vk.ty());
+            let mut cargs = vec![recv, key, v];
+            cargs.extend_from_slice(&self.key_fn_args(kk)?);
+            self.key_rt_call(
+                None,
+                format!("zap_dict_set_{}_{}", kk.key_suffix(), vk.val_suffix()),
+                cargs,
+                kk,
+            );
+        }
+        Ok((self.iconst(NONE_TY, 0), NONE_TY))
+    }
+
+    /// The probe key of a dict method's first argument and the full argument
+    /// list of the `zap_dict_{contains,get,index,del}_*` entry points (#2505):
+    /// `[d, key, struct-key fns...]`. The key lowers as `d[k]` probes it,
+    /// including the bare-`K` / `None` lift of an `Optional[K]` key (#2496).
+    fn dict_probe_args(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        key: &Expr,
+    ) -> Result<Vec<Value>, LowerError> {
+        let (kv, kt) = self.expr_probe_key(key, kk)?;
+        let key = self.coerce_probe_key(kv, kt, kk);
+        let mut a = vec![recv, key];
+        a.extend_from_slice(&self.key_fn_args(kk)?);
+        Ok(a)
+    }
+
+    /// `present = zap_dict_contains_*(probe) != 0` (#2505).
+    fn dict_present(&mut self, kk: Elem, probe: Vec<Value>) -> Value {
+        let word = self.new_value(Ty::I64);
+        self.key_rt_call(
+            Some(word),
+            format!("zap_dict_contains_{}", kk.key_suffix()),
+            probe,
+            kk,
+        );
+        let zero = self.iconst(Ty::I64, 0);
+        let present = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: present,
+            pred: CmpPred::Ne,
+            lhs: word,
+            rhs: zero,
+        });
+        present
+    }
+
+    /// `d.pop(key)` / `d.pop(key, default)` (#2505): remove `key` and return
+    /// its value. Without a default an absent key raises the catchable
+    /// `KeyError` of `d[k]` (#2174, the same `zap_dict_index_*` read); with a
+    /// default, presence is the `#299` membership probe, so a stored `0` /
+    /// null value is still returned and removed.
+    fn lower_dict_pop(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        vk: Elem,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(err("dict.pop() takes a key and an optional default"));
+        }
+        let probe = self.dict_probe_args(recv, kk, &args[0].value)?;
+        let vty = self.elem_ty(vk);
+        let index_fn = format!("zap_dict_index_{}_{}", kk.key_suffix(), vk.val_suffix());
+        let del_fn = format!("zap_dict_del_{}", kk.key_suffix());
+        let Some(default) = args.get(1) else {
+            let out = self.new_value(vty);
+            self.throwing_call(Some(out), &index_fn, probe.clone());
+            self.key_rt_call(None, del_fn, probe, kk);
+            return Ok((out, vty));
+        };
+        let dv = self.expr_coerced(&default.value, vk.ty(), zapc_diag::ErrorCode::ZAP4001)?;
+        let present = self.dict_present(kk, probe.clone());
+        let slot = self.alloca(vty);
+        let hit = self.new_block();
+        let miss = self.new_block();
+        let join = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: present,
+            then_bb: hit,
+            else_bb: miss,
+        });
+        self.position(hit);
+        let raw = self.new_value(vty);
+        self.throwing_call(Some(raw), &index_fn, probe.clone());
+        self.store(slot, raw);
+        self.key_rt_call(None, del_fn, probe, kk);
+        self.set_term(Term::Br(join));
+        self.position(miss);
+        self.store(slot, dv);
+        self.set_term(Term::Br(join));
+        self.position(join);
+        Ok((self.load(slot, vty), vty))
+    }
+
+    /// `d.setdefault(key[, default])` (#2505): `d[key]` when present, else
+    /// insert `default` (`None` for the one-argument form, which sema admits
+    /// only for an `Optional` value type) and return it. `default` is
+    /// evaluated first, as CPython evaluates call arguments.
+    fn lower_dict_setdefault(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        vk: Elem,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(err("dict.setdefault() takes a key and an optional default"));
+        }
+        let (kv, kt) = self.expr_probe_key(&args[0].value, kk)?;
+        let (kv, kt) = self.lift_optional_member(kv, kt, kk);
+        let probe_key = self.coerce_probe_key(kv, kt, kk);
+        let kfns = self.key_fn_args(kk)?;
+        let vty = self.elem_ty(vk);
+        let none = Expr::None(expr_span(&args[0].value));
+        let dexpr = args.get(1).map(|a| &a.value).unwrap_or(&none);
+        let dv = match dexpr {
+            Expr::None(_) => self.expr_collection_context(dexpr, vk.ty())?.0,
+            _ => self.expr_coerced(dexpr, vk.ty(), zapc_diag::ErrorCode::ZAP4001)?,
+        };
+        let mut probe = vec![recv, probe_key];
+        probe.extend_from_slice(&kfns);
+        let present = self.dict_present(kk, probe.clone());
+        let slot = self.alloca(vty);
+        let hit = self.new_block();
+        let miss = self.new_block();
+        let join = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: present,
+            then_bb: hit,
+            else_bb: miss,
+        });
+        self.position(hit);
+        let raw = self.new_value(vty);
+        self.throwing_call(
+            Some(raw),
+            &format!("zap_dict_index_{}_{}", kk.key_suffix(), vk.val_suffix()),
+            probe,
+        );
+        self.store(slot, raw);
+        self.set_term(Term::Br(join));
+        self.position(miss);
+        let stored_key = self.coerce_key_member(kv, kt, kk);
+        let stored = self.box_elem_for_store(dv, vk.ty());
+        let mut cargs = vec![recv, stored_key, stored];
+        cargs.extend_from_slice(&kfns);
+        self.key_rt_call(
+            None,
+            format!("zap_dict_set_{}_{}", kk.key_suffix(), vk.val_suffix()),
+            cargs,
+            kk,
+        );
+        self.store(slot, stored);
+        self.set_term(Term::Br(join));
+        self.position(join);
+        Ok((self.load(slot, vty), vty))
+    }
+
+    /// `d.popitem() -> (K, V)` (#2505): remove and return some entry, raising
+    /// a catchable `KeyError` on an empty dict. Which entry is unspecified
+    /// (the dict keeps no insertion order, #1066). The runtime finds a live
+    /// slot; the typed slot accessors read its key and value words (as
+    /// `items()` reads them, #625) before the slot is tombstoned.
+    fn lower_dict_popitem(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        vk: Elem,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        if !args.is_empty() {
+            return Err(err("dict.popitem() takes no arguments"));
+        }
+        let j = self.new_value(Ty::I64);
+        self.throwing_call(Some(j), "zap_dict_popitem_slot", vec![recv]);
+        let key = self.new_value(self.elem_ty(kk));
+        self.emit(Inst::Call {
+            dest: Some(key),
+            func: format!("zap_dict_slot_key_{}", kk.val_suffix()),
+            args: vec![recv, j],
+        });
+        let val = self.new_value(self.elem_ty(vk));
+        self.emit(Inst::Call {
+            dest: Some(val),
+            func: format!("zap_dict_slot_val_{}", vk.val_suffix()),
+            args: vec![recv, j],
+        });
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_dict_remove_slot".to_string(),
+            args: vec![recv, j],
+        });
+        let (key, kty) = self.narrow_read_elem(key, kk);
+        let (val, vty) = self.narrow_read_elem(val, vk);
+        let sid = self.ctx.tuples.borrow_mut().intern(vec![kty, vty]);
+        let tup = self.new_value(Ty::Struct(sid));
+        self.emit(Inst::StructNew { dest: tup, sid });
+        self.emit(Inst::FieldSet {
+            base: tup,
+            sid,
+            idx: 0,
+            val: key,
+        });
+        self.emit(Inst::FieldSet {
+            base: tup,
+            sid,
+            idx: 1,
+            val,
+        });
+        Ok((tup, Ty::Struct(sid)))
     }
 
     /// Lower `d.get(key) -> Optional[V]` (ticket #281): a safe, non-aborting read
@@ -19908,11 +20262,20 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let ety = resolve_ty(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let elem = elem_kind(ety, &self.ctx.nested)?;
-        Self::reject_nonprimitive_elem(elem, "oset")?;
-        if matches!(elem, Elem::F64) {
+        // A struct / tuple / `Optional` / float element hashes like a `set`
+        // member (#2506); only an unhashable element is refused here.
+        // An interface element (`oset[Hashable]`, #2300) stays rejected:
+        // only the unordered `set` / `dict` carry the existential key path.
+        if self.iface_elem(elem).is_some() {
             return Err(err(
-                "oset does not support a float element yet (use int64 or str); \
-                 this is a documented follow-up",
+                "an oset of an interface element (e.g. Hashable) is not supported; \
+                 use set[Hashable] or a concrete element type",
+            ));
+        }
+        if matches!(elem, Elem::Nested(_) | Elem::Complex | Elem::Func(_)) {
+            return Err(err(
+                "an oset element must be hashable (a number, str, bytes, enum, \
+                 struct, tuple or Optional of those)",
             ));
         }
         let s = self.new_value(Ty::OSet(elem));
@@ -19925,18 +20288,8 @@ impl<'a> FnLower<'a> {
         match args.len() {
             0 => {}
             1 if args[0].name.is_none() => {
-                let suffix = elem.val_suffix();
                 self.iterate(&args[0].value, |st, v, t| {
-                    if value_elem_kind(t, &st.ctx.nested)? != elem {
-                        return Err(err("oset elements must all have the same representation"));
-                    }
-                    let v = st.coerce(v, t, elem.ty());
-                    st.emit(Inst::Call {
-                        dest: None,
-                        func: format!("zap_oset_add_{suffix}"),
-                        args: vec![s, v],
-                    });
-                    Ok(())
+                    st.oset_member_call(s, v, t, elem, true).map(|_| ())
                 })?;
             }
             _ => {
@@ -19959,50 +20312,17 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let suffix = elem.val_suffix();
         match name {
-            "add" => {
+            "add" | "contains" => {
                 if args.len() != 1 {
-                    return Err(err("add() takes exactly one argument"));
+                    return Err(err(format!("{name}() takes exactly one argument")));
                 }
-                let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem
-                    && !self.exc_elem_compatible(vt, elem)
-                {
-                    return Err(err("add() value has the wrong element type"));
+                // A bare `None` member lowers as the element's `Optional` none.
+                let (v, vt) = self.expr_probe_key(&args[0].value, elem)?;
+                if name == "add" {
+                    self.oset_member_call(recv, v, vt, elem, true)?;
+                    return Ok((self.iconst(NONE_TY, 0), NONE_TY));
                 }
-                let v = self.coerce(v, vt, elem.ty());
-                self.emit(Inst::Call {
-                    dest: None,
-                    func: format!("zap_oset_add_{suffix}"),
-                    args: vec![recv, v],
-                });
-                Ok((self.iconst(NONE_TY, 0), NONE_TY))
-            }
-            "contains" => {
-                if args.len() != 1 {
-                    return Err(err("contains() takes exactly one argument"));
-                }
-                let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem
-                    && !self.exc_elem_compatible(vt, elem)
-                {
-                    return Err(err("contains() value has the wrong element type"));
-                }
-                let v = self.coerce(v, vt, elem.ty());
-                let r = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(r),
-                    func: format!("zap_oset_contains_{suffix}"),
-                    args: vec![recv, v],
-                });
-                // The runtime returns 1/0 as i64; normalize to a bool.
-                let zero = self.iconst(Ty::I64, 0);
-                let b = self.new_value(Ty::I1);
-                self.emit(Inst::ICmp {
-                    dest: b,
-                    pred: CmpPred::Ne,
-                    lhs: r,
-                    rhs: zero,
-                });
+                let b = self.oset_contains(recv, v, vt, elem)?;
                 Ok((b, Ty::I1))
             }
             "get" => {
@@ -20025,18 +20345,67 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// Reject a non-primitive (struct/tuple/nested/complex) element for the v1
-    /// `deque`/`oset` collections (#983): like `heap`, only the primitive element
-    /// kinds (integers/bool/char, `str`, and — for a value sequence — `f64`) are
-    /// supported for now; aggregate elements are a documented follow-up.
-    fn reject_nonprimitive_elem(elem: Elem, what: &str) -> Result<(), LowerError> {
-        match elem {
-            Elem::Struct(_) | Elem::Nested(_) | Elem::Complex => Err(err(format!(
-                "a {what} of a struct/tuple/complex element is not supported yet \
-                 (only integers, str, and — for deque — float64); this is a follow-up"
-            ))),
-            _ => Ok(()),
+    /// `zap_oset_add_*` (`add`) or `zap_oset_contains_*` (a membership probe) for
+    /// a member `v : vt` of an oset of `elem` (#983, #2506). The member is
+    /// lifted into an `Optional` element (#2486) and coerced like a `set`
+    /// member; an added struct / tuple member is stored as a heap copy
+    /// ([`Self::coerce_key_member`], #2508). A struct element passes its
+    /// `__hash__` / `__eq__` function pointers, and a float or struct probe may
+    /// raise, so those go through the unwind edge ([`Self::key_rt_call`]).
+    /// Returns the raw `i64` result word of a probe.
+    fn oset_member_call(
+        &mut self,
+        recv: Value,
+        v: Value,
+        vt: Ty,
+        elem: Elem,
+        add: bool,
+    ) -> Result<Option<Value>, LowerError> {
+        let (v, vt) = self.lift_optional_member(v, vt, elem);
+        if !self.key_member_ok(vt, elem, elem_kind(vt, &self.ctx.nested)?) {
+            return Err(err(if add {
+                "add() value has the wrong element type"
+            } else {
+                "contains() value has the wrong element type"
+            }));
         }
+        let v = if add {
+            self.coerce_key_member(v, vt, elem)
+        } else {
+            self.coerce_probe_key(v, vt, elem)
+        };
+        let suffix = match elem.key_suffix() {
+            "str" => "ptr",
+            other => other,
+        };
+        let mut args = vec![recv, v];
+        args.extend_from_slice(&self.key_fn_args(elem)?);
+        let op = if add { "add" } else { "contains" };
+        let dest = (!add).then(|| self.new_value(Ty::I64));
+        self.key_rt_call(dest, format!("zap_oset_{op}_{suffix}"), args, elem);
+        Ok(dest)
+    }
+
+    /// `x in o` / `o.contains(x)` for an oset (#983, #2506), as a bool.
+    pub(super) fn oset_contains(
+        &mut self,
+        recv: Value,
+        v: Value,
+        vt: Ty,
+        elem: Elem,
+    ) -> Result<Value, LowerError> {
+        let word = self
+            .oset_member_call(recv, v, vt, elem, false)?
+            .expect("a probe yields a word");
+        let zero = self.iconst(Ty::I64, 0);
+        let b = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: b,
+            pred: CmpPred::Ne,
+            lhs: word,
+            rhs: zero,
+        });
+        Ok(b)
     }
 
     /// Lower a tuple literal (D-0049): a by-value anonymous-struct aggregate. The
@@ -20069,6 +20438,9 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let mut vals = Vec::with_capacity(elems.len());
         let mut tys = Vec::with_capacity(elems.len());
+        // The source expression of each field (`None` for a `*t` splice, whose
+        // fields are read from an existing — already heap-stable — tuple).
+        let mut srcs: Vec<Option<&Expr>> = Vec::with_capacity(elems.len());
         // Thread per-element expected types only for a 1:1 splice-free literal.
         let per_elem = match expected {
             Some(ftys)
@@ -20089,6 +20461,7 @@ impl<'a> FnLower<'a> {
                 let v = self.expr_coerced(e, ft, zapc_diag::ErrorCode::ZAP4003)?;
                 vals.push(v);
                 tys.push(ft);
+                srcs.push(Some(e));
                 continue;
             }
             match e {
@@ -20116,12 +20489,14 @@ impl<'a> FnLower<'a> {
                         });
                         vals.push(fv);
                         tys.push(fty);
+                        srcs.push(None);
                     }
                 }
                 _ => {
                     let (v, t) = self.expr(e)?;
                     vals.push(v);
                     tys.push(t);
+                    srcs.push(Some(e));
                 }
             }
         }
@@ -20135,6 +20510,18 @@ impl<'a> FnLower<'a> {
         // so the collector traces into the `Any` cell and walks it conditionally.
         let any_sid = self.ctx.any_sid;
         let any_field: Vec<bool> = tys.iter().map(|t| *t == Ty::Struct(any_sid)).collect();
+        // Every other aggregate field owns a stable heap copy too (#2508): a
+        // value struct / inline tuple call result is a reused `ret.spill` stack
+        // slot and an interface pair a stack alloca, so `(f(v), v)` built in a
+        // loop must not keep the slot's address ([`Self::copy_field_value`]).
+        // Copy before the tuple's own `StructNew`, so a nested display this
+        // block just built still reads as fresh and is not copied twice.
+        let field_tys = tys.clone();
+        for (idx, v) in vals.iter_mut().enumerate() {
+            if let (false, Some(src)) = (any_field[idx], srcs[idx]) {
+                *v = self.copy_field_value(*v, field_tys[idx], src);
+            }
+        }
         let sid = self.ctx.tuples.borrow_mut().intern(tys);
         let dest = self.new_value(Ty::Struct(sid));
         self.emit(Inst::StructNew { dest, sid });
@@ -21923,7 +22310,7 @@ impl<'a> FnLower<'a> {
             }
             Ty::Struct(sid) => {
                 // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
-                let (iv, it) = self.expr(index)?;
+                let (iv, it) = self.dunder_arg_expr(sid, "__getitem__", 1, index)?;
                 if it == Ty::Ptr
                     && self.ctx.ids.get("JsonValue") == Some(&sid)
                     && self.sigs.contains_key("__json_index_key")
@@ -22350,8 +22737,8 @@ impl<'a> FnLower<'a> {
                 }
                 // Indexed-assignment overloading (D-0047):
                 // `a[i] = v` -> `a.__setitem__(i, v)`.
-                let (iv, it) = self.expr(index)?;
-                let (v, vt) = self.expr(value)?;
+                let (iv, it) = self.dunder_arg_expr(sid, "__setitem__", 1, index)?;
+                let (v, vt) = self.dunder_arg_expr(sid, "__setitem__", 2, value)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (v, vt)])?;
                 Ok(())
             }
@@ -22562,7 +22949,7 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
-                let (iv, it) = self.expr(index)?;
+                let (iv, it) = self.dunder_arg_expr(sid, "__getitem__", 1, index)?;
                 let (cur, ty) = self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])?;
                 let (rhs, rt) = self.expr(value)?;
                 let (res, rty) = self.aug_combine(op, cur, ty, rhs, rt)?;
@@ -22803,7 +23190,7 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             Ty::Struct(sid) => {
-                let (iv, it) = self.expr(index)?;
+                let (iv, it) = self.dunder_arg_expr(sid, "__setitem__", 1, index)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (v, vt)])?;
                 Ok(())
             }
@@ -22860,7 +23247,7 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
-                let (key, key_ty) = self.expr(index)?;
+                let (key, key_ty) = self.dunder_arg_expr(sid, "__delitem__", 1, index)?;
                 self.call_dunder(sid, "__delitem__", vec![(bv, bty), (key, key_ty)])?;
                 Ok(())
             }
@@ -24533,6 +24920,14 @@ impl<'a> FnLower<'a> {
         self.position(update_bb);
         self.store(best, e);
         if let Some(bk) = best_key {
+            // The best key is compared against later candidates produced by the
+            // same call site (#2508): an inline tuple key lives in that site's
+            // reused stack spill, so keep a heap copy.
+            let kt = match keyfn {
+                Some((_, sig_idx, _)) => self.ctx.fn_sigs.borrow().get(sig_idx).ret,
+                None => Ty::Void,
+            };
+            let cand_key = self.persist_inline_aggregate(cand_key, kt);
             self.store(bk, cand_key);
         }
         self.set_term(Term::Br(skip_bb));

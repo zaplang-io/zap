@@ -919,6 +919,11 @@ impl<'a> FnLower<'a> {
                 return Err(err("the left operand of '<-' (send) must be a channel"));
             };
             let v = self.coerce(r, rt, elem.ty());
+            // The element word must outlive the sender's frame (#2508): a value
+            // struct / inline tuple call result lives in a reused stack spill,
+            // and an interface / `Any` pair on a stack alloca, so the channel
+            // carries a heap copy exactly as a collection element does.
+            let v = self.box_elem_for_store(v, elem.ty());
             self.throwing_call(
                 None,
                 &format!("zap_chan_send_{}", elem.val_suffix()),
@@ -1857,24 +1862,7 @@ impl<'a> FnLower<'a> {
         // Membership: `x in <oset>` (#983) -> `zap_oset_contains_*`, bool.
         if matches!(op, In) {
             if let Ty::OSet(elem) = rt {
-                if value_elem_kind(lt, &self.ctx.nested)? != elem {
-                    return Err(err("'in' element has the wrong type for this oset"));
-                }
-                let l = self.coerce(l, lt, elem.ty());
-                let word = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(word),
-                    func: format!("zap_oset_contains_{}", elem.val_suffix()),
-                    args: vec![r, l],
-                });
-                let zero = self.iconst(Ty::I64, 0);
-                let d = self.new_value(Ty::I1);
-                self.emit(Inst::ICmp {
-                    dest: d,
-                    pred: CmpPred::Ne,
-                    lhs: word,
-                    rhs: zero,
-                });
+                let d = self.oset_contains(r, l, lt, elem)?;
                 return Ok((d, Ty::I1));
             }
         }
