@@ -12069,10 +12069,16 @@ impl<'a> FnLower<'a> {
             // `decisions/lang/1724-any-type.md`). `x as Any` boxes (reusing the
             // `Any(x)` path); `anyval as T` is the checked downcast.
             Expr::Cast { expr, ty, .. } => self.lower_cast(expr, ty),
-            Expr::Lambda { .. } => Err(err(
-                "cannot infer this lambda's type here; give it a function-typed \
-                 context, e.g. a `fn(T)->R` parameter, annotation, or return type",
-            )),
+            // Located at the lambda (#2515): sema leaves a lambda untyped
+            // (#2259), so this is where an `auto g = lambda: ...` binding, a
+            // called lambda display or a lambda list element is reported.
+            Expr::Lambda { span, .. } => Err(LowerError {
+                span: Some(*span),
+                ..err(
+                    "cannot infer this lambda's type here; give it a function-typed \
+                     context, e.g. a `fn(T)->R` parameter, annotation, or return type",
+                )
+            }),
             _ => Err(err(
                 "this expression is not supported by codegen yet (Phase 1 slice)",
             )),
