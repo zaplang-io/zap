@@ -2,7 +2,7 @@
 title: JSON load and dump over in-memory streams
 status: Accepted
 issue: 2509
-pr: TBD
+pr: 2521
 date: 2026-12-17
 domain: stdlib
 ---
