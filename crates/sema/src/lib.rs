@@ -1993,6 +1993,10 @@ impl Checker {
         let span = match ty {
             Type::Named { span, .. } | Type::Tuple { span, .. } | Type::Func { span, .. } => *span,
         };
+        // An unhashable key / element in an annotation (#2516): resolved, so a
+        // struct key is judged by its `__hash__` / `__eq__` once known.
+        let resolved = self.resolve_type(ty);
+        self.check_unhashable_keys(&resolved, span);
         // An `f32`/`float32` slot is a representation gap iff some collection node
         // gated for it holds `f32`/`float32` as a *direct* type argument — e.g.
         // `dict[f32, _]`, `set[f32]`, `list[list[f32]]` (the inner `list`). It is
@@ -2094,6 +2098,7 @@ impl Checker {
         // `Any` as a hashed/ordered KEY (#1728) is gated on the same resolved-type
         // walk, since every collection expression's type flows through here.
         self.check_any_key_value(ty, span);
+        self.check_unhashable_keys(ty, span);
         // `complex` is admitted as a *value* element (#928): a `list` element, a
         // `dict` VALUE, or a `channel` element — but not as a `dict`/`set` key or a
         // `heap` element (a hashed/ordered position; complex-as-key is a follow-up).
@@ -2132,6 +2137,169 @@ impl Checker {
                 span,
             );
         }
+    }
+
+    /// Reject an unhashable `dict` key / `set` / `oset` element (#2516), as
+    /// CPython raises `TypeError: unhashable type`. Before, `dict[list[int64],
+    /// V]` compiled and hashed the list pointer as a `str`, and `set[list[..]]`
+    /// or a struct key without `__hash__` failed in lowering, unlocated.
+    /// `collections.Counter[K]` / `defaultdict[K, V]` / `ChainMap[K, V]` key a
+    /// dict by their first type argument, so it is checked too.
+    fn check_unhashable_keys(&mut self, ty: &Ty, span: Span) {
+        let mut found: Option<(Ty, String)> = None;
+        self.find_unhashable_key(ty, &mut found);
+        if let Some((key, why)) = found {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "{} cannot be a dict key or a set / oset element: {why}",
+                    key.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// The unhashable-key check (#2516) for an explicit-type constructor
+    /// `set[T]()` / `oset[T]()` / `dict[K, V]()`, whose element types the
+    /// constructor itself resolves only for simple names: resolve the written
+    /// type argument fully (a `list[..]`, a tuple, an `Optional[..]`) here.
+    fn check_ctor_unhashable_keys(&mut self, container: &str, index: &Expr, span: Span) {
+        self.check_ctor_keys_inner(container, index, span, false)
+    }
+
+    fn check_ctor_keys_inner(&mut self, container: &str, index: &Expr, span: Span, names: bool) {
+        let ty_expr = ctor_type_expr;
+        // A bare name resolves in the constructor itself, and its key is
+        // checked with the constructed type; only a compound argument is new.
+        let key = match (container, index) {
+            ("dict", Expr::Tuple(xs, _))
+                if xs.len() == 2 && (names || !matches!(xs[0], Expr::Name(..))) =>
+            {
+                ty_expr(&xs[0])
+            }
+            ("set" | "oset", e) if names || !matches!(e, Expr::Name(..)) => ty_expr(e),
+            _ => None,
+        };
+        if let Some(t) = key {
+            let k = self.resolve_type(&t);
+            self.check_unhashable_keys(&Ty::Set(Box::new(k)), span);
+        }
+    }
+
+    fn find_unhashable_key(&self, ty: &Ty, found: &mut Option<(Ty, String)>) {
+        if found.is_some() {
+            return;
+        }
+        let key = |s: &Self, k: &Ty, found: &mut Option<(Ty, String)>| {
+            if let Some(why) = s.unhashable_reason(k, &mut HashSet::new()) {
+                *found = Some((k.clone(), why));
+            }
+        };
+        match ty {
+            Ty::Set(e) | Ty::OSet(e) => {
+                key(self, e, found);
+                self.find_unhashable_key(e, found);
+            }
+            Ty::Dict(k, v) => {
+                key(self, k, found);
+                self.find_unhashable_key(k, found);
+                self.find_unhashable_key(v, found);
+            }
+            Ty::List(e) | Ty::Chan(e) | Ty::Deque(e) | Ty::Heap(e) | Ty::Optional(e) => {
+                self.find_unhashable_key(e, found)
+            }
+            Ty::Tuple(es) => es.iter().for_each(|e| self.find_unhashable_key(e, found)),
+            Ty::Named(n, args)
+                if matches!(n.as_str(), "CounterMap" | "DefaultDict" | "ChainMap")
+                    && self.structs.get(n).is_some_and(|i| i.is_prelude) =>
+            {
+                if let Some(k) = args.first() {
+                    key(self, k, found);
+                }
+                args.iter().for_each(|a| self.find_unhashable_key(a, found));
+            }
+            _ => {}
+        }
+    }
+
+    /// Why `t` is certainly not hashable as a key (#2516), or `None` when it
+    /// is (or when sema cannot tell, leaving the lowering's key plan to
+    /// decide). A mutable collection is never hashable; a tuple / `Optional`
+    /// is unhashable when a part is; a struct (reference or value) needs
+    /// `__hash__` and `__eq__` (a value struct derives them when every field is
+    /// hashable, D-0139); a tier-1 or tier-3 enum and an exception (identity)
+    /// are hashable.
+    fn unhashable_reason(&self, t: &Ty, seen: &mut HashSet<String>) -> Option<String> {
+        match t {
+            Ty::List(_)
+            | Ty::Dict(..)
+            | Ty::Set(_)
+            | Ty::OSet(_)
+            | Ty::Deque(_)
+            | Ty::Heap(_)
+            | Ty::ByteArray
+            | Ty::Chan(_) => Some(format!(
+                "a {} is mutable and so unhashable (use a tuple, or a frozen value)",
+                t.display()
+            )),
+            Ty::Tuple(es) => es.iter().find_map(|e| self.unhashable_reason(e, seen)),
+            Ty::Optional(e) => self.unhashable_reason(e, seen),
+            Ty::Named(n, _) => {
+                // A generic type parameter (`K` of `ConcurrentMap[K: Hashable,
+                // V]`) is not the user struct of the same name.
+                if self.enums.contains_key(n)
+                    || self.is_exception_name(n)
+                    || self.tyvar_bounds.contains_key(n)
+                    || self.def_type_params.contains(n)
+                    || self.is_declared_type_param(n)
+                    || !seen.insert(n.clone())
+                {
+                    return None;
+                }
+                let info = self.structs.get(n)?;
+                if info.is_prelude {
+                    return None;
+                }
+                let has_hash = info.methods.contains_key("__hash__");
+                let has_eq = info.methods.contains_key("__eq__");
+                if has_hash && has_eq {
+                    return None;
+                }
+                if info.is_value && !has_hash && !has_eq {
+                    // A value struct auto-derives Eq/Hash unless a field is
+                    // unhashable; name that field.
+                    for f in info.fields.clone() {
+                        if let Some(why) = self.unhashable_reason(&f.ty, seen) {
+                            return Some(format!(
+                                "value struct '{n}' field '{}' is not hashable ({why})",
+                                f.name
+                            ));
+                        }
+                    }
+                    return None;
+                }
+                Some(format!(
+                    "'{n}' needs '__hash__' and '__eq__' (use @derive(Hash, Eq) or define \
+                     them; D-0047)"
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Is `n` the name of a type parameter of any generic struct, enum or
+    /// function (#2516)? The unhashable-key check runs on annotations before
+    /// a generic scope is entered, so `K` of a prelude `ConcurrentMap[K:
+    /// Hashable, V]` must not be judged as a user `struct K` of the same name.
+    fn is_declared_type_param(&self, n: &str) -> bool {
+        self.generic_type_params
+            .values()
+            .any(|ps| ps.iter().any(|p| p == n))
+            || self
+                .generic_fns
+                .values()
+                .any(|g| g.generics.iter().any(|p| p == n))
     }
 
     /// Reject `Any` in a hashed/ordered collection **key** position (#1728,
@@ -14853,6 +15021,7 @@ impl Checker {
             // add order on iteration. The element must be `Hashable`.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "oset") {
                 let elem = self.chan_elem_from_expr(index);
+                self.check_ctor_unhashable_keys("oset", index, span);
                 // Any `Hashable` element (#2506): numbers, `str` / `bytes`,
                 // enums, structs, tuples and `Optional`s hash as `set` members
                 // do (a float is canonicalized and NaN-rejected, D-0138).
@@ -14880,6 +15049,7 @@ impl Checker {
             // Python's `set(xs)`.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "set") {
                 let elem = self.chan_elem_from_expr(index);
+                self.check_ctor_unhashable_keys("set", index, span);
                 // Either one positional iterable (`set[T](xs)`, D17 #609) or one
                 // `capacity=` initial-capacity hint (`set[T](capacity=n)`, #1083)
                 // that pre-sizes the empty table. The two forms are not combined
@@ -14947,6 +15117,7 @@ impl Checker {
                 return ty;
             }
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "dict") {
+                self.check_ctor_unhashable_keys("dict", index, span);
                 let (k, v) = match index.as_ref() {
                     Expr::Tuple(elems, _) if elems.len() == 2 => (
                         self.chan_elem_from_expr(&elems[0]),
@@ -15000,6 +15171,19 @@ impl Checker {
             if type_args_callee {
                 if let Expr::Attr { base: recv, .. } = base.as_ref() {
                     self.infer(recv);
+                }
+                // The `collections` constructors key a dict by their first type
+                // argument (#2516): `Counter[K]` / `defaultdict[K, V]` /
+                // `OrderedDict[K, V]` / `ChainMap[K, V]` (seam-rewritten to the
+                // prelude `new_*` functions).
+                if let Expr::Name(n, _) = base.as_ref() {
+                    match n.as_str() {
+                        "new_counter" => self.check_ctor_keys_inner("set", index, span, true),
+                        "new_defaultdict" | "new_ordered_dict" | "new_chain_map" => {
+                            self.check_ctor_keys_inner("dict", index, span, true)
+                        }
+                        _ => {}
+                    }
                 }
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer(&a.value)).collect();
                 return match base.as_ref() {
@@ -22829,6 +23013,19 @@ fn expr_span(e: &Expr) -> Span {
         | Expr::TypeArg { span, .. }
         | Expr::Cast { span, .. }
         | Expr::Comptime { span, .. } => *span,
+    }
+}
+
+/// A constructor's written type argument (`set[T]()`, `heap[T]()`) as an
+/// [`ast::Type`] (#2516): like [`expr_type_arg`], plus a parenthesized
+/// tuple type, which the subscript parses as a tuple expression.
+fn ctor_type_expr(e: &Expr) -> Option<Type> {
+    match e {
+        Expr::Tuple(xs, sp) => Some(Type::Tuple {
+            elems: xs.iter().map(ctor_type_expr).collect::<Option<Vec<_>>>()?,
+            span: *sp,
+        }),
+        other => expr_type_arg(other),
     }
 }
 
