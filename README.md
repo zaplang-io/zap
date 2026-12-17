@@ -251,6 +251,14 @@ that every feature is complete on every target. The authoritative per-feature
 status is in [`docs/STABILITY.md`](docs/STABILITY.md); documented behavior is in
 [`SPEC.md`](SPEC.md).
 
+The `json` module decodes UTF-8 input into `JsonValue`, with exact
+integers, optional exact decimals, and positioned `JSONDecodeError`
+diagnostics. Use `json.dumps(value, indent=2, sort_keys=True)` for DOM or
+native Zap values, `json.load` and `json.dump` for streams, and
+`json.raw_decode` for an in-memory prefix.
+See the [JSON API](design/0010-json.md#2-dynamic-dom--jsonvalue) and
+[Python differences](docs/PYTHON_DIFFERENCES.md#json-values-1812).
+
 The `bisect` module searches sorted sequences with `bisect_left` and
 `bisect_right` and inserts into mutable sequences with `insort_left` and
 `insort_right`. The aliases `bisect` and `insort` use the right edge.

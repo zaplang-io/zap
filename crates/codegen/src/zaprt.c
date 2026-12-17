@@ -1329,6 +1329,7 @@ enum {
     ZAP_EXC_BROKEN_EXECUTOR = 55,
     ZAP_EXC_BROKEN_THREAD_POOL = 56,
     ZAP_EXC_ARGUMENT_ERROR = 57,
+    ZAP_EXC_JSON_DECODE_ERROR = 58,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1489,7 +1490,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR:
     case ZAP_EXC_INVALID_TAG: case ZAP_EXC_STATISTICS_ERROR:
     case ZAP_EXC_UNICODE_DECODE_ERROR: case ZAP_EXC_UNSUPPORTED_OPERATION:
-    case ZAP_EXC_ARGUMENT_ERROR:
+    case ZAP_EXC_ARGUMENT_ERROR: case ZAP_EXC_JSON_DECODE_ERROR:
         return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: case ZAP_EXC_BROKEN_EXECUTOR:
         return ZAP_EXC_RUNTIME_ERROR;
@@ -2131,10 +2132,49 @@ void *zap_bigint_from_f64(double x) {
     int n = snprintf(buf, sizeof(buf), "%.0f", trunc(x));
     return zap_big_parse_chars(buf, n);
 }
+/* bigint -> float64, rounded once to nearest with ties to even (#2503), like
+ * CPython's float(int). The top 64 significant bits are converted by the C
+ * u64 -> double conversion; any nonzero bit below them is folded into the
+ * lowest kept bit as a sticky bit, which preserves the rounding decision
+ * because 64 bits leave 11 bits below the binary64 guard bit. A magnitude
+ * that rounds to 2**1024 or beyond raises OverflowError. */
 double zap_bigint_to_f64(void *p) {
     const ZapBigInt *a = (const ZapBigInt *)p;
-    double x = 0.0;
-    for (uint32_t i = a->n; i; i--) x = ldexp(x, 32) + a->limb[i - 1];
+    if (a->n == 0) return 0.0;
+    uint32_t top = a->limb[a->n - 1];
+    int top_bits = 0;
+    while (top_bits < 32 && (top >> top_bits) != 0) top_bits++;
+    int64_t bits = (int64_t)(a->n - 1) * 32 + top_bits;
+    uint64_t mantissa = 0;
+    int64_t shift = bits > 64 ? bits - 64 : 0;
+    for (int64_t b = 63; b >= 0; b--) {
+        int64_t pos = shift + b;
+        if (pos >= bits) continue;
+        uint64_t bit = (a->limb[pos / 32] >> (pos % 32)) & 1u;
+        mantissa |= bit << b;
+    }
+    if (shift > 0) {
+        int sticky = 0;
+        int64_t whole = shift / 32;
+        for (int64_t i = 0; i < whole && !sticky; i++) sticky = a->limb[i] != 0;
+        if (!sticky && shift % 32) {
+            sticky = (a->limb[whole] & ((1u << (shift % 32)) - 1u)) != 0;
+        }
+        mantissa |= (uint64_t)sticky;
+    }
+    double x = (double)mantissa;
+    if (shift > 0) {
+        if (shift > 2000) {
+            x = HUGE_VAL;
+        } else {
+            x = ldexp(x, (int)shift);
+        }
+    }
+    if (isinf(x)) {
+        const char message[] = "int too large to convert to float";
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR,
+                        zap_str_new(message, sizeof message - 1));
+    }
     return a->sign < 0 ? -x : x;
 }
 int64_t zap_bigint_to_i64(void *p) {

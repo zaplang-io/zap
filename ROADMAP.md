@@ -120,6 +120,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   threading handles are distinct opaque types, and module `_*` internals are
   prelude-only
   ([#2483](decisions/stdlib/2483-opaque-native-handles.md)).
+- **Standard library JSON parity** (#1795) — strict encoding, positioned
+  decode errors, formatting, native values, DOM operations, and stream and
+  prefix APIs. See the [JSON contract](design/0010-json.md#2-dynamic-dom--jsonvalue).
 - **Standard library bisect parity** — bounded searches, key projections,
   ordered tuple and enum elements, and direct searches over indexable
   sequences ([#1867](decisions/stdlib/1867-bisect-parity.md)).

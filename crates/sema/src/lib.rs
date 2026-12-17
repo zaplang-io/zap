@@ -1228,6 +1228,7 @@ const BUILTINS: &[&str] = &[
     "StatisticsError",
     "statistics.StatisticsError",
     "argparse.ArgumentError",
+    "json.JSONDecodeError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1413,6 +1414,7 @@ fn is_exception_type(name: &str) -> bool {
             | "StatisticsError"
             | "statistics.StatisticsError"
             | "argparse.ArgumentError"
+            | "json.JSONDecodeError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -1485,6 +1487,7 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "StatisticsError"
         | "statistics.StatisticsError"
         | "argparse.ArgumentError"
+        | "json.JSONDecodeError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation"
         | "io.UnsupportedOperation" => "ValueError",
@@ -6445,7 +6448,11 @@ impl Checker {
         for item in &module.items {
             match item {
                 Item::Function(f) => {
+                    let saved_type_params = self.def_type_params.len();
+                    self.def_type_params
+                        .extend(f.generics.iter().map(|g| g.name.clone()));
                     let sig = self.sig_of(f);
+                    self.def_type_params.truncate(saved_type_params);
                     self.sigs.insert(f.name.clone(), sig);
                     // Record the generic surface (#1545) so a call can enforce
                     // type-parameter consistency. The stored `sig` erases type
@@ -7123,8 +7130,8 @@ impl Checker {
                 }
                 other => {
                     // #2215: a bare reference to a type parameter that is in scope
-                    // — either the generic type whose signatures/fields are being
-                    // collected (`def_type_params`), or the enclosing generic
+                    // — either the generic type or function being checked
+                    // (`def_type_params`), or the enclosing generic
                     // type whose method body is being checked
                     // (`enclosing_type_params`) — resolves as the (erased) type
                     // parameter, never against a module-level user type of the
@@ -8949,6 +8956,9 @@ impl Checker {
     }
 
     fn check_function(&mut self, f: &Function, self_ty: Option<&str>, is_internal: bool) {
+        let saved_type_params = self.def_type_params.len();
+        self.def_type_params
+            .extend(f.generics.iter().map(|g| g.name.clone()));
         for p in &f.params {
             if let Some(t) = &p.ty {
                 self.check_numeric_container_type(t);
@@ -9090,6 +9100,7 @@ impl Checker {
             self.check_stmt(st);
         }
         self.ret_ty = saved;
+        self.def_type_params.truncate(saved_type_params);
         self.tyvar_bounds = saved_bounds;
         self.in_generator = saved_in_gen;
         self.in_internal_fn = saved_internal;
@@ -9962,7 +9973,15 @@ impl Checker {
                     }
                     self.push_scope();
                     if let Some(b) = &ex.binding {
-                        self.declare(b, Ty::Unknown, ex.span);
+                        let bound_ty = match &ex.ty {
+                            Some(Type::Named { name, .. })
+                                if !ex.is_star && name == "json.JSONDecodeError" =>
+                            {
+                                Ty::Named(name.clone(), vec![])
+                            }
+                            _ => Ty::Unknown,
+                        };
+                        self.declare(b, bound_ty, ex.span);
                         if !ex.is_star
                             && matches!(&ex.ty,
                                 Some(Type::Named { name, args, .. }) if args.is_empty() && is_os_error_type(name)
@@ -11262,6 +11281,34 @@ impl Checker {
                     }
                 }
                 let index_ty = self.infer(index);
+                if self.is_json_value(&b) {
+                    // Any integer whose values all fit `int64` (the index the
+                    // DOM takes) is accepted; `uint64`, `usize` and `bigint`
+                    // could wrap, so they need an explicit `int64(...)`.
+                    let fits_int64 = matches!(
+                        index_ty,
+                        Ty::Int64
+                            | Ty::Int32
+                            | Ty::Int16
+                            | Ty::Int8
+                            | Ty::Uint32
+                            | Ty::Uint16
+                            | Ty::Uint8
+                            | Ty::UntypedInt
+                            | Ty::Unknown
+                    );
+                    if !assignable(&index_ty, &Ty::Str) && !fits_int64 {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "JsonValue indexing expects str or an integer that fits int64, found {}",
+                                index_ty.display()
+                            ),
+                            *span,
+                        );
+                    }
+                    return b;
+                }
                 // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
                 if self.struct_info(&b).is_some() {
                     return self.op_result(&b, "__getitem__", "Index", "[]", *span);
@@ -11659,6 +11706,14 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
+                if matches!(&b, Ty::Named(class, _) if class == "json.JSONDecodeError") {
+                    match name.as_str() {
+                        "msg" | "doc" => return Ty::Str,
+                        "pos" | "lineno" | "colno" => return Ty::Int64,
+                        _ => {}
+                    }
+                }
+
                 if modules::crypto::is_hash(&b) {
                     if let Some(ty) = modules::crypto::hash_attr(name) {
                         return ty;
@@ -12478,6 +12533,7 @@ impl Checker {
             Ty::Iface(n, args) if n == "Iterator" || n == "Iterable" => {
                 Some(args.first().cloned().unwrap_or(Ty::Unknown))
             }
+            Ty::Named(_, _) if self.is_json_value(it) => Some(it.clone()),
             Ty::Named(_, _) => {
                 let info = self.struct_info(it)?;
                 let iter_ty = if let Some(sig) = info.methods.get("__iter__") {
@@ -12515,6 +12571,9 @@ impl Checker {
             Ty::Iface(n, _) if n == "Iterator" => return Some(x.clone()),
             Ty::Iface(n, args) if n == "Iterable" => {
                 return Some(Ty::Iface("Iterator".to_string(), args.clone()))
+            }
+            Ty::Named(_, _) if self.is_json_value(x) => {
+                return Some(Ty::Named("JsonValueIterator".to_string(), vec![]))
             }
             Ty::Named(_, _) => {
                 let ret = self.struct_info(x).and_then(|info| {
@@ -12813,6 +12872,14 @@ impl Checker {
         }
     }
 
+    fn is_json_value(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Named(name, _) if name == "JsonValue")
+            && self
+                .enums
+                .get("JsonValue")
+                .is_some_and(|info| info.methods.contains_key("as_object"))
+    }
+
     fn is_decimal(&self, ty: &Ty) -> bool {
         matches!(ty, Ty::Named(name, _) if name == "Decimal")
             && self.struct_info(ty).is_some_and(|s| s.is_prelude)
@@ -12848,6 +12915,19 @@ impl Checker {
             }
         }
         use BinOp::*;
+        if op == In && self.is_json_value(r) {
+            if !self.is_json_value(l) && !assignable(l, &Ty::Str) {
+                self.error(
+                    ErrorCode::ZAP4024,
+                    "JsonValue membership expects str or JsonValue",
+                    span,
+                );
+            }
+            return Some(Ty::Bool);
+        }
+        if matches!(op, Eq | Ne) && self.is_json_value(l) && self.is_json_value(r) {
+            return Some(Ty::Bool);
+        }
         // `x in a` dispatches on the container (right operand). A struct that
         // defines `__contains__` uses it; otherwise, if the container is iterable
         // (D-0048), membership falls back to iterating and comparing. Only a
@@ -13836,6 +13916,30 @@ impl Checker {
     }
 
     fn check_builtin_exception_constructor(&mut self, name: &str, args: &[Arg], span: Span) {
+        if name == "json.JSONDecodeError" {
+            if args.len() != 3 || args.iter().any(|arg| arg.name.is_some()) {
+                self.error(
+                    ErrorCode::ZAP4025,
+                    format!("{name}() takes three positional arguments"),
+                    span,
+                );
+            }
+            for (arg, expected) in args.iter().zip([Ty::Str, Ty::Str, Ty::Int64]) {
+                let actual = self.infer(&arg.value);
+                if !assignable(&actual, &expected) {
+                    self.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "{name}() expected {}, found {}",
+                            expected.display(),
+                            actual.display()
+                        ),
+                        expr_span(&arg.value),
+                    );
+                }
+            }
+            return;
+        }
         if args.len() != 1 || args[0].name.is_some() {
             self.error(
                 ErrorCode::ZAP4025,
@@ -28514,6 +28618,67 @@ def main():
     // error the program never mentions. These tests pin the correct behavior and
     // the controls wall off a regression that would silently reintroduce the
     // shadowing.
+
+    #[test]
+    fn json_decode_error_is_module_qualified() {
+        // Python names the class `json.JSONDecodeError`; there is no global
+        // `JSONDecodeError`.
+        ok("def main():\n    try:\n        json.loads(\"[\")\n    except json.JSONDecodeError as e:\n        print(e.pos, e.lineno, e.colno, e.msg, e.doc)\n");
+        ok("def main():\n    raise json.JSONDecodeError(\"m\", \"d\", 0)\n");
+        assert!(has_code(
+            "def main():\n    try:\n        json.loads(\"[\")\n    except JSONDecodeError:\n        pass\n",
+            ErrorCode::ZAP3001,
+        ));
+        assert!(has_code(
+            "def main():\n    raise json.JSONDecodeError(\"m\", \"d\")\n",
+            ErrorCode::ZAP4025,
+        ));
+    }
+
+    #[test]
+    fn json_value_index_accepts_integers_that_fit_int64() {
+        for index in [
+            "0",
+            "int8(0)",
+            "int16(0)",
+            "int32(0)",
+            "int64(0)",
+            "uint8(0)",
+            "uint16(0)",
+            "uint32(0)",
+            "\"k\"",
+        ] {
+            ok(&format!(
+                "def main():\n    auto v = json.loads(\"[1]\")\n    print(v[{index}])\n"
+            ));
+        }
+        for index in ["uint64(0)", "usize(0)", "bigint(0)", "1.5", "True"] {
+            assert!(
+                has_code(
+                    &format!(
+                        "def main():\n    auto v = json.loads(\"[1]\")\n    print(v[{index}])\n"
+                    ),
+                    ErrorCode::ZAP4024,
+                ),
+                "{index} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn function_type_parameters_shadow_module_types() {
+        for declaration in ["struct T:\n    str label", "enum T:\n    A"] {
+            ok(&format!(
+                "{declaration}\n\n\
+                 def as_float[T](T value) -> float64:\n    return float64(value)\n\n\
+                 def main():\n    print(as_float[int64](3))\n"
+            ));
+        }
+        ok("struct T:\n    str label\n\n\
+            def as_float[T](T value) -> float64:\n    return float64(value)\n\n\
+            def label(T value) -> str:\n    return value.label\n\n\
+            def main():\n    print(as_float[int64](3), label(T(label=\"ok\")))\n");
+    }
 
     #[test]
     fn user_type_named_t_does_not_collide_with_atomic_param() {

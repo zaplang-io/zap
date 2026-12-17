@@ -881,7 +881,7 @@ fn encoders_unknown_keyword_rejected() {
 
 #[test]
 fn json_yaml_keyword_and_unknown() {
-    // json.dumps/yaml.dump take a JsonValue (produced by loads/load).
+    // Both writers accept the JsonValue returned by their parser.
     assert_ok(&prog(
         "    auto jv = json.loads(s=\"42\")\n    auto s = json.dumps(v=jv)\n",
     ));
@@ -7731,6 +7731,90 @@ fn open_builtin_rejects_bad_arguments() {
         &prog("    auto f = open(\"/x\", \"r\", \"utf-8\")\n"),
         "ZAP4024",
     );
+}
+
+#[test]
+fn json_dump_format_options_are_keyword_only_and_type_checked() {
+    for call in [
+        "json.dumps(ensure_ascii=True, v=JsonValue.Null)",
+        "json.dumps(JsonValue.Null, sort_keys=True, indent=\"\\t\")",
+        "json.dumps(JsonValue.Null, separators=(\",\", \":\"), indent=2)",
+        "json.dumps(JsonValue.Null, separators=None, indent=None)",
+    ] {
+        assert_ok(&prog(&format!("    str rendered = {call}\n")));
+    }
+    for call in [
+        "json.dumps(JsonValue.Null, indent=[])",
+        "json.dumps(JsonValue.Null, separators=(\",\", 1))",
+        "json.dumps(JsonValue.Null, ensure_ascii=\"yes\")",
+        "json.dumps(JsonValue.Null, sort_keys=1)",
+    ] {
+        assert_code(&prog(&format!("    str rendered = {call}\n")), "ZAP4024");
+    }
+    assert_code(
+        &prog("    str s = json.dumps(JsonValue.Null, 2)\n"),
+        "ZAP4025",
+    );
+    assert_code(
+        &prog("    str s = json.dumps(JsonValue.Null, padding=2)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn json_stream_and_prefix_keywords() {
+    assert_ok(&prog("    auto fp = open(\"data.json\")\n    auto dom = json.load(parse_float=\"decimal\", fp=fp)\n    json.dump(fp=fp, sort_keys=True, v=dom)\n    auto (value, end) = json.raw_decode(idx=2, s=\"  1\")\n"));
+    assert_ok(&prog(
+        "    auto (value, end) = json.raw_decode(\"1.23\", parse_float=\"decimal\")\n",
+    ));
+    assert_code(&prog("    json.load(path=\"data.json\")\n"), "ZAP4023");
+    assert_code(&prog("    json.load(fp=1)\n"), "ZAP4024");
+    // A reader is the typed `io.Reader` handle (#1805), never arbitrary bytes.
+    assert_ok(&prog(
+        "    auto dom = json.load(io.reader(0), parse_float=\"decimal\")\n    json.dump(dom, io.writer(1), indent=2)\n",
+    ));
+    assert_code(&prog("    json.load(b\"[1]\")\n"), "ZAP4024");
+    assert_code(
+        &prog("    json.dump(JsonValue.Null, fp=\"path\")\n"),
+        "ZAP4024",
+    );
+    assert_code(&prog("    json.raw_decode(b\"123\")\n"), "ZAP4024");
+    assert_code(
+        &prog("    json.raw_decode(\"123\", idx=\"0\")\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn json_native_values_use_the_same_keywords_and_reject_unsupported_types() {
+    for call in [
+        "json.dumps(v=None)",
+        "json.dumps(v=({\"a\": [1, 2]}, True), indent=0)",
+        "json.dumps(sort_keys=True, v={\"a\": [1, 2]})",
+        "json.dumps(v=[1, 2], ensure_ascii=False)",
+    ] {
+        assert_ok(&prog(&format!("    str rendered = {call}\n")));
+    }
+    for call in [
+        "json.dumps({1: \"value\"})",
+        "json.dumps(({1, 2}, 3))",
+        "json.dumps(b\"data\")",
+        "json.dumps([b\"data\"])",
+    ] {
+        assert_code(&prog(&format!("    str rendered = {call}\n")), "ZAP4024");
+    }
+    for keyword in ["default", "skipkeys", "cls"] {
+        assert_code(
+            &prog(&format!("    json.dumps(1, {keyword}=True)\n")),
+            "ZAP4023",
+        );
+    }
+    for keyword in ["object_hook", "object_pairs_hook", "cls"] {
+        assert_code(
+            &prog(&format!("    json.loads(\"1\", {keyword}=True)\n")),
+            "ZAP4023",
+        );
+    }
 }
 
 #[test]

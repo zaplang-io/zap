@@ -24,15 +24,105 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 /// regardless so it is still type-checked.
 fn expect_strbytes(checker: &mut Checker, func: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
-    if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
+    if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) && !assignable(&t, &Ty::ByteArray) {
         checker.error(
             ErrorCode::ZAP4024,
             format!(
-                "{func}() expects a str or bytes argument, found {}",
+                "{func}() expects a str, bytes, or bytearray argument, found {}",
                 t.display()
             ),
             expr_span(&arg.value),
         );
+    }
+}
+
+fn check_type(checker: &mut Checker, arg: &Arg, name: &str, types: &[Ty]) {
+    let actual = checker.infer(&arg.value);
+    if !types.iter().any(|ty| assignable(&actual, ty)) {
+        let expected = types
+            .iter()
+            .map(Ty::display)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!("json {name} expects {expected}, found {}", actual.display()),
+            expr_span(&arg.value),
+        );
+    }
+}
+
+fn unsupported_value(checker: &Checker, ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Unknown
+        | Ty::Str
+        | Ty::Char
+        | Ty::Bool
+        | Ty::Float32
+        | Ty::Float64
+        | Ty::Bigint
+        | Ty::Int8
+        | Ty::Int16
+        | Ty::Int32
+        | Ty::Int64
+        | Ty::Uint8
+        | Ty::Uint16
+        | Ty::Uint32
+        | Ty::Uint64
+        | Ty::Usize => None,
+        Ty::UntypedInt | Ty::UntypedFloat => None,
+        Ty::Optional(t) | Ty::List(t) | Ty::VarTuple(t) => unsupported_value(checker, t),
+        Ty::Tuple(elems) => elems.iter().find_map(|t| unsupported_value(checker, t)),
+        Ty::Dict(k, v) if matches!(k.as_ref(), Ty::Str | Ty::Unknown) => {
+            unsupported_value(checker, v)
+        }
+        Ty::Dict(k, _) => Some(format!("dictionary key {}", k.display())),
+        Ty::Named(name, _) if matches!(name.as_str(), "JsonValue" | "Decimal") => None,
+        Ty::Named(name, _)
+            if checker
+                .struct_info(ty)
+                .is_some_and(|s| s.methods.contains_key("to_json"))
+                || checker
+                    .enums
+                    .get(name)
+                    .is_some_and(|e| e.methods.contains_key("to_json") || e.derives_json) =>
+        {
+            None
+        }
+        _ => Some(ty.display()),
+    }
+}
+
+fn check_value(checker: &mut Checker, arg: &Arg) {
+    if matches!(arg.value, zapc_syntax::ast::Expr::None(_)) {
+        return;
+    }
+    let ty = checker.infer(&arg.value);
+    if let Some(unsupported) = unsupported_value(checker, &ty) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!("json cannot encode {unsupported}"),
+            expr_span(&arg.value),
+        );
+    }
+}
+
+fn check_format(checker: &mut Checker, args: &[Arg]) {
+    for (index, arg) in args.iter().enumerate() {
+        match index {
+            0 if matches!(arg.value, zapc_syntax::ast::Expr::None(_)) => {}
+            0 => check_type(checker, arg, "indent", &[Ty::Str, Ty::Int64]),
+            1 if matches!(arg.value, zapc_syntax::ast::Expr::None(_)) => {}
+            1 => check_type(
+                checker,
+                arg,
+                "separators",
+                &[Ty::Tuple(vec![Ty::Str, Ty::Str])],
+            ),
+            2 => check_type(checker, arg, "sort_keys", &[Ty::Bool]),
+            3 => check_type(checker, arg, "ensure_ascii", &[Ty::Bool]),
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -101,31 +191,99 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Named("JsonScanner".to_string(), vec![]))
         }
-        // json.dumps(v: JsonValue) -> str (compact serialization).
-        "dumps" => {
-            if args.len() != 1 {
+        "load" => {
+            if (1..=2).contains(&args.len()) {
+                check_type(
+                    checker,
+                    &args[0],
+                    "load stream",
+                    &[
+                        Ty::IoHandle(zapc_sema_types::IoHandleKind::Reader),
+                        Ty::Named("File".to_string(), vec![]),
+                        Ty::Named("TempFile".to_string(), vec![]),
+                        Ty::Named("LineReader".to_string(), vec![]),
+                    ],
+                );
+                if let Some(pf) = args.get(1) {
+                    check_type(checker, pf, "parse_float", &[Ty::Str]);
+                }
+            } else {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("json.dumps(v) takes 1 argument, found {}", args.len()),
+                    "json.load() requires a stream".to_string(),
+                    span,
+                );
+            }
+            Some(Ty::Named("JsonValue".to_string(), vec![]))
+        }
+        "dump" => {
+            if (2..=6).contains(&args.len()) {
+                check_value(checker, &args[0]);
+                check_type(
+                    checker,
+                    &args[1],
+                    "dump stream",
+                    &[
+                        Ty::Named("File".to_string(), vec![]),
+                        Ty::Named("TempFile".to_string(), vec![]),
+                        Ty::Named("Writer".to_string(), vec![]),
+                    ],
+                );
+                check_format(checker, &args[2..]);
+            } else {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "json.dump() requires a value and a stream".to_string(),
+                    span,
+                );
+            }
+            Some(Ty::Unit)
+        }
+        "raw_decode" => {
+            if (1..=3).contains(&args.len()) {
+                for (arg, (name, ty)) in args.iter().zip([
+                    ("source", Ty::Str),
+                    ("idx", Ty::Int64),
+                    ("parse_float", Ty::Str),
+                ]) {
+                    check_type(checker, arg, name, &[ty]);
+                }
+            } else {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "json.raw_decode() requires a string".to_string(),
+                    span,
+                );
+            }
+            Some(Ty::Tuple(vec![
+                Ty::Named("JsonValue".to_string(), vec![]),
+                Ty::Int64,
+            ]))
+        }
+        "_lex_prefix" => {
+            for arg in args {
+                checker.infer(&arg.value);
+            }
+            Some(Ty::Bytes)
+        }
+        "dumps" => {
+            if args.is_empty() || args.len() > 5 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "json.dumps() takes one value and up to four keyword options".to_string(),
                     span,
                 );
             } else {
-                let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Named("JsonValue".to_string(), vec![])) {
-                    checker.error(
-                        ErrorCode::ZAP4024,
-                        format!("json.dumps() expects a JsonValue, found {}", t.display()),
-                        expr_span(&args[0].value),
-                    );
-                }
+                check_value(checker, &args[0]);
+                check_format(checker, &args[1..]);
             }
             Some(Ty::Str)
         }
         // Internal serializer helpers (driven by the prelude writer).
         // json._escape(s: str) -> str (quoted + JSON-escaped).
-        "_escape" => {
-            if args.len() == 1 {
-                checker.infer(&args[0].value);
+        "_escape" | "_escape_fmt" => {
+            for arg in args {
+                checker.infer(&arg.value);
             }
             Some(Ty::Str)
         }
@@ -165,7 +323,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(Ty::Bytes)
         }
         // json._lex_next(h) -> int64 token kind; json._lex_int(h) -> int64.
-        "_lex_next" | "_lex_int" => {
+        "_lex_next" | "_lex_int" | "_lex_end" => {
             if args.len() != 1 {
                 checker.error(
                     ErrorCode::ZAP4025,

@@ -1647,6 +1647,14 @@ impl<'a> FnLower<'a> {
         }
         if matches!(op, In) {
             if let Ty::Struct(sid) = rt {
+                if lt == Ty::Ptr
+                    && self.ctx.ids.get("JsonValue") == Some(&sid)
+                    && self.sigs.contains_key("__json_contains_text")
+                {
+                    let out = self.new_value(Ty::I1);
+                    self.throwing_call(Some(out), "__json_contains_text", vec![r, l]);
+                    return Ok((out, Ty::I1));
+                }
                 let contains = format!("{}__{}", self.ctx.names[sid as usize], "__contains__");
                 if self.sigs.contains_key(&contains) {
                     let (ret, rty) =

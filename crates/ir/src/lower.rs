@@ -21895,6 +21895,14 @@ impl<'a> FnLower<'a> {
             Ty::Struct(sid) => {
                 // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
                 let (iv, it) = self.expr(index)?;
+                if it == Ty::Ptr
+                    && self.ctx.ids.get("JsonValue") == Some(&sid)
+                    && self.sigs.contains_key("__json_index_key")
+                {
+                    let out = self.new_value(bty);
+                    self.throwing_call(Some(out), "__json_index_key", vec![bv, iv]);
+                    return Ok((out, bty));
+                }
                 self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])
             }
             // `bytes` indexing (I#337): `b[i]` yields the byte at byte index `i`
@@ -25144,6 +25152,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "concurrent.BrokenExecutor" => 55,
         "concurrent.BrokenThreadPool" => 56,
         "argparse.ArgumentError" => 57,
+        "json.JSONDecodeError" => 58,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

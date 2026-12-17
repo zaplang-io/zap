@@ -104,6 +104,64 @@ def c5_main():
     print(json.dumps(yaml.load("x: 123456789012345678901")))
     print(json.dumps(yaml.load("n: 9223372036854775808")))
 
+def long_number(int64 zeros, str sign, str exp) -> str:
+    return sign + "0." + "0" * zeros + "1e" + exp
+
+@derive(Json)
+struct LongJsonFloat:
+    float64 n
+
+def long_numbers_main():
+    # With the sign and two exponent digits, these span both sides of 79.
+    for zeros in [71, 72, 73, 74, 75]:
+        for sign in ["", "-"]:
+            str raw = long_number(zeros, sign, str(zeros + 1))
+            assert abs(LongJsonFloat.from_json("{\"n\":" + raw + "}").n) == 1.0
+            assert json.dumps(json.loads("[" + raw + "]")) == "[" + sign + "1.0]"
+            for token in json.scan(raw):
+                match token:
+                    case JsonToken.Float(f):
+                        assert abs(f) == 1.0
+                    case _:
+                        assert False
+    str far = long_number(1500, "", "1501")
+    assert json.dumps(yaml.load("n: " + far)) == "{\"n\":1.0}"
+    assert json.dumps(json.loads(far)) == "1.0"
+    for sign in ["", "-"]:
+        str integer = sign + "1" + "0" * 1500
+        assert json.dumps(json.loads(integer)) == integer
+        assert json.dumps(json.loads("[" + integer + "]")) == "[" + integer + "]"
+    for invalid in [far + "e", far + ".", "[" + far + ",]"]:
+        bool rejected = False
+        try:
+            json.loads(invalid)
+        except Exception:
+            rejected = True
+        assert rejected
+
+@derive(Json)
+struct JsonFloatFields:
+    float32 narrow
+    float64 wide
+    list[float64] nested
+    Optional[float64] maybe
+
+def integer_float_fields_main():
+    auto decoded = JsonFloatFields.from_json(
+        "{\"narrow\":17,\"wide\":-9223372036854775808,\"nested\":[0,-17,9223372036854775808,0.125],\"maybe\":3}",
+    )
+    assert decoded.narrow == float32(17.0)
+    assert decoded.wide == -9223372036854775808.0
+    assert decoded.nested == [0.0, -17.0, 9223372036854775808.0, 0.125]
+    assert decoded.maybe.unwrap() == 3.0
+    auto fractional = JsonFloatFields.from_json(
+        "{\"narrow\":-1.25,\"wide\":2.5,\"nested\":[3.5]}",
+    )
+    assert fractional.narrow == float32(-1.25)
+    assert fractional.wide == 2.5
+    assert fractional.nested == [3.5]
+    assert fractional.maybe.is_none()
+
 def main():
     print("== case: num_decimal_exact ==")
     c0_main()
@@ -117,3 +175,5 @@ def main():
     c4_main()
     print("== case: num_yaml_bigint ==")
     c5_main()
+    long_numbers_main()
+    integer_float_fields_main()
