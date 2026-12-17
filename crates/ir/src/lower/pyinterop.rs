@@ -267,6 +267,20 @@ impl<'a> FnLower<'a> {
         let mut argvals = Vec::with_capacity(args.len());
         for (i, (v, vt)) in args.into_iter().enumerate() {
             let target = *ptys.get(i).unwrap_or(&vt);
+            // A bare `K` passed to an `Optional[K]` parameter (`c[2]` on a
+            // `Counter[Optional[int64]]`, #2496) is wrapped in `Some`, as a
+            // direct call argument is.
+            let (v, vt) = match super::optional_layout(self.ctx, target) {
+                Some(opt)
+                    if vt != target
+                        && super::optional_layout(self.ctx, vt).is_none()
+                        && self.opt_payload_source(&vt, opt.payload_ty) =>
+                {
+                    let inner = self.coerce(v, vt, opt.payload_ty);
+                    (super::gen_opt_some(self, &opt, inner), target)
+                }
+                _ => (v, vt),
+            };
             // The index-overload dunders (D-0047) are reached by the `a[i]` /
             // `a[i] = v` rewrite, which — unlike a direct method call — has no
             // sema argument check to lean on: a generic receiver's instantiation

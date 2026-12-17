@@ -191,7 +191,7 @@ Zap → note*.
 | Transparent type alias | `type Row = tuple[int, str]` | `type Row = (int64, str)` | Same PEP 695 `type X = …` spelling and the generic form `type Pair[T] = (T, T)` (D-0105); the alias is transparent (same identity, not nominal). Union aliases await anonymous unions (#607). |
 | Fixed tuple type | `tuple[str, int]` | `tuple[str, int64]` or `(str, int64)` | Two or more arguments are the fixed tuple, as in Python (#2477); `zap fmt` prints `(str, int64)`. **Differs:** one argument, `tuple[int]`, is the *variadic* tuple in Zap (#1461), not a 1-tuple; Python's `tuple[int, ...]` is accepted as the same type. |
 | Generic class instance | `Box[int]` | `Box[int64]` | Invariant in its arguments, as a type checker treats a generic class: `Box[int64]` is not a `Box[str]` or a `Box[int32]`, and `b.get()` is typed `int64` (#2476). A bare `Box` annotation (or a bare `Box(v=1)` constructor) is a wildcard, like Python's implicit `Box[Any]`. |
-| Generic protocol value | `s: Sink[int] = IntSink()` | `Sink[int64] s = IntSink()` | A generic interface used as a value type is checked and dispatched per instantiation, so `s.put(1)` passes an `int64` (#2484). Sema does not yet accept a generic struct instance (`Box[str]`) or a generic supertype's arguments as conforming (#2495). |
+| Generic protocol value | `s: Sink[int] = IntSink()` | `Sink[int64] s = IntSink()` | A generic interface used as a value type is checked and dispatched per instantiation, so `s.put(1)` passes an `int64` (#2484). A generic struct instance conforms with its arguments substituted (`Source[str] a = Box[str]("x")`), a generic supertype's arguments flow down (`interface Bag[E]: Source[E]`), and `def feed[E](Sink[E] s, E v)` infers `E` from a `Sink[int64]` (#2495). Instantiations are invariant, like `Protocol[T]` under a type checker. |
 
 ### Imports and modules
 
@@ -789,9 +789,35 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   expected (`{None, 1}`, #2486), as with a list display; a bare value probe
   (`1 in s`) finds the `Some(1)` member.
 - `sorted(iterable)` and `sum(iterable)` take any iterable, as in Python
-  (#2485). `min` / `max` / `any` / `all` / `enumerate` / `zip` / `map` /
-  `filter` / `str.join` still take a list (#2492): write `min(sorted(s))` or
-  `min(list(s))`.
+  (#2485), and so do `min` / `max` / `any` / `all` / `enumerate` / `zip` /
+  `map` / `filter` / `str.join` (#2492,
+  decisions/lang/2492-builtins-take-any-iterable.md). `any` / `all` use each
+  element's truthiness and `filter(None, xs)` keeps the truthy elements.
+  `map` / `filter` / `enumerate` / `zip` return a **list** (of tuples for
+  `enumerate` / `zip`), not a lazy iterator: `len(zip(a, b))` works, and a
+  consumer that relies on laziness (an infinite generator) does not.
+- `key=` on `sorted` / `list.sort` / `min` / `max` takes a `lambda`, a `def`,
+  `None`, a `str` method (`str.lower`) or one of the one-argument builtins
+  `len`, `abs`, `str`, `int`, `float`, `ord` (#2491,
+  decisions/lang/2491-key-functions.md); other builtins are not function
+  values, so wrap them in a `lambda`. Sorting elements with no ordering (a
+  struct without `__cmp__`, a list, an `Optional`) is a compile error
+  (ZAP4024, #2490) where Python raises `TypeError` at run time.
+- **Collections are invariant once built** (#2493,
+  decisions/lang/2493-collection-element-invariance.md), as a Python type
+  checker treats `list`: an existing `list[int64]` is not a
+  `list[Optional[int64]]`, a `list[float64]`, or a `list[Shape]` (ZAP4001).
+  Displays, comprehensions and `[*a]` build a new collection and convert each
+  element, so `[x for x in a]` is the spelling. Wider integer elements
+  (`list[int32]` as `list[int64]`) and exception subclasses stay accepted.
+- `dict` supports the PEP 584 merge operators (#2494,
+  decisions/lang/2494-dict-merge-operators.md): `a | b` needs two dicts with
+  the same key and value types (ZAP4014 otherwise, where Python accepts any
+  mapping), and `a |= b` takes a dict or an iterable of `(key, value)` pairs.
+  `dict.update()` does not exist yet (#2505); `|=` is the in-place merge.
+- A dict display may mix `None` and bare keys where `dict[Optional[K], V]` is
+  expected (`{None: 1, 2: 3}`, #2496), and a bare key probes it (`2 in d`,
+  `d[2]`, `d.get(2)`, `del d[2]`).
 
 ### `net` UDP sockets (#991, decisions/stdlib/991-udp-sockets.md)
 

@@ -1176,6 +1176,7 @@ fn optional_payload_assignable(a: &Ty, b: &Ty) -> bool {
                     .all(|(x, y)| optional_payload_assignable(x, y))
         }
         (Ty::Named(a, xs), Ty::Named(b, ys)) => a == b && generic_args_compatible(xs, ys),
+        (Ty::Iface(a, xs), Ty::Iface(b, ys)) => a == b && generic_args_compatible(xs, ys),
         _ => false,
     }
 }
@@ -1432,6 +1433,10 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         // only through a wildcard (no arguments, an `Unknown` argument) or an
         // untyped literal leaf. `Box[int64]` and `Box[str]` are distinct.
         (Ty::Named(a, xs), Ty::Named(b, ys)) if a == b => generic_args_compatible(xs, ys),
+        // A generic interface instantiation is invariant in its arguments, with
+        // an erased (`Unknown`) argument a wildcard (#2495): a `Sink[int64]`
+        // value binds a generic `Sink[E]` parameter, whose `E` sema erases.
+        (Ty::Iface(a, xs), Ty::Iface(b, ys)) if a == b => generic_args_compatible(xs, ys),
         _ => false,
     }
 }

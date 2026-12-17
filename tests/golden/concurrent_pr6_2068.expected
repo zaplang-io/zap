@@ -1,0 +1,57 @@
+== case: builtins_any_iterable_2492 ==
+1 3 4 2 z 0
+3 a -1
+True True False False False True
+False True False True True
+True 3
+[(0, 'a'), (1, 'b')] [(10, 'a'), (11, 'b')] [(0, 0), (1, 1), (2, 2)]
+[(1, 'x'), (2, 'y')] [(0, True, 7), (1, False, 8), (2, True, 9)]
+[] []
+['1', '2', '3'] [4, 5]
+[0, 1, 4, 9] [1, 3, 5]
+[11, 22] [2, 1]
+['a', 'b'] [1, 2]
+a,b x-y k a.b.c
+3 0|1|2 xyz
+0 5
+1 6
+p 0
+q 1
+(1, 8) 9
+== case: collection_invariance_2493 ==
+6 6 4 True
+[1.0, 2.0, 3.0, 0.5] [1.0, 2.0] 6.5
+4.0 9.0 9.0
+3 True True False
+6 12
+== case: dict_merge_2494 ==
+a=1,b=20,c=30 a=1,b=2 b=20,c=30
+a=1,b=2,c=30 a=1,b=2 a=1,b=2
+a=1,b=20,c=30 a=1,b=20,c=30
+a=100,b=20,c=30,d=4,e=5
+a=100,b=20,c=30,d=4,e=5,f=6 6
+2 [2, 2] 1
+a=100,b=20,c=30,d=4,e=5,f=6
+== case: dict_optional_key_2496 ==
+2 1 3 True True False
+True 4 4 0 1 2
+False 1 True
+[1, 2] 0 True True
+2 True 0
+== case: generic_iface_sema_2495 ==
+x 4 1 109
+x 43 1 2
+7
+== case: sort_key_2490_2491 ==
+[3, 2, 1] [1, 2, 3] [3, 2, 1]
+['a', 'bb', 'ccc'] ccc a
+['A', 'b', 'c']
+['c', 'b', 'A']
+[-1, 2, 3, -7] -1 -7
+[10, 100, 9] ['9', '10', '100']
+['a', 'b', 'c']
+['a1', 'a2', 'b2']
+a b
+[4, 6, 1, 9]
+['b', 'd', 'aa', 'cc']
+5 [3, 1, 5]

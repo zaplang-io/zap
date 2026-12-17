@@ -1378,6 +1378,20 @@ impl<'a> FnLower<'a> {
             return self.set_cmp(op, r, relem, l, lt);
         }
 
+        // PEP 584 dict merge (#2494): `a | b` is a fresh copy of `a` with
+        // `b`'s entries merged in, the right side winning on a shared key.
+        if matches!(op, BitOr) {
+            if let (Ty::Dict(lk, lv), Ty::Dict(..)) = (lt, rt) {
+                let out = self.new_value(lt);
+                self.emit(Inst::Call {
+                    dest: Some(out),
+                    func: "zap_dict_copy".to_string(),
+                    args: vec![l],
+                });
+                self.dict_merge_from(out, lk, lv, r, rt)?;
+                return Ok((out, lt));
+            }
+        }
         // Python's set operators (#2487): `| & - ^` over two sets of the same
         // element kind build a fresh set (sema rejects any other operand).
         if matches!(op, BitOr | BitAnd | Sub | BitXor) {

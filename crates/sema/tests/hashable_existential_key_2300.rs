@@ -251,10 +251,18 @@ fn oset_does_not_admit_hashable_key_coercion() {
 
 #[test]
 fn set_admits_hashable_key_coercion_at_call_boundary() {
-    // The `set` counterpart of the previous test: a `set[int64]` argument DOES
-    // coerce to a `set[Hashable]` parameter (#2300).
+    // A set DISPLAY argument builds a `set[Hashable]` member by member, boxing
+    // each key (#2300). An existing `set[int64]` VARIABLE is not one: its
+    // members are stored as raw `int64` words, not `$hashbox` pointers, so
+    // passing it is rejected (#2493, collection element invariance) instead
+    // of being reinterpreted.
     ok("def use(set[Hashable] s) -> int64:\n    return len(s)\n\n\
         def main():\n\
+        \x20   print(use({1, 2, 3}))\n");
+    rejected(
+        "def use(set[Hashable] s) -> int64:\n    return len(s)\n\n\
+        def main():\n\
         \x20   set[int64] s = {1, 2, 3}\n\
-        \x20   print(use(s))\n");
+        \x20   print(use(s))\n",
+    );
 }
