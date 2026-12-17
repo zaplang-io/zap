@@ -906,6 +906,18 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   `setdefault(key)` with no default needs an `Optional` value type (it
   inserts `None`); both are compile errors otherwise, where Python accepts
   them at run time. `dict.fromkeys` does not exist.
+- An unhashable `dict` key or `set` / `oset` element — a `list`, `dict`,
+  `set` or other mutable collection, or a struct without `__hash__` and
+  `__eq__` — is a compile error (ZAP4024, #2516) where Python raises
+  `TypeError: unhashable type` at run time. A plain struct is not hashed by
+  identity as a Python object is; add `@derive(Hash, Eq)`.
+- `heap[T]` needs an orderable element, as `sorted()` does (#2517): a heap of
+  lists is a compile error, where `heapq` orders lists.
+- An unsigned integer (`uint8` ... `uint64`, `usize`) is not yet a collection
+  element (#2518, ZAP4024): use `int64`, an unsigned field of a struct or
+  tuple element, or `array[uint8]` for dense byte data.
+- `oset[T]` (an insertion-ordered set, like `dict.fromkeys`) takes any
+  hashable element, including structs, tuples, `Optional`s and floats (#2506).
 - A dict display may mix `None` and bare keys where `dict[Optional[K], V]` is
   expected (`{None: 1, 2: 3}`, #2496), and a bare key probes it (`2 in d`,
   `d[2]`, `d.get(2)`, `del d[2]`).

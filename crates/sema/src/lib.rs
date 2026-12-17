@@ -903,6 +903,13 @@ struct Checker {
     /// error the program never mentions. Set only around definition-time
     /// signature/field collection in [`Self::collect_types`]; empty elsewhere.
     def_type_params: Vec<String>,
+    /// How many `comptime for` bodies enclose the statement being checked
+    /// (#2516/#2517/#2518). A body unrolled per reflected field holds
+    /// branches that only instantiate for a matching field type (`if comptime
+    /// f.ty.elem.name == "uint64": list[uint64] xs = []` in the bundled
+    /// `serde`), so the collection element checks skip it; lowering still
+    /// refuses an element type that an instantiated branch really uses.
+    comptime_for_depth: u32,
     ret_ty: Ty,
     /// `true` while checking the body of a generator function (a free `def`
     /// whose body contains `yield`, I#67/D-0026). Gates `yield`/`return`
@@ -1998,6 +2005,7 @@ impl Checker {
         let resolved = self.resolve_type(ty);
         self.check_unhashable_keys(&resolved, span);
         self.check_heap_elements(&resolved, span);
+        self.check_unsigned_elements(&resolved, span);
         // An `f32`/`float32` slot is a representation gap iff some collection node
         // gated for it holds `f32`/`float32` as a *direct* type argument — e.g.
         // `dict[f32, _]`, `set[f32]`, `list[list[f32]]` (the inner `list`). It is
@@ -2101,6 +2109,7 @@ impl Checker {
         self.check_any_key_value(ty, span);
         self.check_unhashable_keys(ty, span);
         self.check_heap_elements(ty, span);
+        self.check_unsigned_elements(ty, span);
         // `complex` is admitted as a *value* element (#928): a `list` element, a
         // `dict` VALUE, or a `channel` element — but not as a `dict`/`set` key or a
         // `heap` element (a hashed/ordered position; complex-as-key is a follow-up).
@@ -2148,6 +2157,9 @@ impl Checker {
     /// `collections.Counter[K]` / `defaultdict[K, V]` / `ChainMap[K, V]` key a
     /// dict by their first type argument, so it is checked too.
     fn check_unhashable_keys(&mut self, ty: &Ty, span: Span) {
+        if self.comptime_for_depth > 0 {
+            return;
+        }
         let mut found: Option<(Ty, String)> = None;
         self.find_unhashable_key(ty, &mut found);
         if let Some((key, why)) = found {
@@ -2198,6 +2210,7 @@ impl Checker {
                 None => return,
             },
         };
+        self.check_unsigned_elements(&full, span);
         if container == "heap" {
             self.check_heap_elements(&full, span);
         }
@@ -2229,6 +2242,9 @@ impl Checker {
     /// ZAP6001. `float32` keeps its own ZAP4027 and an unsigned element its
     /// own ZAP4024 (#2518).
     fn check_heap_elements(&mut self, ty: &Ty, span: Span) {
+        if self.comptime_for_depth > 0 {
+            return;
+        }
         fn find(s: &Checker, ty: &Ty) -> Option<Ty> {
             match ty {
                 Ty::Heap(e) => {
@@ -2260,6 +2276,53 @@ impl Checker {
                     "heap[{}] is not supported: a heap element must be orderable — an int, \
                      float, str, bytes, char, bool, tier-1 enum, a tuple of those, or a \
                      struct with @derive(Ord) / __cmp__",
+                    e.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// An unsigned integer is not yet a collection element (#2518, a
+    /// follow-up of #552): the uniform element word reads back as a signed
+    /// `int64`, so a `uint64` above `INT64_MAX` would mis-render. Rejected in
+    /// sema at the type, like a `bigint` element, instead of an unlocated
+    /// ZAP6001 from lowering. A struct / tuple / `Optional` *field* of an
+    /// unsigned type is fine; only a direct element, key or value is not.
+    fn check_unsigned_elements(&mut self, ty: &Ty, span: Span) {
+        if self.comptime_for_depth > 0 {
+            return;
+        }
+        fn find(ty: &Ty) -> Option<Ty> {
+            let direct = |e: &Ty| -> Option<Ty> {
+                if e.is_unsigned() {
+                    Some(e.clone())
+                } else {
+                    find(e)
+                }
+            };
+            match ty {
+                Ty::List(e)
+                | Ty::Set(e)
+                | Ty::OSet(e)
+                | Ty::Heap(e)
+                | Ty::Deque(e)
+                | Ty::Chan(e)
+                | Ty::VarTuple(e) => direct(e),
+                Ty::Dict(k, v) => direct(k).or_else(|| direct(v)),
+                Ty::Tuple(es) => es.iter().find_map(find),
+                Ty::Optional(e) => find(e),
+                _ => None,
+            }
+        }
+        if let Some(e) = find(ty) {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "{} is not supported as a collection element yet: an element word \
+                     reads back as a signed int64 (use int64, a struct / tuple field, or \
+                     array[{}] for dense data)",
+                    e.display(),
                     e.display()
                 ),
                 span,
@@ -2672,6 +2735,7 @@ impl Checker {
             enclosing_type_bounds: Vec::new(),
             enclosing_type_params: Vec::new(),
             def_type_params: Vec::new(),
+            comptime_for_depth: 0,
             ret_ty: Ty::Unit,
             in_generator: false,
             in_internal_fn: false,
@@ -9812,9 +9876,11 @@ impl Checker {
                 if let Expr::Name(n, s) = target {
                     self.declare(n, Ty::Unknown, *s);
                 }
+                self.comptime_for_depth += 1;
                 for st in &body.stmts {
                     self.check_stmt(st);
                 }
+                self.comptime_for_depth -= 1;
                 self.pop_scope();
             }
             Stmt::For {
@@ -14873,6 +14939,7 @@ impl Checker {
             // D-0031). The element type `T` appears as the subscript; an optional
             // single argument is the buffer capacity (an integer).
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "channel") {
+                self.check_ctor_elements("channel", index, span);
                 let elem = self.chan_elem_from_expr(index);
                 if args.len() > 1 {
                     self.error(
@@ -15097,6 +15164,7 @@ impl Checker {
                 return Ty::Heap(Box::new(elem));
             }
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "deque") {
+                self.check_ctor_elements("deque", index, span);
                 return self.check_deque_ctor(args, Some(self.chan_elem_from_expr(index)), span);
             }
             // Ordered-set construction `oset[T]()` / `oset[T](iterable)` (#983):
@@ -15105,6 +15173,7 @@ impl Checker {
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "oset") {
                 let elem = self.chan_elem_from_expr(index);
                 self.check_ctor_unhashable_keys("oset", index, span);
+                self.check_ctor_elements("oset", index, span);
                 // Any `Hashable` element (#2506): numbers, `str` / `bytes`,
                 // enums, structs, tuples and `Optional`s hash as `set` members
                 // do (a float is canonicalized and NaN-rejected, D-0138).
@@ -15133,6 +15202,7 @@ impl Checker {
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "set") {
                 let elem = self.chan_elem_from_expr(index);
                 self.check_ctor_unhashable_keys("set", index, span);
+                self.check_ctor_elements("set", index, span);
                 // Either one positional iterable (`set[T](xs)`, D17 #609) or one
                 // `capacity=` initial-capacity hint (`set[T](capacity=n)`, #1083)
                 // that pre-sizes the empty table. The two forms are not combined
@@ -15201,6 +15271,7 @@ impl Checker {
             }
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "dict") {
                 self.check_ctor_unhashable_keys("dict", index, span);
+                self.check_ctor_elements("dict", index, span);
                 let (k, v) = match index.as_ref() {
                     Expr::Tuple(elems, _) if elems.len() == 2 => (
                         self.chan_elem_from_expr(&elems[0]),
@@ -33914,8 +33985,16 @@ def main():
         // where a reserved sibling is now rejected — it never trips ZAP4091.
         ok("def main():\n    usize n = 0\n    print(n)\n");
         ok("def widen(usize n) -> usize:\n    return n\n");
-        ok("def f(list[usize] xs):\n    pass\n");
-        ok("def f(dict[usize, int64] m):\n    pass\n");
+        // An unsigned collection element is a separate, located ZAP4024
+        // (#2518), never the reserved-name ZAP4091.
+        assert!(!has_code(
+            "def f(list[usize] xs):\n    pass\n",
+            ErrorCode::ZAP4091
+        ));
+        assert!(!has_code(
+            "def f(dict[usize, int64] m):\n    pass\n",
+            ErrorCode::ZAP4091
+        ));
         // And the reservation is specific, not a catch-all for unknown type
         // names: a genuinely-undefined user type does not get ZAP4091.
         assert!(!has_code(
