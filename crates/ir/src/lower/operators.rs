@@ -919,6 +919,11 @@ impl<'a> FnLower<'a> {
                 return Err(err("the left operand of '<-' (send) must be a channel"));
             };
             let v = self.coerce(r, rt, elem.ty());
+            // The element word must outlive the sender's frame (#2508): a value
+            // struct / inline tuple call result lives in a reused stack spill,
+            // and an interface / `Any` pair on a stack alloca, so the channel
+            // carries a heap copy exactly as a collection element does.
+            let v = self.box_elem_for_store(v, elem.ty());
             self.throwing_call(
                 None,
                 &format!("zap_chan_send_{}", elem.val_suffix()),

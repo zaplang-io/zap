@@ -1165,6 +1165,13 @@ impl StructCtx {
     /// by-value calling convention already supplies the value-semantics copy, so
     /// an explicit copy can be dropped. See [`StructLayout::inline`] for why a
     /// nested value-aggregate field keeps the heap representation.
+    /// Is `sid` a tuple with the inline (register / `sret`) layout (#2508)?
+    /// Its call results live in a reused stack spill, so every store that
+    /// outlives the expression copies it to the heap.
+    fn is_inline_tuple(&self, sid: u32) -> bool {
+        self.tuples.borrow().is_tuple(sid) && self.inline_eligible(sid)
+    }
+
     fn inline_eligible(&self, sid: u32) -> bool {
         let is_tuple = self.tuples.borrow().is_tuple(sid);
         if !(self.is_value_struct(sid) || is_tuple) {
@@ -8014,8 +8021,10 @@ fn lower_init_globals(
             }
             None => b.expr(value)?,
         };
-        // A value struct is copied on binding (D-0051), like any `let`.
-        let v = b.copy_if_value(v, declared, value);
+        // A value struct is copied on binding (D-0051), like any `let`; the
+        // global outlives `@__zap_init_globals`' frame, so an inline aggregate
+        // call result (a stack spill) is boxed onto the heap too (#2508).
+        let v = b.box_elem_for_store(v, declared);
         // Does `--race` instrument accesses of this global (#677, epic #665)? It
         // is the ZAP5125 sharing-lint set (#664): a MUTABLE, non-`@shareable`
         // global. A `const` can never race; a `@shareable` cell (user struct or a
@@ -8938,8 +8947,17 @@ impl<'a> FnLower<'a> {
     /// the assignment target's source span, carried to the hook for the engine
     /// (slice 2) to report the racing site.
     fn store_name(&mut self, name: &str, slot: Value, ty: Ty, v: Value, span: Span) {
+        let is_global = self.lookup(name).is_none() && self.ctx.global(name).is_some();
+        // A module global outlives every frame (#2508): an inline value struct /
+        // tuple call result (a stack spill) or an interface / `Any` pair (a
+        // stack alloca) is stored as a heap copy, as a collection element is.
+        let v = if is_global {
+            self.box_elem_for_store(v, ty)
+        } else {
+            v
+        };
         self.store(slot, v);
-        if ty.is_ptr() && self.lookup(name).is_none() && self.ctx.global(name).is_some() {
+        if ty.is_ptr() && is_global {
             self.emit(Inst::Call {
                 dest: None,
                 func: "zap_gc_write_barrier".to_string(),
@@ -9256,6 +9274,14 @@ impl<'a> FnLower<'a> {
             if self.ctx.is_value_struct(sid) && is_lvalue_read(src) {
                 return self.copy_value_struct(v, sid);
             }
+            // An inline tuple (#2508) is immutable, so sharing is harmless —
+            // except that a *variable* may hold a call site's hoisted
+            // `ret.spill` stack slot, which the next execution of that call
+            // overwrites in place. Copying on a plain name read makes the new
+            // binding independent of the slot (`prev = cur; cur = f(v)`).
+            if matches!(src, ast::Expr::Name(..)) && self.ctx.is_inline_tuple(sid) {
+                return self.copy_value_struct(v, sid);
+            }
         }
         v
     }
@@ -9293,6 +9319,12 @@ impl<'a> FnLower<'a> {
                 || (self.ctx.is_value_struct(sid)
                     && (is_lvalue_read(src) || self.ctx.inline_eligible(sid)))
             {
+                return self.copy_value_struct(v, sid);
+            }
+            // An inline tuple field (#2508): a by-value call result is a
+            // reused stack spill, so the field owns a heap copy unless the
+            // value is a tuple display this block just built on the heap.
+            if self.ctx.is_inline_tuple(sid) && !self.is_fresh_heap_struct(v) {
                 return self.copy_value_struct(v, sid);
             }
         }
@@ -9784,8 +9816,46 @@ impl<'a> FnLower<'a> {
             if self.ctx.is_value_struct(sid) {
                 return self.copy_value_struct(v, sid);
             }
+            // An inline tuple (#2508) crosses a by-value call boundary in a
+            // register / `sret` stack spill hoisted to the caller's entry block:
+            // one slot per call site, overwritten by every later execution of
+            // that call and dead once the frame returns. A collection element
+            // must therefore own a heap copy. A tuple display this block just
+            // built with `StructNew` is already a fresh heap object, so it is
+            // stored as is (no second allocation).
+            if self.ctx.is_inline_tuple(sid) && !self.is_fresh_heap_struct(v) {
+                return self.copy_value_struct(v, sid);
+            }
         }
         v
+    }
+
+    /// Copy an inline (register / `sret`) value aggregate onto the heap unless
+    /// it is a fresh heap object built in this block (#2508). Used where a call
+    /// result must survive a later execution of its call site or its frame: a
+    /// local persisted into a generator frame field across a `yield` (the
+    /// suspending `__next__` call's spill), the running best key of
+    /// `min`/`max(key=)`, and a `heapq.merge(key=)` priority record.
+    fn persist_inline_aggregate(&mut self, v: Value, ty: Ty) -> Value {
+        match ty {
+            Ty::Struct(sid) if self.ctx.inline_eligible(sid) && !self.is_fresh_heap_struct(v) => {
+                self.copy_value_struct(v, sid)
+            }
+            _ => v,
+        }
+    }
+
+    /// Is `v` the destination of a heap `StructNew` emitted in the current
+    /// block (#2508)? Such a value — a tuple display or constructor just built —
+    /// is a fresh, uniquely-owned heap object, so a collection / field store
+    /// need not copy it again. Conservative: `false` sends the caller to the
+    /// copying path, which is always correct.
+    fn is_fresh_heap_struct(&self, v: Value) -> bool {
+        self.func.blocks[self.cur as usize]
+            .insts
+            .iter()
+            .rev()
+            .any(|i| matches!(i, Inst::StructNew { dest, .. } if *dest == v))
     }
 
     /// The interface fat-pointer struct id when `elem` is an interface-typed
@@ -12022,14 +12092,22 @@ impl<'a> FnLower<'a> {
         };
         let (v, vt) = self.expr(value)?;
         let v = self.coerce(v, vt, elem);
+        // The yielded value is returned inside the `(value, true)` pair, a heap
+        // tuple field that outlives this `__next__` frame (#2508): a value
+        // struct / inline tuple call result is a stack spill of this frame.
+        let v = self.copy_field_value(v, elem, value);
 
         // Persist every live local (and the parameters) to its field, so the
-        // next `__next__` resumes with the same values (I#67).
+        // next `__next__` resumes with the same values (I#67). An inline value
+        // aggregate local may point at this frame's stack spill, which is gone
+        // when the generator resumes in a later `__next__` call (#2508), so the
+        // persisted field owns a heap copy.
         let order = self.gen_entry.as_ref().unwrap().order.clone();
         for name in &order {
             let (slot, ty) = self.gen_entry.as_ref().unwrap().slots[name];
             let idx = self.gen_entry.as_ref().unwrap().field_idx[name];
             let cur = self.load(slot, ty);
+            let cur = self.persist_inline_aggregate(cur, ty);
             self.emit(Inst::FieldSet {
                 base: self_val,
                 sid,
@@ -20045,6 +20123,9 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let mut vals = Vec::with_capacity(elems.len());
         let mut tys = Vec::with_capacity(elems.len());
+        // The source expression of each field (`None` for a `*t` splice, whose
+        // fields are read from an existing — already heap-stable — tuple).
+        let mut srcs: Vec<Option<&Expr>> = Vec::with_capacity(elems.len());
         // Thread per-element expected types only for a 1:1 splice-free literal.
         let per_elem = match expected {
             Some(ftys)
@@ -20065,6 +20146,7 @@ impl<'a> FnLower<'a> {
                 let v = self.expr_coerced(e, ft, zapc_diag::ErrorCode::ZAP4003)?;
                 vals.push(v);
                 tys.push(ft);
+                srcs.push(Some(e));
                 continue;
             }
             match e {
@@ -20092,12 +20174,14 @@ impl<'a> FnLower<'a> {
                         });
                         vals.push(fv);
                         tys.push(fty);
+                        srcs.push(None);
                     }
                 }
                 _ => {
                     let (v, t) = self.expr(e)?;
                     vals.push(v);
                     tys.push(t);
+                    srcs.push(Some(e));
                 }
             }
         }
@@ -20111,6 +20195,18 @@ impl<'a> FnLower<'a> {
         // so the collector traces into the `Any` cell and walks it conditionally.
         let any_sid = self.ctx.any_sid;
         let any_field: Vec<bool> = tys.iter().map(|t| *t == Ty::Struct(any_sid)).collect();
+        // Every other aggregate field owns a stable heap copy too (#2508): a
+        // value struct / inline tuple call result is a reused `ret.spill` stack
+        // slot and an interface pair a stack alloca, so `(f(v), v)` built in a
+        // loop must not keep the slot's address ([`Self::copy_field_value`]).
+        // Copy before the tuple's own `StructNew`, so a nested display this
+        // block just built still reads as fresh and is not copied twice.
+        let field_tys = tys.clone();
+        for (idx, v) in vals.iter_mut().enumerate() {
+            if let (false, Some(src)) = (any_field[idx], srcs[idx]) {
+                *v = self.copy_field_value(*v, field_tys[idx], src);
+            }
+        }
         let sid = self.ctx.tuples.borrow_mut().intern(tys);
         let dest = self.new_value(Ty::Struct(sid));
         self.emit(Inst::StructNew { dest, sid });
@@ -24509,6 +24605,14 @@ impl<'a> FnLower<'a> {
         self.position(update_bb);
         self.store(best, e);
         if let Some(bk) = best_key {
+            // The best key is compared against later candidates produced by the
+            // same call site (#2508): an inline tuple key lives in that site's
+            // reused stack spill, so keep a heap copy.
+            let kt = match keyfn {
+                Some((_, sig_idx, _)) => self.ctx.fn_sigs.borrow().get(sig_idx).ret,
+                None => Ty::Void,
+            };
+            let cand_key = self.persist_inline_aggregate(cand_key, kt);
             self.store(bk, cand_key);
         }
         self.set_term(Term::Br(skip_bb));
