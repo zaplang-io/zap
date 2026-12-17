@@ -85,15 +85,15 @@ def c1_main():
     print(ord(str(bytes([233]), "latin-1")[0]))  # 233
     print(ord(str(bytes([255]), "iso-8859-1")[0]))  # 255
 
-    # --- unknown encoding / errors handler -> ValueError ---
+    # --- unknown encoding / errors handler -> LookupError (#2523, CPython) ---
     try:
         auto _c = str(bytes([104]), "cp1252")
-    except ValueError:
-        print("unknown-encoding:valueerror")
+    except LookupError:
+        print("unknown-encoding:lookuperror")
     try:
         auto _d = str(bytes([255]), "utf-8", "boom")
-    except ValueError:
-        print("unknown-errors:valueerror")
+    except LookupError:
+        print("unknown-errors:lookuperror")
 
 # === case: str_find_simd ===
 # Golden fixture: substring / byte search through the SIMD memchr/memmem kernel

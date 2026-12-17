@@ -230,9 +230,10 @@ void *zap_bytes_to_str(void *bp) {
 
 /* --- str(bytes, encoding[, errors]) decode (#1459) ----------------------------
  *
- * Encodings: utf-8 (utf8), ascii (us-ascii), latin-1 (latin1 / iso-8859-1 / l1).
- * errors: strict (raise ValueError), replace (U+FFFD), ignore (drop). An unknown
- * encoding or errors handler raises a catchable ValueError. */
+ * Encodings: utf-8, ascii and latin-1 under CPython's names and aliases
+ * (zap_codec_kind, #2523). errors: strict (UnicodeDecodeError), replace
+ * (U+FFFD), ignore (drop), backslashreplace. An unknown encoding or handler
+ * raises LookupError, as in CPython. */
 
 /* Case-insensitive equality of a ZapStr against an ASCII-lowercase literal. */
 static int zap_str_ieq(const ZapStr *s, const char *lit) {
@@ -317,28 +318,6 @@ static void *zap_utf8_decode_ignore(const unsigned char *d, int64_t n) {
     return zap_str_adopt(out, o);
 }
 
-/* ASCII decode: a byte >= 0x80 is strict -> ValueError, replace -> U+FFFD,
- * ignore -> dropped. `mode`: 0 strict, 1 replace, 2 ignore. */
-static void *zap_ascii_decode(const unsigned char *d, int64_t n, int mode) {
-    char *out = (char *)zap_buf(n > 0 ? n * 3 : 1);
-    int64_t o = 0;
-    for (int64_t i = 0; i < n; i++) {
-        unsigned char c = d[i];
-        if (c < 0x80) {
-            out[o++] = (char)c;
-        } else if (mode == 0) {
-            const char *m = "'ascii' codec can't decode byte: ordinal not in range(128)";
-            zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
-        } else if (mode == 1) {
-            out[o++] = (char)0xEF;
-            out[o++] = (char)0xBF;
-            out[o++] = (char)0xBD;
-        }
-        /* mode == 2 (ignore): drop the byte */
-    }
-    return zap_str_adopt(out, o);
-}
-
 /* latin-1 (ISO-8859-1) decode: byte b -> code point U+00bb; never fails, so the
  * `errors` handler is irrelevant. A byte >= 0x80 becomes a 2-byte UTF-8
  * sequence. */
@@ -357,65 +336,192 @@ static void *zap_latin1_decode(const unsigned char *d, int64_t n) {
     return zap_str_adopt(out, o);
 }
 
-/* str(bytes, encoding, errors): decode `bp` under `enc_p`/`errs_p`, raising a
- * catchable ValueError for an unknown encoding/errors or a strict decode
- * failure (#1459). The lowering passes "strict" when no errors arg is given. */
-void *zap_str_decode(void *bp, void *enc_p, void *errs_p) {
-    const ZapStr *b = (const ZapStr *)bp;
-    const ZapStr *enc = (const ZapStr *)enc_p;
-    const ZapStr *er = (const ZapStr *)errs_p;
-    int mode;
-    if (er->len == 0 || zap_str_ieq(er, "strict")) {
-        mode = 0;
-    } else if (zap_str_ieq(er, "replace")) {
-        mode = 1;
-    } else if (zap_str_ieq(er, "ignore")) {
-        mode = 2;
-    } else {
-        char buf[96];
-        int m = snprintf(buf, sizeof buf, "unknown error handler name '%.*s'",
-                         (int)er->len, er->data);
-        if (m < 0) {
-            m = 0;
+/* Shared with zap_str_encode_to below (#2519): codec-name lookup with CPython's
+ * normalization and aliases, and the LookupError raise. */
+static int zap_codec_kind(const ZapStr *enc);
+static void zap_codec_lookup_fail(const char *prefix, const ZapStr *name, const char *suffix);
+
+/* The first invalid UTF-8 sequence in d[from, n) under CPython's rules (no
+ * overlongs, surrogates or code points above U+10FFFF), or -1. On a hit, *end
+ * is the exclusive end of the range CPython's decoder reports (the start byte
+ * plus any valid continuation prefix) and *reason its reason (#2523). The json
+ * decoder keeps its own copy (zap_json_utf8_bad / zap_json_raise_utf8) so its
+ * standalone C harness does not need this fragment. */
+static int64_t zap_utf8_next_error(const unsigned char *d, int64_t from, int64_t n,
+                                   int64_t *end, const char **reason) {
+    int64_t i = from;
+    while (i < n) {
+        unsigned char c = d[i];
+        if (c < 0x80) {
+            i++;
+            continue;
         }
-        if (m >= (int)sizeof buf) {
-            m = (int)sizeof buf - 1;
+        int width = (c >= 0xc2 && c <= 0xdf) ? 2 : (c >= 0xe0 && c <= 0xef) ? 3
+            : (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
+        if (width == 0) {
+            *end = i + 1;
+            *reason = "invalid start byte";
+            return i;
         }
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(buf, (int64_t)m));
-    }
-    const unsigned char *d = (const unsigned char *)b->data;
-    int64_t n = b->len;
-    if (zap_str_ieq(enc, "utf-8") || zap_str_ieq(enc, "utf8")) {
-        if (mode == 0) {
-            int64_t bad = 0;
-            if (!zap_utf8_valid(d, n, &bad)) {
-                const char *m = "'utf-8' codec can't decode byte: invalid UTF-8";
-                zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        unsigned char lo = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80;
+        unsigned char hi = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+        int64_t e = i + 1;
+        if (e < n && d[e] >= lo && d[e] <= hi) {
+            e++;
+            while (e < n && e < i + width && (d[e] & 0xc0) == 0x80) {
+                e++;
             }
-            return zap_str_new(b->data, n);
         }
-        if (mode == 1) {
-            return zap_utf8_decode_replace(d, n);
+        if (e == i + width) {
+            i = e;
+            continue;
         }
-        return zap_utf8_decode_ignore(d, n);
+        *end = e;
+        *reason = e == n ? "unexpected end of data" : "invalid continuation byte";
+        return i;
     }
-    if (zap_str_ieq(enc, "ascii") || zap_str_ieq(enc, "us-ascii")) {
-        return zap_ascii_decode(d, n, mode);
-    }
-    if (zap_str_ieq(enc, "latin-1") || zap_str_ieq(enc, "latin1") ||
-        zap_str_ieq(enc, "iso-8859-1") || zap_str_ieq(enc, "l1")) {
-        return zap_latin1_decode(d, n);
-    }
-    char buf[96];
-    int m = snprintf(buf, sizeof buf, "unknown encoding: '%.*s'", (int)enc->len, enc->data);
+    return -1;
+}
+
+/* Raise CPython's UnicodeDecodeError for d[bad, end): one byte is named by
+ * value, a longer range by its positions. */
+static void zap_decode_raise(const char *codec, const unsigned char *d, int64_t bad, int64_t end,
+                             const char *reason) {
+    char buf[160];
+    int m = end - bad > 1
+        ? snprintf(buf, sizeof buf, "'%s' codec can't decode bytes in position %lld-%lld: %s",
+                   codec, (long long)bad, (long long)(end - 1), reason)
+        : snprintf(buf, sizeof buf, "'%s' codec can't decode byte 0x%02x in position %lld: %s",
+                   codec, (unsigned)d[bad], (long long)bad, reason);
     if (m < 0) {
         m = 0;
     }
     if (m >= (int)sizeof buf) {
         m = (int)sizeof buf - 1;
     }
-    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(buf, (int64_t)m));
-    return NULL; /* unreachable */
+    zap_panic_typed(ZAP_EXC_UNICODE_DECODE_ERROR, zap_str_new(buf, (int64_t)m));
+}
+
+/* The decode error handler, resolved only when an error needs it (as in
+ * CPython): 0 strict, 1 replace, 2 ignore, 3 backslashreplace. surrogateescape
+ * and surrogatepass would produce lone surrogates, which a Zap str cannot
+ * hold, so they act as strict. xmlcharrefreplace is encode-only: CPython
+ * raises TypeError. Any other name raises LookupError. */
+static int zap_decode_mode(const ZapStr *er) {
+    if (er->len == 0 || zap_str_ieq(er, "strict") || zap_str_ieq(er, "surrogateescape") ||
+        zap_str_ieq(er, "surrogatepass")) {
+        return 0;
+    }
+    if (zap_str_ieq(er, "replace")) {
+        return 1;
+    }
+    if (zap_str_ieq(er, "ignore")) {
+        return 2;
+    }
+    if (zap_str_ieq(er, "backslashreplace")) {
+        return 3;
+    }
+    if (zap_str_ieq(er, "xmlcharrefreplace")) {
+        const char *m = "don't know how to handle UnicodeDecodeError in error callback";
+        zap_panic_typed(ZAP_EXC_TYPE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    zap_codec_lookup_fail("unknown error handler name '", er, "'");
+    return 0; /* unreachable */
+}
+
+/* Append the handler's output for the undecodable bytes d[bad, end). `out` has
+ * room for 4 bytes per input byte. */
+static int64_t zap_decode_handle(int mode, const unsigned char *d, int64_t bad, int64_t end,
+                                 char *out, int64_t o) {
+    if (mode == 1) {
+        out[o++] = (char)0xEF;
+        out[o++] = (char)0xBF;
+        out[o++] = (char)0xBD;
+    } else if (mode == 3) {
+        static const char hex[] = "0123456789abcdef";
+        for (int64_t k = bad; k < end; k++) {
+            out[o++] = '\\';
+            out[o++] = 'x';
+            out[o++] = hex[d[k] >> 4];
+            out[o++] = hex[d[k] & 0xF];
+        }
+    }
+    return o; /* mode 2 (ignore): nothing */
+}
+
+/* str(bytes, encoding, errors) (#1459, #2523): decode `bp` under CPython's
+ * rules. The encoding name goes through the same lookup as str.encode; an
+ * unknown one raises LookupError. A strict failure raises UnicodeDecodeError
+ * with CPython's message; the handler is consulted only when a byte cannot be
+ * decoded. latin-1 never fails. The lowering passes "strict" when no errors
+ * argument is given. */
+void *zap_str_decode(void *bp, void *enc_p, void *errs_p) {
+    const ZapStr *b = (const ZapStr *)bp;
+    const ZapStr *enc = (const ZapStr *)enc_p;
+    const ZapStr *er = (const ZapStr *)errs_p;
+    const unsigned char *d = (const unsigned char *)b->data;
+    int64_t n = b->len;
+    int kind = zap_codec_kind(enc);
+    if (kind < 0) {
+        zap_codec_lookup_fail("unknown encoding: ", enc, "");
+    }
+    if (kind == 2) {
+        return zap_latin1_decode(d, n);
+    }
+    int64_t end = 0;
+    const char *reason = "";
+    int64_t bad;
+    if (kind == 0) {
+        bad = zap_utf8_next_error(d, 0, n, &end, &reason);
+    } else {
+        bad = -1;
+        for (int64_t k = 0; k < n; k++) {
+            if (d[k] >= 0x80) {
+                bad = k;
+                end = k + 1;
+                reason = "ordinal not in range(128)";
+                break;
+            }
+        }
+    }
+    if (bad < 0) {
+        return zap_str_new(b->data, n);
+    }
+    int mode = zap_decode_mode(er);
+    const char *codec = kind == 0 ? "utf-8" : "ascii";
+    if (mode == 0) {
+        zap_decode_raise(codec, d, bad, end, reason);
+    }
+    if (kind == 0 && mode == 1) {
+        return zap_utf8_decode_replace(d, n);
+    }
+    if (kind == 0 && mode == 2) {
+        return zap_utf8_decode_ignore(d, n);
+    }
+    char *out = (char *)zap_buf(n * 4 + 1);
+    int64_t o = 0;
+    int64_t i = 0;
+    while (bad >= 0) {
+        memcpy(out + o, d + i, (size_t)(bad - i));
+        o += bad - i;
+        o = zap_decode_handle(mode, d, bad, end, out, o);
+        i = end;
+        if (kind == 0) {
+            bad = zap_utf8_next_error(d, i, n, &end, &reason);
+        } else {
+            bad = -1;
+            for (int64_t k = i; k < n; k++) {
+                if (d[k] >= 0x80) {
+                    bad = k;
+                    end = k + 1;
+                    break;
+                }
+            }
+        }
+    }
+    memcpy(out + o, d + i, (size_t)(n - i));
+    o += n - i;
+    return zap_str_adopt(out, o);
 }
 
 /* --- str.encode(encoding, errors) / bytes(str, encoding, errors) (#2519) -----
@@ -484,9 +590,10 @@ static int zap_codec_kind(const ZapStr *enc) {
     return -1;
 }
 
-static void zap_codec_lookup_fail(const char *fmt, const ZapStr *name) {
+static void zap_codec_lookup_fail(const char *prefix, const ZapStr *name, const char *suffix) {
     char buf[160];
-    int m = snprintf(buf, sizeof buf, fmt, (int)(name->len > 100 ? 100 : name->len), name->data);
+    int m = snprintf(buf, sizeof buf, "%s%.*s%s", prefix,
+                     (int)(name->len > 100 ? 100 : name->len), name->data, suffix);
     if (m < 0) {
         m = 0;
     }
@@ -519,15 +626,15 @@ static uint32_t zap_enc_next_cp(const unsigned char *d, int64_t i, int *w) {
 
 /* CPython's escape for one code point in a message or backslashreplace: the
  * backslash-x form (2 hex digits) below 256, backslash-u (4) below 0x10000,
- * else backslash-U (8). Returns the length. */
+ * else backslash-U (8). `out` holds at least 24 bytes. Returns the length. */
 static int zap_enc_escape(uint32_t cp, char *out) {
     if (cp < 0x100) {
-        return snprintf(out, 12, "\\x%02x", (unsigned)cp);
+        return snprintf(out, 24, "\\x%02x", (unsigned)cp);
     }
     if (cp < 0x10000) {
-        return snprintf(out, 12, "\\u%04x", (unsigned)cp);
+        return snprintf(out, 24, "\\u%04x", (unsigned)cp);
     }
-    return snprintf(out, 12, "\\U%08x", (unsigned)cp);
+    return snprintf(out, 24, "\\U%08x", (unsigned)cp);
 }
 
 void *zap_str_encode_to(void *sp, void *enc_p, void *errs_p) {
@@ -536,7 +643,7 @@ void *zap_str_encode_to(void *sp, void *enc_p, void *errs_p) {
     const ZapStr *er = (const ZapStr *)errs_p;
     int kind = zap_codec_kind(enc);
     if (kind < 0) {
-        zap_codec_lookup_fail("unknown encoding: %.*s", enc);
+        zap_codec_lookup_fail("unknown encoding: ", enc, "");
     }
     if (kind == 0) {
         return zap_str_new(s->data, s->len);
@@ -585,14 +692,14 @@ void *zap_str_encode_to(void *sp, void *enc_p, void *errs_p) {
         } else if (zap_str_ieq(er, "backslashreplace")) {
             mode = 4;
         } else {
-            zap_codec_lookup_fail("unknown error handler name '%.*s'", er);
+            zap_codec_lookup_fail("unknown error handler name '", er, "'");
             mode = 0; /* unreachable */
         }
         if (mode == 0) {
             char buf[160];
             int m;
             if (run_len == 1) {
-                char esc[12];
+                char esc[24];
                 zap_enc_escape(cp, esc);
                 m = snprintf(buf, sizeof buf,
                              "'%s' codec can't encode character '%s' in position %lld: "
@@ -618,9 +725,15 @@ void *zap_str_encode_to(void *sp, void *enc_p, void *errs_p) {
             if (mode == 1) {
                 out[o++] = '?';
             } else if (mode == 3) {
-                o += snprintf(out + o, 12, "&#%u;", (unsigned)c3);
+                char ref[24];
+                int r = snprintf(ref, sizeof ref, "&#%u;", (unsigned)c3);
+                memcpy(out + o, ref, (size_t)r);
+                o += r;
             } else if (mode == 4) {
-                o += zap_enc_escape(c3, out + o);
+                char esc[24];
+                int r = zap_enc_escape(c3, esc);
+                memcpy(out + o, esc, (size_t)r);
+                o += r;
             }
             /* mode == 2 (ignore): drop it */
             i += w;

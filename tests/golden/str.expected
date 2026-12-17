@@ -40,8 +40,8 @@ ascii-strict:valueerror
 65533
 233
 255
-unknown-encoding:valueerror
-unknown-errors:valueerror
+unknown-encoding:lookuperror
+unknown-errors:lookuperror
 == case: str_find_simd ==
 0
 16

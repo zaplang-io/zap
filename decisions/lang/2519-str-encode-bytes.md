@@ -47,6 +47,5 @@ byte) and `bytes(s.encode())` keep working, and no first-party package used
 the list result. The runtime entry `zap_str_encode` (list) is replaced by
 `zap_str_encode_to(s, encoding, errors)`, a throwing call.
 
-The decoder (`str(bytes, encoding)`) still raises `ValueError` for an
-unknown encoding and accepts a smaller alias set; aligning it with the
-encoder is tracked in #2523.
+The decoder (`str(bytes, encoding)`) shares the codec lookup and follows
+CPython's exceptions since [#2523](2523-str-decode-cpython-errors.md).

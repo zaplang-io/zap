@@ -528,7 +528,7 @@ The rest of the codepoint-oriented `str` methods — `find`/`index`,
 `rfind`/`rindex`, `count`, `expandtabs`, char-set `strip`/`lstrip`/`rstrip` — are
 behaviorally faithful to CPython over the shared subset (epic #1638).
 
-### `str.encode` and `bytes(str, encoding)` (#2519)
+### `str.encode`, `bytes(str, encoding)` and `str(bytes, encoding)` (#2519, #2523)
 
 `s.encode(encoding="utf-8", errors="strict")` returns `bytes`, and
 `bytes(source, encoding, errors="strict")` / `bytearray(...)` encode a `str`,
@@ -554,6 +554,14 @@ works, because indexing `bytes` gives an integer. See the
   `reason` attributes.
 - **`bytes(s)` without an encoding** is still UTF-8 (a Zap extension; CPython
   raises `TypeError`). Spell `s.encode()` for portable code.
+- **Decoding** is `str(b, encoding, errors="strict")`; `bytes.decode` is not
+  provided. It uses the same codec names, raises `LookupError` for an unknown
+  encoding or handler and `UnicodeDecodeError` (a `ValueError`) with CPython's
+  message for a strict failure, and supports `replace`, `ignore` and
+  `backslashreplace`. `surrogateescape` / `surrogatepass` act as `strict`
+  (CPython would produce lone surrogates); `xmlcharrefreplace` raises
+  CPython's `TypeError`. See the
+  [decode decision](../decisions/lang/2523-str-decode-cpython-errors.md).
 
 ### `base64` module (#1923)
 
