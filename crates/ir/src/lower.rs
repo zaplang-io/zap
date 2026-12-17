@@ -3429,6 +3429,18 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             // The `io` handles (#1805) are the same single GC pointer word.
             "io.Reader" | "io.WriterHandle" | "io.FileHandle" | "io.StdHandle"
             | "io.StringBuffer" | "io.BytesBuffer" => Ok(Ty::Bytes),
+            // The native module handles (#2483) are the same single GC pointer
+            // word the zlib / gzip / threading / http facets emit.
+            "zlib.CompressHandle"
+            | "zlib.DecompressHandle"
+            | "gzip.Codec"
+            | "threading.ThreadHandle"
+            | "http.Response"
+            | "http.Request"
+            | "http.ResponseWriter" => Ok(Ty::Bytes),
+            // The non-GC pool / subprocess handles (#2483) are `malloc` addresses
+            // carried as an int64 word, as the http / process facets emit them.
+            "http.Pool" | "process.PopenHandle" => Ok(Ty::I64),
             "range" => Ok(Ty::Range),
             // A borrowed `strview` (#1082) lowers to a by-value tuple
             // `(backing: str, byte_off: int64, byte_len: int64)`. Reusing the
@@ -3779,6 +3791,12 @@ enum ElemKey {
 
 /// The runtime representation of a collection element/key/value given its
 /// source type.
+/// The single-argument builtins usable as an ordering `key=` function (#2491):
+/// `key=len` lowers as `lambda x: len(x)`. Mirrors sema's `is_key_builtin`.
+pub(crate) fn is_key_builtin(name: &str) -> bool {
+    matches!(name, "len" | "abs" | "str" | "int" | "float" | "ord")
+}
+
 fn elem_of(t: &ast::Type, env: &TyEnv) -> Result<Elem, LowerError> {
     let ty = resolve_ty(t, env)?;
     // `Any` as a hashed/ordered collection KEY (#1728) — a `dict`/`set`/`oset`
@@ -9894,7 +9912,21 @@ impl<'a> FnLower<'a> {
     /// is. For every historical key (scalar / str / bytes / named-struct / tuple)
     /// a probe key is passed un-boxed just as before — this is a plain `coerce` —
     /// so no existing lowering changes.
+    /// Lower a probe key expression against the key kind `kk`: for an
+    /// `Optional[K]` key (#2496) the key lowers in that context, so a bare
+    /// `None` is the tagged none (`d.get(None)`); any other key lowers as is.
+    fn expr_probe_key(&mut self, e: &Expr, kk: Elem) -> Result<(Value, Ty), LowerError> {
+        let kt = kk.ty();
+        if matches!(e, Expr::None(_)) && optional_layout(self.ctx, kt).is_some() {
+            return self.expr_collection_context(e, kt);
+        }
+        self.expr(e)
+    }
+
     fn coerce_probe_key(&mut self, v: Value, vt: Ty, want: Elem) -> Value {
+        // A bare `K` probing an `Optional[K]` key (#2486/#2496) is wrapped in
+        // `Some` so it hashes and compares like the stored key.
+        let (v, vt) = self.lift_optional_member(v, vt, want);
         let v = self.coerce(v, vt, want.ty());
         if self.iface_elem(want).is_some() {
             self.box_elem_for_store(v, want.ty())
@@ -11271,8 +11303,36 @@ impl<'a> FnLower<'a> {
                 self.binop(*op, l, expected, r, rt)
             }
             Expr::Binary { op, lhs, rhs, .. } => {
-                let (l, lt) = self.expr(lhs)?;
-                let (r, rt) = self.expr(rhs)?;
+                // A dict merge operand that is a display (`a | {}`, `{} | a`,
+                // `a | {"k": 1}`, #2494) is built against the other dict's key
+                // and value kinds, so an empty `{}` or an untyped literal
+                // matches it.
+                // Only an EMPTY display is lowered after its right operand
+                // (it has no effects to reorder); a non-empty one is lowered
+                // first, as Python evaluates left to right.
+                let (l, lt, r, rt) = if matches!(op, AstBin::BitOr)
+                    && matches!(lhs.as_ref(), Expr::Dict(items, _) if items.is_empty())
+                    && !matches!(rhs.as_ref(), Expr::Dict(..))
+                {
+                    let (r, rt) = self.expr(rhs)?;
+                    let (l, lt) = match rt {
+                        Ty::Dict(..) => self.expr_collection_context(lhs, rt)?,
+                        _ => self.expr(lhs)?,
+                    };
+                    (l, lt, r, rt)
+                } else {
+                    let (l, lt) = self.expr(lhs)?;
+                    let (r, rt) = match lt {
+                        Ty::Dict(..)
+                            if matches!(op, AstBin::BitOr)
+                                && matches!(rhs.as_ref(), Expr::Dict(..)) =>
+                        {
+                            self.expr_collection_context(rhs, lt)?
+                        }
+                        _ => self.expr(rhs)?,
+                    };
+                    (l, lt, r, rt)
+                };
                 // `Type` handle identity (#1730): `type(x) == type(y)` compares the
                 // two handles' descriptor words by pointer identity (ADR #7). Both
                 // operands are `$type` structs; read each `$desc` and `ICmp`.
@@ -12374,56 +12434,7 @@ impl<'a> FnLower<'a> {
                 // list (already a private copy, so no `zap_list_copy`) and sort
                 // that. A `list` is copied first so the caller's list is left
                 // unchanged. Either way `copy` is a fresh, owned `list[elem]`.
-                let (copy, elem) = match lt {
-                    Ty::Struct(sid) if self.is_collection_mapping(sid) => {
-                        let (keys, ty) = self.call_dunder(sid, "keys", vec![(lst, lt)])?;
-                        let Ty::List(elem) = ty else {
-                            return Err(err("mapping keys() must return a list"));
-                        };
-                        (keys, elem)
-                    }
-                    Ty::Heap(elem) => (self.heap_snapshot(lst, elem), elem),
-                    Ty::Deque(elem) => (self.deque_snapshot(lst, elem), elem),
-                    Ty::List(elem) => {
-                        let copy = self.new_value(Ty::List(elem));
-                        self.emit(Inst::Call {
-                            dest: Some(copy),
-                            func: "zap_list_copy".to_string(),
-                            args: vec![lst],
-                        });
-                        (copy, elem)
-                    }
-                    Ty::Bytes => {
-                        let list = self.new_value(Ty::List(Elem::I64));
-                        self.emit(Inst::Call {
-                            dest: Some(list),
-                            func: "zap_list_new".to_string(),
-                            args: vec![],
-                        });
-                        self.iterate_bytes(lst, |s, ev, _et| {
-                            s.emit(Inst::Call {
-                                dest: None,
-                                func: "zap_list_push_i64".to_string(),
-                                args: vec![list, ev],
-                            });
-                            Ok(())
-                        })?;
-                        (list, Elem::I64)
-                    }
-                    // `sorted((a, b, c))` (#2172): a homogeneous fixed tuple sorts
-                    // into a fresh `list[T]`. `tuple_to_iter_list` already yields a
-                    // new owned list, so no `zap_list_copy` is needed.
-                    Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
-                        self.tuple_to_iter_list(lst, sid)?
-                    }
-                    // Any other iterable (#2485) — a `set`/`oset`, a `dict` (its
-                    // keys), a variadic tuple, a `range`, a `str` (its chars), a
-                    // generator or a user `__iter__` type — is collected into a
-                    // fresh list exactly as `list(iterable)` does, then sorted. A
-                    // container whose element kind is static keeps that kind even
-                    // when it is empty (no first element fixes it).
-                    other => self.collect_iterable_to_list(lst, other)?,
-                };
+                let (copy, elem) = self.iterable_as_list(lst, lt, true)?;
                 let (plan, reverse) = self.prepare_sort(copy, elem, "sorted", &rest)?;
                 self.emit_sort(copy, plan, reverse);
                 return Ok((copy, Ty::List(elem)));
@@ -12975,7 +12986,9 @@ impl<'a> FnLower<'a> {
                 // (#1299): exactly one positional (a list), plus optional key=/
                 // default= keywords.
                 if positional.len() == 1 {
-                    let key = args.iter().find(|a| a.name.as_deref() == Some("key"));
+                    let key = args.iter().find(|a| {
+                        a.name.as_deref() == Some("key") && !matches!(a.value, Expr::None(_))
+                    });
                     let default = args.iter().find(|a| a.name.as_deref() == Some("default"));
                     return self.lower_minmax_iterable(
                         is_max,
@@ -13377,11 +13390,10 @@ impl<'a> FnLower<'a> {
                     ));
                 }
                 let is_all = fname == "all";
+                // Any iterable, any element type (#2492): each element is
+                // tested by its truthiness, as in Python.
                 let (v, vt) = self.expr(&args[0].value)?;
-                let (v, vt) = self.snapshot_list_operand(v, vt);
-                let Ty::List(elem) = vt else {
-                    return Err(err("any()/all() expects a list"));
-                };
+                let (v, elem) = self.iterable_as_list(v, vt, false)?;
                 let acc = self.alloca(Ty::I1);
                 let init = self.iconst(Ty::I1, if is_all { 1 } else { 0 });
                 self.store(acc, init);
@@ -13438,12 +13450,15 @@ impl<'a> FnLower<'a> {
             // `enumerate`/`zip` (#1302) are only supported directly in a for-loop
             // header (`for i, x in enumerate(xs)`), where `lower_for` intercepts
             // them; a standalone value is a follow-up.
-            if fname == "enumerate" || fname == "zip" {
-                return Err(err(format!(
-                    "{fname}() is only supported directly in a for-loop \
-                     (e.g. `for i, x in enumerate(xs)`); a standalone {fname}() value \
-                     is a follow-up"
-                )));
+            // A standalone value (#2492) — `list(enumerate(s))`, `zip(a, b)`
+            // passed on — is materialized as a `list` of tuples, the same
+            // `reversed`/`map` model; the for-loop header form above iterates
+            // without one.
+            if fname == "enumerate" {
+                return self.lower_enumerate_value(args);
+            }
+            if fname == "zip" {
+                return self.lower_zip_value(args);
             }
             // `map(func, *lists)` / `filter(pred, list)` (#1390): materialized
             // `list` adapters (the `reversed` model), so they compose with
@@ -16718,6 +16733,7 @@ impl<'a> FnLower<'a> {
                     if actual != e
                         && !s.conforms_to_iface_elem(t, e, actual)
                         && !s.exc_elem_compatible(t, e)
+                        && !s.spread_elem_convertible(t, e)
                     {
                         return Err(err(format!(
                             "list element expects `{}`, found `{}`",
@@ -16733,6 +16749,10 @@ impl<'a> FnLower<'a> {
                     e
                 }
             };
+            // A `*spread` element into an `Optional` element is wrapped in
+            // `Some` (#2493); a non-spread element was already lowered against
+            // the element context, so this is a no-op for it.
+            let (v, t) = s.lift_optional_member(v, t, ek);
             let v = s.coerce(v, t, ek.ty());
             let v = s.box_elem_for_store(v, ek.ty());
             s.emit(Inst::Call {
@@ -16803,7 +16823,18 @@ impl<'a> FnLower<'a> {
         for it in items {
             match it {
                 DictItem::Pair(k, v) => {
-                    let (kv, kt) = self.expr(k)?;
+                    // A declared `Optional[K]` key (#2496): lower each key
+                    // against that context, like a `set[Optional[T]]` member, so
+                    // a bare `None` is the tagged none and a bare `K` is wrapped
+                    // in `Some` before it is hashed and stored.
+                    let opt_key = kinds
+                        .get()
+                        .map(|(kk, _)| kk.ty())
+                        .filter(|t| optional_layout(self.ctx, *t).is_some());
+                    let (kv, kt) = match opt_key {
+                        Some(ot) => self.expr_collection_context(k, ot)?,
+                        None => self.expr(k)?,
+                    };
                     let (vv, vt) = match kinds.get() {
                         Some((_, kind)) => self.expr_collection_context(v, self.elem_ty(kind))?,
                         None => self.expr(v)?,
@@ -16886,6 +16917,71 @@ impl<'a> FnLower<'a> {
     /// Copy every entry of `src` (a `dict[kk, vk]`) into `dst` (#598): snapshot
     /// `src`'s keys, then for each key set `dst[key] = src[key]`, so a key
     /// already in `dst` is overwritten (last-wins merge semantics).
+    /// Merge `src` (type `st`) into the dict `dst` of key/value kinds
+    /// `kk`/`vk` (#2494): another dict's entries (last wins), or each
+    /// `(key, value)` pair of any other iterable.
+    pub(super) fn dict_merge_from(
+        &mut self,
+        dst: Value,
+        kk: Elem,
+        vk: Elem,
+        src: Value,
+        st: Ty,
+    ) -> Result<(), LowerError> {
+        if let Ty::Dict(sk, sv) = st {
+            if sk != kk || sv != vk {
+                return Err(err(
+                    "dict merge needs two dicts with the same key and value types",
+                ));
+            }
+            return self.merge_dict_into(dst, src, kk, vk);
+        }
+        let (pairs, pe) = self.iterable_as_list(src, st, false)?;
+        let Elem::Struct(psid) = pe else {
+            return Err(err(
+                "dict '|=' needs a dict or an iterable of (key, value) pairs",
+            ));
+        };
+        let Some(fields) = self.ctx.tuples.borrow().fields(psid) else {
+            return Err(err(
+                "dict '|=' needs a dict or an iterable of (key, value) pairs",
+            ));
+        };
+        if fields.len() != 2 {
+            return Err(err("dict '|=' needs (key, value) pairs"));
+        }
+        let (fk, fv) = (fields[0], fields[1]);
+        self.iterate_list(pairs, pe, |s, pv, _| {
+            let k = s.new_value(fk);
+            s.emit(Inst::FieldGet {
+                dest: k,
+                base: pv,
+                sid: psid,
+                idx: 0,
+            });
+            let v = s.new_value(fv);
+            s.emit(Inst::FieldGet {
+                dest: v,
+                base: pv,
+                sid: psid,
+                idx: 1,
+            });
+            let k = s.coerce_key_member(k, fk, kk);
+            let v = s.coerce(v, fv, vk.ty());
+            let v = s.box_elem_for_store(v, vk.ty());
+            let kfns = s.key_fn_args(kk)?;
+            let mut cargs = vec![dst, k, v];
+            cargs.extend_from_slice(&kfns);
+            s.key_rt_call(
+                None,
+                format!("zap_dict_set_{}_{}", kk.key_suffix(), vk.val_suffix()),
+                cargs,
+                kk,
+            );
+            Ok(())
+        })
+    }
+
     fn merge_dict_into(
         &mut self,
         dst: Value,
@@ -16945,7 +17041,9 @@ impl<'a> FnLower<'a> {
         let add = |s: &mut FnLower<'a>, v: Value, t: Ty| -> Result<(), LowerError> {
             let ek = match elem.get() {
                 Some(e) => {
-                    if !s.key_member_ok(t, e, elem_kind(t, &s.ctx.nested)?) {
+                    if !s.key_member_ok(t, e, elem_kind(t, &s.ctx.nested)?)
+                        && !s.spread_elem_convertible(t, e)
+                    {
                         return Err(err("set elements must all have the same representation"));
                     }
                     e
@@ -16956,6 +17054,7 @@ impl<'a> FnLower<'a> {
                     e
                 }
             };
+            let (v, t) = s.lift_optional_member(v, t, ek);
             let v = s.coerce_key_member(v, t, ek);
             let kfns = s.key_fn_args(ek)?;
             let mut cargs = vec![set, v];
@@ -17236,6 +17335,72 @@ impl<'a> FnLower<'a> {
         ty: Ty,
     ) -> Result<(Value, Ty), LowerError> {
         self.collect_list(|lowerer, push| lowerer.iterate_value(value, ty, push))
+    }
+
+    /// Any iterable value as a `list[elem]` (#2485/#2492): the same widening
+    /// `sorted()` and `list(iterable)` apply. A `list` is returned as-is, or
+    /// copied when `copy_list` (a caller that mutates the result); a heap /
+    /// deque is snapshotted; a mapping yields its keys; `bytes` its byte
+    /// values; a fixed homogeneous tuple its fields; any other iterable (a
+    /// set, a dict's keys, a variadic tuple, a range, a str, a generator or a
+    /// user `__iter__` type) is collected into a fresh list.
+    pub(super) fn iterable_as_list(
+        &mut self,
+        lst: Value,
+        lt: Ty,
+        copy_list: bool,
+    ) -> Result<(Value, Elem), LowerError> {
+        Ok(match lt {
+            Ty::Struct(sid) if self.is_collection_mapping(sid) => {
+                let (keys, ty) = self.call_dunder(sid, "keys", vec![(lst, lt)])?;
+                let Ty::List(elem) = ty else {
+                    return Err(err("mapping keys() must return a list"));
+                };
+                (keys, elem)
+            }
+            Ty::Heap(elem) => (self.heap_snapshot(lst, elem), elem),
+            Ty::Deque(elem) => (self.deque_snapshot(lst, elem), elem),
+            Ty::List(elem) if !copy_list => (lst, elem),
+            Ty::List(elem) => {
+                let copy = self.new_value(Ty::List(elem));
+                self.emit(Inst::Call {
+                    dest: Some(copy),
+                    func: "zap_list_copy".to_string(),
+                    args: vec![lst],
+                });
+                (copy, elem)
+            }
+            Ty::Bytes => {
+                let list = self.new_value(Ty::List(Elem::I64));
+                self.emit(Inst::Call {
+                    dest: Some(list),
+                    func: "zap_list_new".to_string(),
+                    args: vec![],
+                });
+                self.iterate_bytes(lst, |s, ev, _et| {
+                    s.emit(Inst::Call {
+                        dest: None,
+                        func: "zap_list_push_i64".to_string(),
+                        args: vec![list, ev],
+                    });
+                    Ok(())
+                })?;
+                (list, Elem::I64)
+            }
+            // `sorted((a, b, c))` (#2172): a homogeneous fixed tuple sorts
+            // into a fresh `list[T]`. `tuple_to_iter_list` already yields a
+            // new owned list, so no `zap_list_copy` is needed.
+            Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
+                self.tuple_to_iter_list(lst, sid)?
+            }
+            // Any other iterable (#2485) — a `set`/`oset`, a `dict` (its
+            // keys), a variadic tuple, a `range`, a `str` (its chars), a
+            // generator or a user `__iter__` type — is collected into a
+            // fresh list exactly as `list(iterable)` does, then sorted. A
+            // container whose element kind is static keeps that kind even
+            // when it is empty (no first element fixes it).
+            other => self.collect_iterable_to_list(lst, other)?,
+        })
     }
 
     /// Collect an already-evaluated iterable into a fresh `list` and return it
@@ -17679,7 +17844,7 @@ impl<'a> FnLower<'a> {
         // the view's `(base, off, len)` triple in place of a key word. Every other
         // key is coerced to the dict's key kind and carries the struct-key hash/eq
         // function pointers (empty for scalar/string keys).
-        let (kv, kt) = self.expr(&args[0].value)?;
+        let (kv, kt) = self.expr_probe_key(&args[0].value, kk)?;
         let view_sid = match kt {
             Ty::Struct(s) if self.is_any_view_sid(s) => Some(s),
             _ => None,
@@ -17777,7 +17942,7 @@ impl<'a> FnLower<'a> {
         // key on a str-keyed dict (#1082) probes the borrowed bytes via the
         // `_strview` entry points with no owned key alloc; any other key is coerced
         // and carries the struct-key hash/eq function pointers.
-        let (kv, kt) = self.expr(&args[0].value)?;
+        let (kv, kt) = self.expr_probe_key(&args[0].value, kk)?;
         let view_sid = match kt {
             Ty::Struct(s) if self.is_any_view_sid(s) => Some(s),
             _ => None,
@@ -19358,6 +19523,29 @@ impl<'a> FnLower<'a> {
         name: &str,
         captures: Option<fnvalues::LambdaCaptures>,
     ) -> Result<(Value, u32, Ty, Ty), LowerError> {
+        self.lower_key_fn(key, elem, &format!("heap.{name}()"), captures, true)
+    }
+
+    /// Lower an ordering `key=` argument (#2491) to a unary function value over
+    /// `elem`: a `lambda` takes the element type as its parameter and infers
+    /// its result from the body; a single-argument builtin (`len`, `abs`,
+    /// `str`, `int`, `float`, `ord`) not shadowed by a local becomes
+    /// `lambda x: builtin(x)`; an unbound method (`str.lower`) becomes
+    /// `lambda x: x.lower()`; a bound method `obj.m` becomes `lambda x:
+    /// obj.m(x)`; any other expression must already be a function value.
+    /// Returns `(value, signature, parameter type, return type)`. `label`
+    /// names the caller (`sorted()`, `heap.nlargest()`) in diagnostics.
+    /// `bound_methods` keeps the heap helpers' wrapping of any `obj.m` as
+    /// `lambda x: obj.m(x)`; elsewhere only `str.m` is wrapped and every other
+    /// attribute is an ordinary function value (a module function).
+    pub(super) fn lower_key_fn(
+        &mut self,
+        key: &Expr,
+        elem: Elem,
+        label: &str,
+        captures: Option<fnvalues::LambdaCaptures>,
+        bound_methods: bool,
+    ) -> Result<(Value, u32, Ty, Ty), LowerError> {
         let element_ty = self.elem_read_ty(elem);
         let span = expr_span(key);
         let element = Expr::Name("$heap_key_item".to_string(), span);
@@ -19373,12 +19561,12 @@ impl<'a> FnLower<'a> {
         let (keyfn, key_ty) = match key {
             Expr::Lambda { params, body, .. } => {
                 if params.len() != 1 {
-                    return Err(err(format!("heap.{name}() key= must take one argument")));
+                    return Err(err(format!("{label} key= must take one argument")));
                 }
                 let captures = captures.unwrap_or_else(|| self.capture_lambda(params, body));
                 self.finish_lambda(params, body, &[element_ty], None, captures)?
             }
-            Expr::Name(n, _) if self.lookup(n).is_none() && matches!(n.as_str(), "len" | "abs") => {
+            Expr::Name(n, _) if self.lookup(n).is_none() && is_key_builtin(n) => {
                 let body = Expr::Call {
                     callee: Box::new(key.clone()),
                     args: unary_args(),
@@ -19389,7 +19577,9 @@ impl<'a> FnLower<'a> {
             }
             Expr::Attr {
                 base, name: method, ..
-            } => {
+            } if bound_methods
+                || matches!(base.as_ref(), Expr::Name(n, _) if n == "str" && self.lookup(n).is_none()) =>
+            {
                 self.push_scope();
                 let (receiver, args) = if matches!(base.as_ref(), Expr::Name(n, _) if n == "str") {
                     (element.clone(), vec![])
@@ -19421,9 +19611,9 @@ impl<'a> FnLower<'a> {
             _ => self.expr(key)?,
         };
         let Ty::Func(sig_idx) = key_ty else {
-            return Err(err(format!("heap.{name}() key= must be a unary function")));
+            return Err(err(format!("{label} key= must be a unary function")));
         };
-        let param = self.ordering_key_param(sig_idx, elem, &format!("heap.{name}()"))?;
+        let param = self.ordering_key_param(sig_idx, elem, label)?;
         let ret = self.ctx.fn_sigs.borrow().get(sig_idx).ret;
         Ok((keyfn, sig_idx, param, ret))
     }
@@ -22197,6 +22387,13 @@ impl<'a> FnLower<'a> {
                 _ => {}
             }
         }
+        // `d |= other` updates the dict IN PLACE (#2494, PEP 584's
+        // `dict.__ior__` = `d.update(other)`): `other` is a dict or an
+        // iterable of `(key, value)` pairs; aliases of `d` see the change.
+        if let (Ty::Dict(kk, vk), AstBin::BitOr) = (ty, op) {
+            self.dict_merge_from(cur, kk, vk, rhs, rt)?;
+            return Ok((cur, ty));
+        }
         // `s |= t`, `&=`, `-=`, `^=` mutate the set IN PLACE (#2487, CPython's
         // `set.__ior__` family): every alias of `s` sees the change, and the
         // store-back rebinds the same object.
@@ -22611,6 +22808,8 @@ impl<'a> FnLower<'a> {
             }
             Ty::Dict(kk, _) => {
                 let (kv, kt) = self.expr(index)?;
+                // A bare `K` against an `Optional[K]` key is wrapped (#2496).
+                let (kv, kt) = self.lift_optional_member(kv, kt, kk);
                 let kv = self.coerce(kv, kt, kk.ty());
                 // `box_elem_for_store` heap-boxes an interface key (#2300) into the
                 // one-word cell the `zap_dict_del_*` key trampoline dereferences;
@@ -22829,9 +23028,19 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err("extend() takes exactly one argument"));
                 }
-                let (other, _) = self.expr(&args[0].value)?;
+                // Any iterable, read with ITS element kind and converted to
+                // this list's element as it is appended (#2493: an `int64`
+                // list extending a `list[float64]` used to be read back as
+                // `f64` bits). A list operand is snapshotted first, so
+                // `xs.extend(xs)` doubles `xs` instead of looping forever.
+                let (other, ot) = self.expr(&args[0].value)?;
+                let (other, oe) = self.iterable_as_list(other, ot, true)?;
                 let push = format!("zap_list_push_{}", elem.val_suffix());
-                self.iterate_list(other, elem, move |s, v, _vt| {
+                self.iterate_list(other, oe, move |s, v, _| {
+                    let (v, vt) = s.narrow_read_elem(v, oe);
+                    let (v, vt) = s.lift_optional_member(v, vt, elem);
+                    let v = s.coerce(v, vt, elem.ty());
+                    let v = s.box_elem_for_store(v, elem.ty());
                     s.emit(Inst::Call {
                         dest: None,
                         func: push.clone(),
@@ -23332,6 +23541,8 @@ impl<'a> FnLower<'a> {
         let mut reverse_expr: Option<&Expr> = None;
         for a in args {
             match a.name.as_deref() {
+                // `key=None` is Python's "no key" (#2491).
+                Some("key") if matches!(a.value, Expr::None(_)) => {}
                 Some("key") => key_expr = Some(&a.value),
                 Some("reverse") => reverse_expr = Some(&a.value),
                 Some(other) => {
@@ -23376,16 +23587,9 @@ impl<'a> FnLower<'a> {
         };
         let plan = match key_expr {
             Some(e) => {
-                let (kv, kt) = self.expr(e)?;
-                let Ty::Func(sig_idx) = kt else {
-                    return Err(err(format!(
-                        "{fname}() key= must be a function value — a named function \
-                         or a fn(T)->R binding"
-                    )));
-                };
-                let ret = self.ctx.fn_sigs.borrow().get(sig_idx).ret;
+                let (kv, sig_idx, param, ret) =
+                    self.lower_key_fn(e, elem, &format!("{fname}()"), None, false)?;
                 let key_elem = elem_kind(ret, &self.ctx.nested)?;
-                let param = self.ordering_key_param(sig_idx, elem, fname)?;
                 if let Elem::Struct(sid) = key_elem {
                     if self.plain_tuple_fields(sid).is_some() || self.has_struct_order(sid) {
                         let keys = self.build_key_list(lst, elem, kv, sig_idx, param, ret)?;
@@ -23657,33 +23861,92 @@ impl<'a> FnLower<'a> {
     /// follow-up shared with enumerate/zip. Lists only for now (other iterables a
     /// follow-up). Each element is coerced to the matching `func` parameter type;
     /// the result of each call is boxed into the result list.
+    /// Is `f` a function argument whose type comes from the iterable's
+    /// element (#2491/#2492): a `lambda`, a single-argument builtin (`len`,
+    /// `str`, …) not shadowed by a local, or an unbound `str.method`?
+    fn is_synth_fn_arg(&self, f: &Expr) -> bool {
+        match f {
+            Expr::Lambda { .. } => true,
+            Expr::Name(n, _) => self.lookup(n).is_none() && is_key_builtin(n),
+            Expr::Attr { base, .. } => {
+                matches!(base.as_ref(), Expr::Name(n, _) if n == "str" && self.lookup(n).is_none())
+            }
+            _ => false,
+        }
+    }
+
+    /// Lower a [`Self::is_synth_fn_arg`] function against the element kinds
+    /// of `lists` (one parameter per list) to `(value, signature)`.
+    fn lower_synth_fn_arg(
+        &mut self,
+        f: &Expr,
+        lists: &[(Value, Elem)],
+        label: &str,
+    ) -> Result<(Value, u32), LowerError> {
+        if let [(_, e)] = lists {
+            let (v, sig, _, _) = self.lower_key_fn(f, *e, label, None, false)?;
+            return Ok((v, sig));
+        }
+        let Expr::Lambda { params, body, .. } = f else {
+            return Err(err(format!(
+                "{label} with several iterables needs a function of that many \
+                 arguments (a lambda or a def), not a one-argument builtin"
+            )));
+        };
+        if params.len() != lists.len() {
+            return Err(err(format!(
+                "{label} lambda takes {} argument(s) but {} iterables were given",
+                params.len(),
+                lists.len()
+            )));
+        }
+        let tys: Vec<Ty> = lists.iter().map(|(_, e)| self.elem_read_ty(*e)).collect();
+        let captures = self.capture_lambda(params, body);
+        let (v, t) = self.finish_lambda(params, body, &tys, None, captures)?;
+        let Ty::Func(sig) = t else {
+            return Err(err(format!("{label} function must be a function value")));
+        };
+        Ok((v, sig))
+    }
+
     fn lower_map_builtin(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
         if args.len() < 2 {
             return Err(err(
                 "map() takes a function and one or more iterables (map(func, *lists))",
             ));
         }
-        let (fv, ft) = self.expr(&args[0].value)?;
-        let Ty::Func(sig_idx) = ft else {
-            return Err(err(
-                "map() first argument must be a function value (a named function or a \
-                 fn(T)->R binding)",
-            ));
+        // A lambda / builtin / `str.method` function (#2492) is typed from
+        // the iterables' element types, so the iterables are lowered first (the
+        // function expression itself has no effects); any other function value
+        // is evaluated first, as in Python.
+        let synth = self.is_synth_fn_arg(&args[0].value);
+        let pre = if synth {
+            None
+        } else {
+            Some(self.expr(&args[0].value)?)
+        };
+        let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len() - 1);
+        for a in &args[1..] {
+            let (lv, lt) = self.expr(&a.value)?;
+            lists.push(self.iterable_as_list(lv, lt, false)?);
+        }
+        let (fv, sig_idx) = match pre {
+            Some((fv, Ty::Func(sig_idx))) => (fv, sig_idx),
+            Some(_) => {
+                return Err(err(
+                    "map() first argument must be a function value (a named function, a \
+                     lambda, or a fn(T)->R binding)",
+                ))
+            }
+            None => self.lower_synth_fn_arg(&args[0].value, &lists, "map()")?,
         };
         let sig = self.ctx.fn_sigs.borrow().get(sig_idx).clone();
         let ret = sig.ret;
         if sig.params.len() != args.len() - 1 {
             return Err(err("map() function must take one argument per iterable"));
         }
-        let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len() - 1);
-        for (a, param) in args[1..].iter().zip(&sig.params) {
-            let (lv, lt) = self.expr(&a.value)?;
-            let (lv, lt) = self.snapshot_list_operand(lv, lt);
-            let Ty::List(e) = lt else {
-                return Err(err("map() expects lists or heaps"));
-            };
-            self.check_selector_parameter(e, *param, "map() function")?;
-            lists.push((lv, e));
+        for ((_, e), param) in lists.iter().zip(&sig.params) {
+            self.check_selector_parameter(*e, *param, "map() function")?;
         }
         // minlen = min over all list lengths (stop at the shortest).
         let minlen = self.alloca(Ty::I64);
@@ -23799,25 +24062,41 @@ impl<'a> FnLower<'a> {
                 "filter() takes exactly two arguments (filter(pred, list))",
             ));
         }
-        if matches!(&args[0].value, ast::Expr::None(_)) {
-            return Err(err(
-                "filter(None, xs) (keep the truthy elements) is a follow-up (#1390); \
-                 pass a predicate function for now",
-            ));
-        }
-        let (pv, pt) = self.expr(&args[0].value)?;
-        let Ty::Func(sig_idx) = pt else {
-            return Err(err(
-                "filter() first argument must be a predicate function value (a named \
-                 function or a fn(T)->bool binding)",
-            ));
+        // `filter(None, xs)` keeps the truthy elements (#2492); a lambda /
+        // builtin predicate is typed from the element (lowered after the
+        // iterable, it has no effects); any other function value is evaluated
+        // first, as in Python.
+        let keep_truthy = matches!(&args[0].value, ast::Expr::None(_));
+        let synth = !keep_truthy && self.is_synth_fn_arg(&args[0].value);
+        let pre = if keep_truthy || synth {
+            None
+        } else {
+            Some(self.expr(&args[0].value)?)
         };
         let (lv, lt) = self.expr(&args[1].value)?;
-        let (lv, lt) = self.snapshot_list_operand(lv, lt);
-        let Ty::List(elem) = lt else {
-            return Err(err("filter() expects a list or heap"));
+        let (lv, elem) = self.iterable_as_list(lv, lt, false)?;
+        let pred: Option<(Value, u32)> = match pre {
+            Some((pv, Ty::Func(sig_idx))) => Some((pv, sig_idx)),
+            Some(_) => {
+                return Err(err(
+                    "filter() first argument must be a predicate function value (a named \
+                     function, a lambda, None, or a fn(T)->bool binding)",
+                ))
+            }
+            None if synth => Some(self.lower_synth_fn_arg(
+                &args[0].value,
+                &[(lv, elem)],
+                "filter() predicate",
+            )?),
+            None => None,
         };
-        let want = self.ordering_key_param(sig_idx, elem, "filter() predicate")?;
+        let pred = match pred {
+            Some((pv, sig_idx)) => {
+                let want = self.ordering_key_param(sig_idx, elem, "filter() predicate")?;
+                Some((pv, sig_idx, want))
+            }
+            None => None,
+        };
         let len = self.new_value(Ty::I64);
         self.emit(Inst::Call {
             dest: Some(len),
@@ -23863,11 +24142,17 @@ impl<'a> FnLower<'a> {
             func: getter.clone(),
             args: vec![lv, i],
         });
-        // Call the predicate, coercing the element to its parameter type.
+        // Call the predicate, coercing the element to its parameter type; with
+        // no predicate, the element's own truthiness decides.
         let (pev, pt) = self.narrow_read_elem(ev, elem);
-        let pev = self.coerce(pev, pt, want);
-        let (bv, bt) = self.emit_closure_call(pv, sig_idx, vec![pev])?;
-        let keep = self.truthy(bv, bt);
+        let keep = match pred {
+            Some((pv, sig_idx, want)) => {
+                let pev = self.coerce(pev, pt, want);
+                let (bv, bt) = self.emit_closure_call(pv, sig_idx, vec![pev])?;
+                self.truthy(bv, bt)
+            }
+            None => self.truthy(pev, pt),
+        };
         self.set_term(Term::BrIf {
             cond: keep,
             then_bb: keep_bb,
@@ -23898,6 +24183,170 @@ impl<'a> FnLower<'a> {
         Ok((out, Ty::List(elem)))
     }
 
+    /// A list of `(i, x)` tuples for a standalone `enumerate(xs[, start])`
+    /// (#2492); `xs` is any iterable.
+    fn lower_enumerate_value(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.is_empty() || args.len() > 2 || args.iter().any(|a| a.name.is_some()) {
+            return Err(err(
+                "enumerate(xs[, start]) takes one or two positional arguments",
+            ));
+        }
+        let (lst, lty) = self.expr(&args[0].value)?;
+        let (lst, elem) = self.iterable_as_list(lst, lty, false)?;
+        let start = if args.len() == 2 {
+            let (sv, st) = self.expr(&args[1].value)?;
+            self.coerce(sv, st, Ty::I64)
+        } else {
+            self.iconst(Ty::I64, 0)
+        };
+        let read_ty = self.elem_read_ty(elem);
+        let sid = self.ctx.tuples.borrow_mut().intern(vec![Ty::I64, read_ty]);
+        let out = self.new_tuple_list(sid);
+        let counter = self.alloca(Ty::I64);
+        self.store(counter, start);
+        self.iterate_list(lst, elem, |s, ev, _| {
+            let (ev, _) = s.narrow_read_elem(ev, elem);
+            let i = s.load(counter, Ty::I64);
+            s.push_tuple(out, sid, vec![i, ev]);
+            let one = s.iconst(Ty::I64, 1);
+            let next = s.new_value(Ty::I64);
+            s.emit(Inst::Bin {
+                dest: next,
+                op: BinOp::Add,
+                lhs: i,
+                rhs: one,
+            });
+            s.store(counter, next);
+            Ok(())
+        })?;
+        Ok((out, Ty::List(Elem::Struct(sid))))
+    }
+
+    /// A list of `(a, b, …)` tuples for a standalone `zip(a, b, …)` (#2492),
+    /// truncated to the shortest input; each input is any iterable.
+    fn lower_zip_value(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() < 2 || args.iter().any(|a| a.name.is_some()) {
+            return Err(err("zip(a, b, …) takes two or more positional arguments"));
+        }
+        let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len());
+        for a in args {
+            let (v, t) = self.expr(&a.value)?;
+            lists.push(self.iterable_as_list(v, t, false)?);
+        }
+        let tys: Vec<Ty> = lists.iter().map(|(_, e)| self.elem_read_ty(*e)).collect();
+        let sid = self.ctx.tuples.borrow_mut().intern(tys);
+        let out = self.new_tuple_list(sid);
+        // The shortest input's length bounds the loop.
+        let n = self.alloca(Ty::I64);
+        for (k, (lv, _)) in lists.iter().enumerate() {
+            let len = self.new_value(Ty::I64);
+            self.emit(Inst::Call {
+                dest: Some(len),
+                func: "zap_list_len".to_string(),
+                args: vec![*lv],
+            });
+            if k == 0 {
+                self.store(n, len);
+            } else {
+                let cur = self.load(n, Ty::I64);
+                let less = self.new_value(Ty::I1);
+                self.emit(Inst::ICmp {
+                    dest: less,
+                    pred: CmpPred::Lt,
+                    lhs: len,
+                    rhs: cur,
+                });
+                let m = self.new_value(Ty::I64);
+                self.emit(Inst::Select {
+                    dest: m,
+                    cond: less,
+                    a: len,
+                    b: cur,
+                });
+                self.store(n, m);
+            }
+        }
+        let idx = self.alloca(Ty::I64);
+        let zero = self.iconst(Ty::I64, 0);
+        self.store(idx, zero);
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let end_bb = self.new_block();
+        self.set_term(Term::Br(cond_bb));
+        self.position(cond_bb);
+        let i = self.load(idx, Ty::I64);
+        let limit = self.load(n, Ty::I64);
+        let more = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: more,
+            pred: CmpPred::Lt,
+            lhs: i,
+            rhs: limit,
+        });
+        self.set_term(Term::BrIf {
+            cond: more,
+            then_bb: body_bb,
+            else_bb: end_bb,
+        });
+        self.position(body_bb);
+        let i = self.load(idx, Ty::I64);
+        let mut fields = Vec::with_capacity(lists.len());
+        for (lv, e) in &lists {
+            let ev = self.new_value(self.elem_ty(*e));
+            self.emit(Inst::Call {
+                dest: Some(ev),
+                func: format!("zap_list_get_{}", e.val_suffix()),
+                args: vec![*lv, i],
+            });
+            let (ev, _) = self.narrow_read_elem(ev, *e);
+            fields.push(ev);
+        }
+        self.push_tuple(out, sid, fields);
+        let one = self.iconst(Ty::I64, 1);
+        let next = self.new_value(Ty::I64);
+        self.emit(Inst::Bin {
+            dest: next,
+            op: BinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.store(idx, next);
+        self.set_term(Term::Br(cond_bb));
+        self.position(end_bb);
+        Ok((out, Ty::List(Elem::Struct(sid))))
+    }
+
+    /// A fresh empty `list` of tuple struct `sid`.
+    fn new_tuple_list(&mut self, sid: u32) -> Value {
+        let out = self.new_value(Ty::List(Elem::Struct(sid)));
+        self.emit(Inst::Call {
+            dest: Some(out),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        out
+    }
+
+    /// Build a tuple `sid` from `fields` and push it onto `out`.
+    fn push_tuple(&mut self, out: Value, sid: u32, fields: Vec<Value>) {
+        let tup = self.new_value(Ty::Struct(sid));
+        self.emit(Inst::StructNew { dest: tup, sid });
+        for (idx, val) in fields.into_iter().enumerate() {
+            self.emit(Inst::FieldSet {
+                base: tup,
+                sid,
+                idx: idx as u32,
+                val,
+            });
+        }
+        let stored = self.box_elem_for_store(tup, Ty::Struct(sid));
+        self.emit(Inst::Call {
+            dest: None,
+            func: format!("zap_list_push_{}", Elem::Struct(sid).val_suffix()),
+            args: vec![out, stored],
+        });
+    }
+
     fn lower_minmax_iterable(
         &mut self,
         is_max: bool,
@@ -23914,24 +24363,17 @@ impl<'a> FnLower<'a> {
             }
         }
         let (xs, xt) = self.expr(seq)?;
-        let (xs, xt) = self.snapshot_list_operand(xs, xt);
-        let Ty::List(elem) = xt else {
-            return Err(err("min()/max() iterable form expects a list"));
-        };
+        // Any iterable (#2492): a set, dict (keys), tuple, range, str,
+        // generator or `__iter__` type is reduced through a list of its
+        // elements, exactly like `sorted()`.
+        let (xs, elem) = self.iterable_as_list(xs, xt, false)?;
         let elem_word = self.elem_ty(elem);
         // The comparison kind: the key function's return kind when `key=` is
         // given, else the element kind.
         let (keyfn, cmp_kind): (Option<(Value, u32, Ty)>, Elem) = match key {
             Some(e) => {
-                let (kv, kt) = self.expr(e)?;
-                let Ty::Func(sig_idx) = kt else {
-                    return Err(err(
-                        "min()/max() key= must be a function value — a named function \
-                         or a fn(T)->R binding",
-                    ));
-                };
-                let param = self.ordering_key_param(sig_idx, elem, "min()/max()")?;
-                let ret = self.ctx.fn_sigs.borrow().get(sig_idx).ret;
+                let (kv, sig_idx, param, ret) =
+                    self.lower_key_fn(e, elem, "min()/max()", None, false)?;
                 (
                     Some((kv, sig_idx, param)),
                     elem_kind(ret, &self.ctx.nested)?,

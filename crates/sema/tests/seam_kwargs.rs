@@ -391,14 +391,14 @@ fn http_header_all_positional() {
 #[test]
 fn http_req_header_opt_by_keyword() {
     assert_ok(&prog(
-        "    auto r = http.get(\"http://x\")\n    auto v = http.req_header_opt(req=r, name=\"X-Multi\")\n",
+        "    auto c = net.connect(\"127.0.0.1\", 80)\n    auto q = http.read_request(c)\n    auto v = http.req_header_opt(req=q, name=\"X-Multi\")\n",
     ));
 }
 
 #[test]
 fn http_req_header_all_positional() {
     assert_ok(&prog(
-        "    auto r = http.get(\"http://x\")\n    auto v = http.req_header_all(r, \"X-Multi\")\n",
+        "    auto c = net.connect(\"127.0.0.1\", 80)\n    auto q = http.read_request(c)\n    auto v = http.req_header_all(q, \"X-Multi\")\n",
     ));
 }
 
@@ -421,14 +421,14 @@ fn http_parse_cookie_by_keyword() {
 #[test]
 fn http_peer_address_by_keyword() {
     assert_ok(&prog(
-        "    auto r = http.get(\"http://x\")\n    auto a = http.peer_address(conn=r)\n",
+        "    auto c = net.connect(\"127.0.0.1\", 80)\n    auto a = http.peer_address(conn=c)\n",
     ));
 }
 
 #[test]
 fn http_respond_dict_headers_ok() {
     assert_ok(&prog(
-        "    auto r = http.get(\"http://x\")\n    auto h = {\"X-A\": \"1\"}\n    http.respond(r, 200, \"ok\", h)\n",
+        "    auto c = net.connect(\"127.0.0.1\", 80)\n    auto h = {\"X-A\": \"1\"}\n    http.respond(c, 200, \"ok\", h)\n",
     ));
 }
 
@@ -436,14 +436,14 @@ fn http_respond_dict_headers_ok() {
 fn http_respond_list_of_pairs_headers_ok() {
     // #1998: a list[(str, str)] of pairs repeats a header (multiple Set-Cookie).
     assert_ok(&prog(
-        "    auto r = http.get(\"http://x\")\n    http.respond(r, 200, \"\", [(\"Set-Cookie\", \"a=1\"), (\"Set-Cookie\", \"b=2\")])\n",
+        "    auto c = net.connect(\"127.0.0.1\", 80)\n    http.respond(c, 200, \"\", [(\"Set-Cookie\", \"a=1\"), (\"Set-Cookie\", \"b=2\")])\n",
     ));
 }
 
 #[test]
 fn http_respond_headers_by_keyword_list() {
     assert_ok(&prog(
-        "    auto r = http.get(\"http://x\")\n    http.respond(conn=r, status=200, body=\"ok\", headers=[(\"A\", \"1\")])\n",
+        "    auto c = net.connect(\"127.0.0.1\", 80)\n    http.respond(conn=c, status=200, body=\"ok\", headers=[(\"A\", \"1\")])\n",
     ));
 }
 

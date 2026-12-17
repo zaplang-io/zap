@@ -104,6 +104,12 @@ fn expect_numeric1(
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The underscore-prefixed entry points are the `_dur_str` / `_td_*` helpers behind the prelude `Duration` methods (#2483). Outside a
+    // compiler-internal (prelude-origin) body fall through to `None`, so the
+    // registry reports "module 'time' has no function '…'".
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     match method {
         // --- clocks ---
         "monotonic_ns" | "time_ns" | "perf_counter_ns" | "process_time_ns" | "thread_time_ns" => {

@@ -1349,15 +1349,31 @@ def main():
 
     #[test]
     fn literal_element_mismatch_names_expected_and_actual_types() {
-        let (ast, parse, lex) = parse_str("def main():\n    list[float64] xs = [1, 2]\n");
+        let (ast, parse, lex) = parse_str("def main():\n    list[float64] xs = [\"a\"]\n");
         assert!(parse.is_empty() && lex.is_empty());
         let (_, errors) = lower_module(&ast);
         assert!(
             errors
                 .iter()
-                .any(|e| e.message.contains("expects `f64`, found `i64`")),
+                .any(|e| e.message.contains("expects `f64`, found `ptr`")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn int_elements_convert_into_a_float_list() {
+        // An int element of a `list[float64]` display (#2493) is converted
+        // element by element, like a `*spread` int element: sema accepts it as
+        // Python does, and lowering no longer rejects it.
+        for src in [
+            "def main():\n    list[float64] xs = [1, 2]\n",
+            "def main():\n    list[int64] a = [1]\n    list[float64] xs = [*a, 2.5]\n",
+        ] {
+            let (ast, parse, lex) = parse_str(src);
+            assert!(parse.is_empty() && lex.is_empty());
+            let (_, errors) = lower_module(&ast);
+            assert!(errors.is_empty(), "{src}: {errors:?}");
+        }
     }
 
     #[test]

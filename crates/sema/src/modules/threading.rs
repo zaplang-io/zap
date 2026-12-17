@@ -56,9 +56,44 @@ fn infer_all(
             span,
         );
     }
-    for a in args {
-        checker.infer(&a.value);
+    for (i, a) in args.iter().enumerate() {
+        let t = checker.infer(&a.value);
+        // #2483: the thread-lifecycle primitives take the prelude `Thread`'s
+        // opaque `threading.ThreadHandle` first, never a forged `bytes`.
+        if i == 0 && takes_thread_handle(method) && t != THREAD && !matches!(t, Ty::Unknown) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "threading.{method}() expects a threading.ThreadHandle, found {}",
+                    t.display()
+                ),
+                a.span,
+            );
+        }
     }
+}
+
+/// The OS-thread record behind the prelude `Thread` (#2483).
+const THREAD: Ty = Ty::NativeHandle(zapc_sema_types::NativeHandleKind::Thread);
+
+/// The internal thread-lifecycle primitives whose first argument is the
+/// `Thread`'s opaque handle.
+fn takes_thread_handle(method: &str) -> bool {
+    matches!(
+        method,
+        "_register"
+            | "_finish"
+            | "_await_entry"
+            | "_join"
+            | "_join_timeout"
+            | "_is_alive"
+            | "_daemon"
+            | "_set_daemon"
+            | "_ident"
+            | "_native_id"
+            | "_enter"
+            | "_install_main"
+    )
 }
 
 pub(crate) fn is_threading_wrapper(name: &str) -> bool {
@@ -152,6 +187,14 @@ fn check_seconds(checker: &mut Checker, arg: &Arg, parameter: &str, optional: bo
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The `_*` primitives (thread lifecycle over the raw thread record, the
+    // lock / condition / semaphore internals, the main-thread registry) drive the
+    // prelude `Thread` / `Lock` / … wrappers (#2483). Outside a compiler-internal
+    // (prelude-origin) body fall through to `None`: "module 'threading' has no
+    // function '…'".
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     if is_threading_wrapper(method) {
         if !checker.structs.get(method).is_some_and(|s| s.is_prelude) {
             checker.error(

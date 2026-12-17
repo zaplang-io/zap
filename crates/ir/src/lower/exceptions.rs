@@ -360,6 +360,21 @@ impl<'a> FnLower<'a> {
         self.exc_view_class(t).is_some() && self.exc_view_class(self.elem_ty(e)).is_some()
     }
 
+    /// A `*spread` element of type `t` stored into a display whose element is
+    /// `e` by a per-element conversion `coerce` performs (#2493): the `Some`
+    /// lift of a bare payload into an `Optional` element, or an integer into a
+    /// `float64` element. The display is a fresh build, so this converts each
+    /// element rather than reinterpreting the source collection.
+    pub(super) fn spread_elem_convertible(&self, t: Ty, e: Elem) -> bool {
+        let et = self.elem_ty(e);
+        if let Some(layout) = optional_layout(self.ctx, et) {
+            return optional_layout(self.ctx, t).is_none()
+                && (layout.payload_ty == t
+                    || (layout.payload_ty.int_width().is_some() && t.int_width().is_some()));
+        }
+        et == Ty::F64 && (t.int_width().is_some() || t == Ty::F32)
+    }
+
     /// The payload struct id of an `@exception` class, when `class` is one and
     /// declares method `method` (so `err.describe()` on an exception value
     /// dispatches to the payload's method).

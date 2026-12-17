@@ -286,6 +286,13 @@ semaphores, barriers, timers, and typed `threading.local[T]()`. Capture worker
 arguments with `threading.Thread(target=lambda: worker(7))`.
 See [threading compatibility](decisions/stdlib/2037-threading-parity.md).
 
+Native handles are opaque types, not `bytes`: an http response is an
+`http.Response`, a server request an `http.Request`, a streaming reply an
+`http.ResponseWriter`, and the handles inside `zlib.Compress`, `GzipFile`,
+`process.Popen`, `threading.Thread` and `http.Client` cannot be forged or read
+as data. Module internals (`zlib._…`, `http._pool_…`) are not callable from user
+code. See [opaque native handles](decisions/stdlib/2483-opaque-native-handles.md).
+
 ### Exact decimal arithmetic
 
 Use the immutable `Decimal` type for exact base-10 amounts and calculations.

@@ -116,6 +116,10 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   ([#1805](decisions/stdlib/1805-typed-io-handles.md),
   [#1811](decisions/stdlib/1811-stream-interfaces.md)) and `StringIO` /
   `BytesIO` ([#1809](decisions/stdlib/1809-stringio-bytesio.md)).
+- **Opaque native handles** (#2483) — the zlib, gzip, process, http and
+  threading handles are distinct opaque types, and module `_*` internals are
+  prelude-only
+  ([#2483](decisions/stdlib/2483-opaque-native-handles.md)).
 - **Standard library JSON parity** (#1795) — strict encoding, positioned
   decode errors, formatting, native values, DOM operations, and stream and
   prefix APIs. See the [JSON contract](design/0010-json.md#2-dynamic-dom--jsonvalue).

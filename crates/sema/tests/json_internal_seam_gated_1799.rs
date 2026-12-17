@@ -50,6 +50,10 @@ fn every_underscore_primitive_is_unreachable_from_user_code() {
         ("_f64_str", "json._f64_str(5.0)"),
         ("_obj_keys", "json._obj_keys(7)"),
         ("_join", "json._join(7)"),
+        // Prefix decoding and formatted escaping (#1813, #1808).
+        ("_lex_prefix", "json._lex_prefix(\"1\", 0)"),
+        ("_lex_end", "json._lex_end(b\"abc\")"),
+        ("_escape_fmt", "json._escape_fmt(\"a\", True)"),
     ];
     for (method, call) in calls {
         let src = format!("def main():\n    print({call})\n");

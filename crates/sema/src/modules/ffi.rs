@@ -297,6 +297,12 @@ fn check_wrapped_extern_call(checker: &mut Checker, call: &str, args: &[Arg], sp
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The underscore-prefixed entry points are the `_alloc_*` / `_arena_alloc_*` accessors behind the prelude `Allocator` / `CArena`, which take a raw allocator context pointer (#2483). Outside a
+    // compiler-internal (prelude-origin) body fall through to `None`, so the
+    // registry reports "module 'ffi' has no function '…'".
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     match method {
         // ffi.root(obj) -> Handle. `obj` is any GC-managed value C will retain.
         "root" => {

@@ -64,6 +64,11 @@ intended direction: **opaque nominal handle types, constructed only by the
 `http`/`net`/`tls` functions, with the method-vs-free-function surface decided
 alongside #1998/#1999/#2001.**
 
+**Follow-up (#2483):** the opaque nominal types landed as `http.Response`,
+`http.Request` and `http.ResponseWriter`, and the connection argument is now a
+`net.Socket` / `tls.Conn` only. They stay free-function handles; see
+[2483-opaque-native-handles.md](2483-opaque-native-handles.md).
+
 ## Verification
 
 `crates/sema/tests/http_arg_types_1990.rs` (host `cargo test`) pins the accepted

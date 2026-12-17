@@ -25,6 +25,12 @@ enum Operand {
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The underscore-prefixed entry points are the `_mutex_*` / `_rlock_*` / `_rw_*` / `_cond_*` / `_sem_*` primitives behind the prelude lock wrappers (#2483). Outside a
+    // compiler-internal (prelude-origin) body fall through to `None`, so the
+    // registry reports "module 'sync' has no function '…'".
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     use Operand::*;
     let (public, operands, returns): (&str, &[Operand], Option<Ty>) = match method {
         "rwmutex" | "RWMutex" => ("RWMutex", &[], None),

@@ -420,8 +420,36 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err("str.join() takes exactly one argument"));
                 }
+                // Any iterable of `str` (#2492): a set, a dict's keys, a tuple,
+                // a generator, ... is joined through a list of its elements.
                 let (lv, lt) = self.expr(&args[0].value)?;
-                let (lv, _) = self.snapshot_list_operand(lv, lt);
+                let (mut lv, elem) = self.iterable_as_list(lv, lt, false)?;
+                // A `str` (or any iterable of `char`) joins its characters,
+                // each as a one-character `str` (Python `",".join("ab")`).
+                if elem == Elem::Char {
+                    let strs = self.new_value(Ty::List(Elem::Ptr));
+                    self.emit(Inst::Call {
+                        dest: Some(strs),
+                        func: "zap_list_new".to_string(),
+                        args: vec![],
+                    });
+                    self.iterate_list(lv, elem, |s, ev, _| {
+                        let (ev, _) = s.narrow_read_elem(ev, elem);
+                        let one = s.new_value(Ty::Ptr);
+                        s.emit(Inst::Call {
+                            dest: Some(one),
+                            func: "zap_char_to_str".to_string(),
+                            args: vec![ev],
+                        });
+                        s.emit(Inst::Call {
+                            dest: None,
+                            func: "zap_list_push_ptr".to_string(),
+                            args: vec![strs, one],
+                        });
+                        Ok(())
+                    })?;
+                    lv = strs;
+                }
                 let d = self.new_value(Ty::Ptr);
                 self.emit(Inst::Call {
                     dest: Some(d),
