@@ -14853,19 +14853,9 @@ impl Checker {
             // add order on iteration. The element must be `Hashable`.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "oset") {
                 let elem = self.chan_elem_from_expr(index);
-                // v1 supports `i64` and `str` elements; a float element (though
-                // `Hashable` under D-0139/#803) and struct elements are a
-                // documented follow-up, so reject a float element cleanly here
-                // rather than mis-tagging it as a pointer word at lowering.
-                if matches!(elem, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat) {
-                    self.error(
-                        ErrorCode::ZAP4024,
-                        "oset does not support a float element yet (use int64 or str); \
-                         this is a documented follow-up"
-                            .to_string(),
-                        span,
-                    );
-                }
+                // Any `Hashable` element (#2506): numbers, `str` / `bytes`,
+                // enums, structs, tuples and `Optional`s hash as `set` members
+                // do (a float is canonicalized and NaN-rejected, D-0138).
                 match args.len() {
                     0 => {}
                     1 if args[0].name.is_none() => {
@@ -20803,6 +20793,7 @@ impl Checker {
             if !assignable(&vt, elem)
                 && !s.exception_upcast(&vt, elem)
                 && !matches!(vt, Ty::Unknown)
+                && !s.coercible(&vt, elem)
             {
                 s.error(
                     ErrorCode::ZAP4024,

@@ -4125,12 +4125,15 @@ fn heap_orderable(elem: Elem) -> bool {
     )
 }
 
-/// The `OSET_ELEM_*` runtime tag for an oset element kind (#983): 0 = i64 word,
-/// 1 = pointer (str). v1 admits only these (floats are not `Hashable`; structs
-/// are a follow-up), enforced by [`FnLower::reject_nonprimitive_elem`].
+/// The `OSET_ELEM_*` runtime tag for an oset element kind (#983, #2506): 0 =
+/// i64 word, 1 = string pointer (hashed by content), 2 = struct / tuple /
+/// `Optional` (hashed through its `__hash__` / `__eq__` function pointers),
+/// 3 = float. It follows the element's dict/set key path ([`Elem::key_suffix`]).
 fn oset_elem_tag(elem: Elem) -> i64 {
-    match elem {
-        Elem::I64 | Elem::Bool | Elem::Char | Elem::Enum(_) => 0,
+    match elem.key_suffix() {
+        "i64" => 0,
+        "fn" => 2,
+        "f64" => 3,
         _ => 1,
     }
 }
@@ -11367,9 +11370,11 @@ impl<'a> FnLower<'a> {
                 let expected = match rt {
                     Ty::Dict(kk, _) => kk.ty(),
                     Ty::Set(ek) => ek.ty(),
+                    // `None in o` for an `oset[Optional[T]]` (#2506).
+                    Ty::OSet(ek) => ek.ty(),
                     _ => {
                         return Err(err(
-                            "'in' with a `None` left operand requires a dict or set on \
+                            "'in' with a `None` left operand requires a dict, set or oset on \
                              the right",
                         ))
                     }
@@ -20213,11 +20218,20 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let ety = resolve_ty(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let elem = elem_kind(ety, &self.ctx.nested)?;
-        Self::reject_nonprimitive_elem(elem, "oset")?;
-        if matches!(elem, Elem::F64) {
+        // A struct / tuple / `Optional` / float element hashes like a `set`
+        // member (#2506); only an unhashable element is refused here.
+        // An interface element (`oset[Hashable]`, #2300) stays rejected:
+        // only the unordered `set` / `dict` carry the existential key path.
+        if self.iface_elem(elem).is_some() {
             return Err(err(
-                "oset does not support a float element yet (use int64 or str); \
-                 this is a documented follow-up",
+                "an oset of an interface element (e.g. Hashable) is not supported; \
+                 use set[Hashable] or a concrete element type",
+            ));
+        }
+        if matches!(elem, Elem::Nested(_) | Elem::Complex | Elem::Func(_)) {
+            return Err(err(
+                "an oset element must be hashable (a number, str, bytes, enum, \
+                 struct, tuple or Optional of those)",
             ));
         }
         let s = self.new_value(Ty::OSet(elem));
@@ -20230,18 +20244,8 @@ impl<'a> FnLower<'a> {
         match args.len() {
             0 => {}
             1 if args[0].name.is_none() => {
-                let suffix = elem.val_suffix();
                 self.iterate(&args[0].value, |st, v, t| {
-                    if value_elem_kind(t, &st.ctx.nested)? != elem {
-                        return Err(err("oset elements must all have the same representation"));
-                    }
-                    let v = st.coerce(v, t, elem.ty());
-                    st.emit(Inst::Call {
-                        dest: None,
-                        func: format!("zap_oset_add_{suffix}"),
-                        args: vec![s, v],
-                    });
-                    Ok(())
+                    st.oset_member_call(s, v, t, elem, true).map(|_| ())
                 })?;
             }
             _ => {
@@ -20264,50 +20268,17 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let suffix = elem.val_suffix();
         match name {
-            "add" => {
+            "add" | "contains" => {
                 if args.len() != 1 {
-                    return Err(err("add() takes exactly one argument"));
+                    return Err(err(format!("{name}() takes exactly one argument")));
                 }
-                let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem
-                    && !self.exc_elem_compatible(vt, elem)
-                {
-                    return Err(err("add() value has the wrong element type"));
+                // A bare `None` member lowers as the element's `Optional` none.
+                let (v, vt) = self.expr_probe_key(&args[0].value, elem)?;
+                if name == "add" {
+                    self.oset_member_call(recv, v, vt, elem, true)?;
+                    return Ok((self.iconst(NONE_TY, 0), NONE_TY));
                 }
-                let v = self.coerce(v, vt, elem.ty());
-                self.emit(Inst::Call {
-                    dest: None,
-                    func: format!("zap_oset_add_{suffix}"),
-                    args: vec![recv, v],
-                });
-                Ok((self.iconst(NONE_TY, 0), NONE_TY))
-            }
-            "contains" => {
-                if args.len() != 1 {
-                    return Err(err("contains() takes exactly one argument"));
-                }
-                let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem
-                    && !self.exc_elem_compatible(vt, elem)
-                {
-                    return Err(err("contains() value has the wrong element type"));
-                }
-                let v = self.coerce(v, vt, elem.ty());
-                let r = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(r),
-                    func: format!("zap_oset_contains_{suffix}"),
-                    args: vec![recv, v],
-                });
-                // The runtime returns 1/0 as i64; normalize to a bool.
-                let zero = self.iconst(Ty::I64, 0);
-                let b = self.new_value(Ty::I1);
-                self.emit(Inst::ICmp {
-                    dest: b,
-                    pred: CmpPred::Ne,
-                    lhs: r,
-                    rhs: zero,
-                });
+                let b = self.oset_contains(recv, v, vt, elem)?;
                 Ok((b, Ty::I1))
             }
             "get" => {
@@ -20330,18 +20301,67 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// Reject a non-primitive (struct/tuple/nested/complex) element for the v1
-    /// `deque`/`oset` collections (#983): like `heap`, only the primitive element
-    /// kinds (integers/bool/char, `str`, and — for a value sequence — `f64`) are
-    /// supported for now; aggregate elements are a documented follow-up.
-    fn reject_nonprimitive_elem(elem: Elem, what: &str) -> Result<(), LowerError> {
-        match elem {
-            Elem::Struct(_) | Elem::Nested(_) | Elem::Complex => Err(err(format!(
-                "a {what} of a struct/tuple/complex element is not supported yet \
-                 (only integers, str, and — for deque — float64); this is a follow-up"
-            ))),
-            _ => Ok(()),
+    /// `zap_oset_add_*` (`add`) or `zap_oset_contains_*` (a membership probe) for
+    /// a member `v : vt` of an oset of `elem` (#983, #2506). The member is
+    /// lifted into an `Optional` element (#2486) and coerced like a `set`
+    /// member; an added struct / tuple member is stored as a heap copy
+    /// ([`Self::coerce_key_member`], #2508). A struct element passes its
+    /// `__hash__` / `__eq__` function pointers, and a float or struct probe may
+    /// raise, so those go through the unwind edge ([`Self::key_rt_call`]).
+    /// Returns the raw `i64` result word of a probe.
+    fn oset_member_call(
+        &mut self,
+        recv: Value,
+        v: Value,
+        vt: Ty,
+        elem: Elem,
+        add: bool,
+    ) -> Result<Option<Value>, LowerError> {
+        let (v, vt) = self.lift_optional_member(v, vt, elem);
+        if !self.key_member_ok(vt, elem, elem_kind(vt, &self.ctx.nested)?) {
+            return Err(err(if add {
+                "add() value has the wrong element type"
+            } else {
+                "contains() value has the wrong element type"
+            }));
         }
+        let v = if add {
+            self.coerce_key_member(v, vt, elem)
+        } else {
+            self.coerce_probe_key(v, vt, elem)
+        };
+        let suffix = match elem.key_suffix() {
+            "str" => "ptr",
+            other => other,
+        };
+        let mut args = vec![recv, v];
+        args.extend_from_slice(&self.key_fn_args(elem)?);
+        let op = if add { "add" } else { "contains" };
+        let dest = (!add).then(|| self.new_value(Ty::I64));
+        self.key_rt_call(dest, format!("zap_oset_{op}_{suffix}"), args, elem);
+        Ok(dest)
+    }
+
+    /// `x in o` / `o.contains(x)` for an oset (#983, #2506), as a bool.
+    pub(super) fn oset_contains(
+        &mut self,
+        recv: Value,
+        v: Value,
+        vt: Ty,
+        elem: Elem,
+    ) -> Result<Value, LowerError> {
+        let word = self
+            .oset_member_call(recv, v, vt, elem, false)?
+            .expect("a probe yields a word");
+        let zero = self.iconst(Ty::I64, 0);
+        let b = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: b,
+            pred: CmpPred::Ne,
+            lhs: word,
+            rhs: zero,
+        });
+        Ok(b)
     }
 
     /// Lower a tuple literal (D-0049): a by-value anonymous-struct aggregate. The

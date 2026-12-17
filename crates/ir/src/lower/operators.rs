@@ -1862,24 +1862,7 @@ impl<'a> FnLower<'a> {
         // Membership: `x in <oset>` (#983) -> `zap_oset_contains_*`, bool.
         if matches!(op, In) {
             if let Ty::OSet(elem) = rt {
-                if value_elem_kind(lt, &self.ctx.nested)? != elem {
-                    return Err(err("'in' element has the wrong type for this oset"));
-                }
-                let l = self.coerce(l, lt, elem.ty());
-                let word = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(word),
-                    func: format!("zap_oset_contains_{}", elem.val_suffix()),
-                    args: vec![r, l],
-                });
-                let zero = self.iconst(Ty::I64, 0);
-                let d = self.new_value(Ty::I1);
-                self.emit(Inst::ICmp {
-                    dest: d,
-                    pred: CmpPred::Ne,
-                    lhs: word,
-                    rhs: zero,
-                });
+                let d = self.oset_contains(r, l, lt, elem)?;
                 return Ok((d, Ty::I1));
             }
         }
