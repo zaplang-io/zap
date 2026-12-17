@@ -11372,10 +11372,19 @@ impl<'a> FnLower<'a> {
                     Ty::Set(ek) => ek.ty(),
                     // `None in o` for an `oset[Optional[T]]` (#2506).
                     Ty::OSet(ek) => ek.ty(),
+                    // `None in m` for a struct whose `__contains__` takes an
+                    // `Optional[K]` (#2507).
+                    Ty::Struct(sid)
+                        if self
+                            .dunder_param_ty(sid, "__contains__", 1)
+                            .is_some_and(|p| optional_layout(self.ctx, p).is_some()) =>
+                    {
+                        self.dunder_param_ty(sid, "__contains__", 1).unwrap()
+                    }
                     _ => {
                         return Err(err(
-                            "'in' with a `None` left operand requires a dict, set or oset on \
-                             the right",
+                            "'in' with a `None` left operand requires a dict, set or oset, or \
+                             a `__contains__` taking an Optional, on the right",
                         ))
                     }
                 };
@@ -22266,7 +22275,7 @@ impl<'a> FnLower<'a> {
             }
             Ty::Struct(sid) => {
                 // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
-                let (iv, it) = self.expr(index)?;
+                let (iv, it) = self.dunder_arg_expr(sid, "__getitem__", 1, index)?;
                 if it == Ty::Ptr
                     && self.ctx.ids.get("JsonValue") == Some(&sid)
                     && self.sigs.contains_key("__json_index_key")
@@ -22693,8 +22702,8 @@ impl<'a> FnLower<'a> {
                 }
                 // Indexed-assignment overloading (D-0047):
                 // `a[i] = v` -> `a.__setitem__(i, v)`.
-                let (iv, it) = self.expr(index)?;
-                let (v, vt) = self.expr(value)?;
+                let (iv, it) = self.dunder_arg_expr(sid, "__setitem__", 1, index)?;
+                let (v, vt) = self.dunder_arg_expr(sid, "__setitem__", 2, value)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (v, vt)])?;
                 Ok(())
             }
@@ -22905,7 +22914,7 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
-                let (iv, it) = self.expr(index)?;
+                let (iv, it) = self.dunder_arg_expr(sid, "__getitem__", 1, index)?;
                 let (cur, ty) = self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])?;
                 let (rhs, rt) = self.expr(value)?;
                 let (res, rty) = self.aug_combine(op, cur, ty, rhs, rt)?;
@@ -23146,7 +23155,7 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             Ty::Struct(sid) => {
-                let (iv, it) = self.expr(index)?;
+                let (iv, it) = self.dunder_arg_expr(sid, "__setitem__", 1, index)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (v, vt)])?;
                 Ok(())
             }
@@ -23203,7 +23212,7 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
-                let (key, key_ty) = self.expr(index)?;
+                let (key, key_ty) = self.dunder_arg_expr(sid, "__delitem__", 1, index)?;
                 self.call_dunder(sid, "__delitem__", vec![(bv, bty), (key, key_ty)])?;
                 Ok(())
             }

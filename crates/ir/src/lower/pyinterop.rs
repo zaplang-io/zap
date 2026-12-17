@@ -215,6 +215,38 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// The declared type of parameter `pos` (0 is `self`) of struct `sid`'s
+    /// operator dunder `dunder`, when it has one (#2507).
+    pub(super) fn dunder_param_ty(&self, sid: u32, dunder: &str, pos: usize) -> Option<Ty> {
+        let tyname = self.ctx.names.get(sid as usize)?;
+        let (ptys, _) = self.sigs.get(&format!("{tyname}__{dunder}"))?;
+        ptys.get(pos).copied()
+    }
+
+    /// Lower an operand `e` the index / membership rewrite passes to parameter
+    /// `pos` of `sid`'s dunder (`m[k]` -> `__getitem__(k)`, `m[k] = v`,
+    /// `del m[k]`, `k in m`) (#2507). The operand is lowered before the call,
+    /// so a bare `None` has no type of its own: against an `Optional[K]`
+    /// parameter it lowers as that type's `None` (the type-contextual `None`
+    /// of `lower_none_expr`, as `d[None]` does for a built-in dict). Any other
+    /// operand lowers as is; `call_dunder_sym` lifts a bare `K` (#2496).
+    pub(super) fn dunder_arg_expr(
+        &mut self,
+        sid: u32,
+        dunder: &str,
+        pos: usize,
+        e: &Expr,
+    ) -> Result<(Value, Ty), LowerError> {
+        if matches!(e, Expr::None(_)) {
+            if let Some(pty) = self.dunder_param_ty(sid, dunder, pos) {
+                if super::optional_layout(self.ctx, pty).is_some() {
+                    return self.expr_collection_context(e, pty);
+                }
+            }
+        }
+        self.expr(e)
+    }
+
     pub(super) fn call_dunder(
         &mut self,
         sid: u32,
