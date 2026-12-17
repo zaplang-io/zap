@@ -728,6 +728,14 @@ string has no character index, so finding `idx` scans the bytes before
 it (eight at a time); the rest of each call touches only the decoded
 document.
 
+`json.load` also reads `io.StringIO` and `io.BytesIO`, and `json.dump`
+writes to `io.StringIO`, at the buffer's current position, as in Python.
+`json.dump` to an `io.BytesIO` is a compile-time error (ZAP4024) where
+Python raises `TypeError`; write `bytes(json.dumps(v))` to it instead.
+A dump encodes the whole document before writing, so a value that cannot
+be encoded leaves the stream unchanged; Python may have written a prefix.
+See the [in-memory stream decision](../decisions/stdlib/2509-json-in-memory-streams.md).
+
 String input rejects an initial BOM. Bytes and bytearray input accept an
 optional UTF-8 BOM. UTF-16 and UTF-32 data require explicit conversion
 before passing it to JSON. See the

@@ -99,6 +99,10 @@ fn lower(
             Ty::Struct(sid) if lowerer.ctx.ids.get("LineReader") == Some(&sid) => {
                 "__json_load_lines"
             }
+            // #2509: the in-memory streams are prelude structs, told apart by
+            // their struct id like File.
+            Ty::Struct(sid) if lowerer.ctx.ids.get("StringIO") == Some(&sid) => "__json_load_sio",
+            Ty::Struct(sid) if lowerer.ctx.ids.get("BytesIO") == Some(&sid) => "__json_load_bio",
             _ => return Err(err("invalid json.load stream")),
         };
         let ret = lowerer.sigs[func].1;
@@ -118,6 +122,7 @@ fn lower(
             Ty::Struct(sid) if lowerer.ctx.ids.get("File") == Some(&sid) => "__json_write_file",
             Ty::Struct(sid) if lowerer.ctx.ids.get("TempFile") == Some(&sid) => "__json_write_temp",
             Ty::Struct(sid) if lowerer.ctx.ids.get("Writer") == Some(&sid) => "__json_write_buffer",
+            Ty::Struct(sid) if lowerer.ctx.ids.get("StringIO") == Some(&sid) => "__json_write_sio",
             _ => return Err(err("invalid json.dump stream")),
         };
         let (text, _) = lower_dump(lowerer, value, &args[2..])?;

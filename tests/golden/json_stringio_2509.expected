@@ -1,0 +1,48 @@
+dump={"a":null,"b":[1,2],"c":"é"}
+tell=28
+load={"a":null,"b":[1,2],"c":"é"}
+tell after load=28
+at end: Expecting value pos=0
+{
+  "a": 1.5,
+  "z": {
+    "y": [
+      true,
+      false
+    ]
+  },
+  "\u00e9": "\ud83d\ude00"
+}
+pretty tell=97
+pretty load={"a":1.5,"z":{"y":[true,false]},"é":"😀"}
+'[\n\t1,\n\t[\n\t\t2,\n\t\t[]\n\t],\n\t{}\n]'
+prefixed=head:[1,"x"]
+middle=0173456789 tell=3
+'[\r\n 1,\r\n 2\r\n]'
+crlf load=[1,2]
+dom dump={"k":[1,2.5,"s",null,true]}
+dom equal=True
+skipped='garbage '
+partial=[3,4]
+partial tell=14
+decimal=[1.10,2]
+bytes decimal=1.250
+bytes={"a":[1,"é"]}
+bytes tell=16
+bom=["bom"]
+bskipped=b'xx'
+bpartial={"n":5}
+later bom=7
+encoded={"q":"é"}
+str bom: Unexpected UTF-8 BOM (decode using utf-8-sig) pos=0
+text: Illegal trailing comma before end of array pos=2 doc='[1,]'
+bytes: Expecting ':' delimiter pos=5
+empty str: Expecting value pos=0
+empty bytes: Expecting value pos=0
+decode error is a ValueError
+utf8: 'utf-8' codec can't decode byte 0xff in position 1: invalid start byte
+parse_float rejected
+load closed StringIO: ValueError
+dump closed StringIO: ValueError
+load closed BytesIO: ValueError
+nan rejected, buffer=keep tell=0

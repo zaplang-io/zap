@@ -3680,6 +3680,15 @@ def __json_load_lines(LineReader fp, str parse_float) -> JsonValue:
 def __json_load_reader(io.Reader fp, str parse_float) -> JsonValue:
     return json.loads(io.readall(fp), parse_float=parse_float)
 
+# In-memory streams (#2509). Both read from the current position to the end,
+# like CPython: a StringIO decodes its text (an initial BOM is rejected, as for
+# a str), a BytesIO its bytes (UTF-8 with an optional BOM, as for bytes).
+def __json_load_sio(StringIO fp, str parse_float) -> JsonValue:
+    return json.loads(fp.read(), parse_float=parse_float)
+
+def __json_load_bio(BytesIO fp, str parse_float) -> JsonValue:
+    return json.loads(fp.read(), parse_float=parse_float)
+
 def __json_write_file(File fp, str text):
     fp.write(text)
 
@@ -3687,6 +3696,9 @@ def __json_write_temp(TempFile fp, str text):
     fp.write(text)
 
 def __json_write_buffer(Writer fp, str text):
+    fp.write(text)
+
+def __json_write_sio(StringIO fp, str text):
     fp.write(text)
 
 # Enter a container; False means it is already open on the path and the
