@@ -17836,6 +17836,21 @@ impl<'a> FnLower<'a> {
             });
             return Ok((self.iconst(NONE_TY, 0), NONE_TY));
         }
+        match name {
+            "update" => return self.lower_dict_update(recv, kk, vk, args),
+            "pop" => return self.lower_dict_pop(recv, kk, vk, args),
+            "popitem" => return self.lower_dict_popitem(recv, kk, vk, args),
+            "setdefault" => return self.lower_dict_setdefault(recv, kk, vk, args),
+            "clear" if args.is_empty() => {
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_dict_clear".to_string(),
+                    args: vec![recv],
+                });
+                return Ok((self.iconst(NONE_TY, 0), NONE_TY));
+            }
+            _ => {}
+        }
         if !args.is_empty() {
             return Err(err(format!("dict.{name}() takes no arguments")));
         }
@@ -17874,9 +17889,254 @@ impl<'a> FnLower<'a> {
                  (ticket #281)",
             )),
             other => Err(err(format!(
-                "dict has no method '{other}' (supported: keys, values, items, copy, get, reserve)"
+                "dict has no method '{other}' (supported: keys, values, items, copy, get, \
+                 reserve, update, pop, popitem, setdefault, clear)"
             ))),
         }
+    }
+
+    /// `d.update([other], **kw)` (#2505): `other` is a dict or an iterable of
+    /// `(key, value)` pairs, merged in place exactly as `d |= other` (#2494,
+    /// [`Self::dict_merge_from`]); a dict display operand is built against
+    /// `d`'s key/value kinds. Keyword arguments set `str` keys (sema admits
+    /// them only for a `str`-keyed dict), after `other`, as in CPython.
+    fn lower_dict_update(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        vk: Elem,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        let dty = Ty::Dict(kk, vk);
+        for a in args.iter().filter(|a| a.name.is_none()) {
+            // An empty display adds nothing and has no element type to lower.
+            if matches!(&a.value, Expr::List(items, _) | Expr::Set(items, _) if items.is_empty()) {
+                continue;
+            }
+            let (src, st) = match a.value {
+                Expr::Dict(..) => self.expr_collection_context(&a.value, dty)?,
+                _ => self.expr(&a.value)?,
+            };
+            self.dict_merge_from(recv, kk, vk, src, st)?;
+        }
+        for a in args.iter().filter(|a| a.name.is_some()) {
+            let key = self.strconst(a.name.as_deref().unwrap_or_default());
+            let key = self.coerce_key_member(key, Ty::Ptr, kk);
+            let v = self.expr_coerced(&a.value, vk.ty(), zapc_diag::ErrorCode::ZAP4001)?;
+            let v = self.box_elem_for_store(v, vk.ty());
+            let mut cargs = vec![recv, key, v];
+            cargs.extend_from_slice(&self.key_fn_args(kk)?);
+            self.key_rt_call(
+                None,
+                format!("zap_dict_set_{}_{}", kk.key_suffix(), vk.val_suffix()),
+                cargs,
+                kk,
+            );
+        }
+        Ok((self.iconst(NONE_TY, 0), NONE_TY))
+    }
+
+    /// The probe key of a dict method's first argument and the full argument
+    /// list of the `zap_dict_{contains,get,index,del}_*` entry points (#2505):
+    /// `[d, key, struct-key fns...]`. The key lowers as `d[k]` probes it,
+    /// including the bare-`K` / `None` lift of an `Optional[K]` key (#2496).
+    fn dict_probe_args(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        key: &Expr,
+    ) -> Result<Vec<Value>, LowerError> {
+        let (kv, kt) = self.expr_probe_key(key, kk)?;
+        let key = self.coerce_probe_key(kv, kt, kk);
+        let mut a = vec![recv, key];
+        a.extend_from_slice(&self.key_fn_args(kk)?);
+        Ok(a)
+    }
+
+    /// `present = zap_dict_contains_*(probe) != 0` (#2505).
+    fn dict_present(&mut self, kk: Elem, probe: Vec<Value>) -> Value {
+        let word = self.new_value(Ty::I64);
+        self.key_rt_call(
+            Some(word),
+            format!("zap_dict_contains_{}", kk.key_suffix()),
+            probe,
+            kk,
+        );
+        let zero = self.iconst(Ty::I64, 0);
+        let present = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: present,
+            pred: CmpPred::Ne,
+            lhs: word,
+            rhs: zero,
+        });
+        present
+    }
+
+    /// `d.pop(key)` / `d.pop(key, default)` (#2505): remove `key` and return
+    /// its value. Without a default an absent key raises the catchable
+    /// `KeyError` of `d[k]` (#2174, the same `zap_dict_index_*` read); with a
+    /// default, presence is the `#299` membership probe, so a stored `0` /
+    /// null value is still returned and removed.
+    fn lower_dict_pop(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        vk: Elem,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(err("dict.pop() takes a key and an optional default"));
+        }
+        let probe = self.dict_probe_args(recv, kk, &args[0].value)?;
+        let vty = self.elem_ty(vk);
+        let index_fn = format!("zap_dict_index_{}_{}", kk.key_suffix(), vk.val_suffix());
+        let del_fn = format!("zap_dict_del_{}", kk.key_suffix());
+        let Some(default) = args.get(1) else {
+            let out = self.new_value(vty);
+            self.throwing_call(Some(out), &index_fn, probe.clone());
+            self.key_rt_call(None, del_fn, probe, kk);
+            return Ok((out, vty));
+        };
+        let dv = self.expr_coerced(&default.value, vk.ty(), zapc_diag::ErrorCode::ZAP4001)?;
+        let present = self.dict_present(kk, probe.clone());
+        let slot = self.alloca(vty);
+        let hit = self.new_block();
+        let miss = self.new_block();
+        let join = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: present,
+            then_bb: hit,
+            else_bb: miss,
+        });
+        self.position(hit);
+        let raw = self.new_value(vty);
+        self.throwing_call(Some(raw), &index_fn, probe.clone());
+        self.store(slot, raw);
+        self.key_rt_call(None, del_fn, probe, kk);
+        self.set_term(Term::Br(join));
+        self.position(miss);
+        self.store(slot, dv);
+        self.set_term(Term::Br(join));
+        self.position(join);
+        Ok((self.load(slot, vty), vty))
+    }
+
+    /// `d.setdefault(key[, default])` (#2505): `d[key]` when present, else
+    /// insert `default` (`None` for the one-argument form, which sema admits
+    /// only for an `Optional` value type) and return it. `default` is
+    /// evaluated first, as CPython evaluates call arguments.
+    fn lower_dict_setdefault(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        vk: Elem,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(err("dict.setdefault() takes a key and an optional default"));
+        }
+        let (kv, kt) = self.expr_probe_key(&args[0].value, kk)?;
+        let (kv, kt) = self.lift_optional_member(kv, kt, kk);
+        let probe_key = self.coerce_probe_key(kv, kt, kk);
+        let kfns = self.key_fn_args(kk)?;
+        let vty = self.elem_ty(vk);
+        let none = Expr::None(expr_span(&args[0].value));
+        let dexpr = args.get(1).map(|a| &a.value).unwrap_or(&none);
+        let dv = match dexpr {
+            Expr::None(_) => self.expr_collection_context(dexpr, vk.ty())?.0,
+            _ => self.expr_coerced(dexpr, vk.ty(), zapc_diag::ErrorCode::ZAP4001)?,
+        };
+        let mut probe = vec![recv, probe_key];
+        probe.extend_from_slice(&kfns);
+        let present = self.dict_present(kk, probe.clone());
+        let slot = self.alloca(vty);
+        let hit = self.new_block();
+        let miss = self.new_block();
+        let join = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: present,
+            then_bb: hit,
+            else_bb: miss,
+        });
+        self.position(hit);
+        let raw = self.new_value(vty);
+        self.throwing_call(
+            Some(raw),
+            &format!("zap_dict_index_{}_{}", kk.key_suffix(), vk.val_suffix()),
+            probe,
+        );
+        self.store(slot, raw);
+        self.set_term(Term::Br(join));
+        self.position(miss);
+        let stored_key = self.coerce_key_member(kv, kt, kk);
+        let stored = self.box_elem_for_store(dv, vk.ty());
+        let mut cargs = vec![recv, stored_key, stored];
+        cargs.extend_from_slice(&kfns);
+        self.key_rt_call(
+            None,
+            format!("zap_dict_set_{}_{}", kk.key_suffix(), vk.val_suffix()),
+            cargs,
+            kk,
+        );
+        self.store(slot, stored);
+        self.set_term(Term::Br(join));
+        self.position(join);
+        Ok((self.load(slot, vty), vty))
+    }
+
+    /// `d.popitem() -> (K, V)` (#2505): remove and return some entry, raising
+    /// a catchable `KeyError` on an empty dict. Which entry is unspecified
+    /// (the dict keeps no insertion order, #1066). The runtime finds a live
+    /// slot; the typed slot accessors read its key and value words (as
+    /// `items()` reads them, #625) before the slot is tombstoned.
+    fn lower_dict_popitem(
+        &mut self,
+        recv: Value,
+        kk: Elem,
+        vk: Elem,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        if !args.is_empty() {
+            return Err(err("dict.popitem() takes no arguments"));
+        }
+        let j = self.new_value(Ty::I64);
+        self.throwing_call(Some(j), "zap_dict_popitem_slot", vec![recv]);
+        let key = self.new_value(self.elem_ty(kk));
+        self.emit(Inst::Call {
+            dest: Some(key),
+            func: format!("zap_dict_slot_key_{}", kk.val_suffix()),
+            args: vec![recv, j],
+        });
+        let val = self.new_value(self.elem_ty(vk));
+        self.emit(Inst::Call {
+            dest: Some(val),
+            func: format!("zap_dict_slot_val_{}", vk.val_suffix()),
+            args: vec![recv, j],
+        });
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_dict_remove_slot".to_string(),
+            args: vec![recv, j],
+        });
+        let (key, kty) = self.narrow_read_elem(key, kk);
+        let (val, vty) = self.narrow_read_elem(val, vk);
+        let sid = self.ctx.tuples.borrow_mut().intern(vec![kty, vty]);
+        let tup = self.new_value(Ty::Struct(sid));
+        self.emit(Inst::StructNew { dest: tup, sid });
+        self.emit(Inst::FieldSet {
+            base: tup,
+            sid,
+            idx: 0,
+            val: key,
+        });
+        self.emit(Inst::FieldSet {
+            base: tup,
+            sid,
+            idx: 1,
+            val,
+        });
+        Ok((tup, Ty::Struct(sid)))
     }
 
     /// Lower `d.get(key) -> Optional[V]` (ticket #281): a safe, non-aborting read

@@ -899,7 +899,13 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   decisions/lang/2494-dict-merge-operators.md): `a | b` needs two dicts with
   the same key and value types (ZAP4014 otherwise, where Python accepts any
   mapping), and `a |= b` takes a dict or an iterable of `(key, value)` pairs.
-  `dict.update()` does not exist yet (#2505); `|=` is the in-place merge.
+- `dict` has `update`, `pop`, `popitem`, `setdefault` and `clear` (#2505,
+  decisions/lang/2505-dict-mutation-methods.md). `popitem()` removes **some**
+  entry, not the most recently inserted one: a Zap dict keeps no insertion
+  order (#1066). `update(key=value)` needs a `str`-keyed dict, and
+  `setdefault(key)` with no default needs an `Optional` value type (it
+  inserts `None`); both are compile errors otherwise, where Python accepts
+  them at run time. `dict.fromkeys` does not exist.
 - A dict display may mix `None` and bare keys where `dict[Optional[K], V]` is
   expected (`{None: 1, 2: 3}`, #2496), and a bare key probes it (`2 in d`,
   `d[2]`, `d.get(2)`, `del d[2]`).

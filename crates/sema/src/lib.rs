@@ -1033,6 +1033,10 @@ impl AnalysisFacts {
 /// with a user type.
 const GENEXPR_ITER_TYPE: &str = "$genexpr";
 
+/// The methods of the built-in `dict`, for the "has no method" diagnostic.
+const DICT_METHODS: &str =
+    "keys, values, items, copy, get, reserve, update, pop, popitem, setdefault, clear";
+
 const BUILTINS: &[&str] = &[
     "print",
     "input",
@@ -20915,6 +20919,194 @@ impl Checker {
         }
     }
 
+    /// The Python mutation methods of `dict` (#2505): `update`, `pop`,
+    /// `popitem`, `setdefault` and `clear`, typed as in CPython. Arguments are
+    /// positional-only (CPython: "takes no keyword arguments"), except that
+    /// `update(k=v, ...)` sets string keys, as `dict.update(**kwargs)` does,
+    /// when the dict is keyed by `str`. A key goes through the probe coercion
+    /// of `d[k]` / `d.get(k)`, including the bare-`K` lift of an
+    /// `Optional[K]` key (#2496).
+    fn check_dict_mutator(&mut self, name: &str, args: &[Arg], k: &Ty, v: &Ty, span: Span) -> Ty {
+        let result = match name {
+            "pop" | "setdefault" => v.clone(),
+            "popitem" => Ty::Tuple(vec![k.clone(), v.clone()]),
+            _ => Ty::Unit,
+        };
+        let (named, positional): (Vec<&Arg>, Vec<&Arg>) =
+            args.iter().partition(|a| a.name.is_some());
+        if !named.is_empty() {
+            let str_keys = matches!(k, Ty::Str | Ty::Unknown);
+            if name == "update" && str_keys {
+                for a in &named {
+                    let at = self.infer(&a.value);
+                    if !matches!(at, Ty::Unknown) && !assignable(&at, v) && !self.coercible(&at, v)
+                    {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "dict.update() keyword `{}` has type {}, but this dict \
+                                 has values of type {}",
+                                a.name.as_deref().unwrap_or_default(),
+                                at.display(),
+                                v.display()
+                            ),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            } else {
+                let a = named[0];
+                let why = if name == "update" {
+                    format!(
+                        "`update(key=value)` sets `str` keys, and this dict is keyed by {}",
+                        k.display()
+                    )
+                } else {
+                    "its arguments are positional-only".to_string()
+                };
+                self.error(
+                    ErrorCode::ZAP4023,
+                    format!(
+                        "dict.{name}() takes no keyword arguments ({why}); unknown keyword `{}`",
+                        a.name.as_deref().unwrap_or_default()
+                    ),
+                    expr_span(&a.value),
+                );
+                for a in &named {
+                    self.infer(&a.value);
+                }
+            }
+        }
+        let (lo, hi, sig) = match name {
+            "update" => (0, 1, "update([other])"),
+            "pop" => (1, 2, "pop(key[, default])"),
+            "setdefault" => (1, 2, "setdefault(key[, default])"),
+            _ => (
+                0,
+                0,
+                if name == "popitem" {
+                    "popitem()"
+                } else {
+                    "clear()"
+                },
+            ),
+        };
+        if positional.len() < lo || positional.len() > hi {
+            let want = match (lo, hi) {
+                (0, 0) => "no arguments".to_string(),
+                (a, b) if a == b => format!("{a} argument{}", if a == 1 { "" } else { "s" }),
+                (a, b) => format!("{a} to {b} arguments"),
+            };
+            self.error(
+                ErrorCode::ZAP4025,
+                format!("dict.{sig} takes {want}, got {}", positional.len()),
+                span,
+            );
+            for a in &positional {
+                self.infer(&a.value);
+            }
+            return result;
+        }
+        match name {
+            "update" => {
+                if let Some(a) = positional.first() {
+                    let at = self.infer(&a.value);
+                    if !self.dict_update_operand_ok(k, v, &at) {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "dict.update() needs a dict or an iterable of ({}, {}) \
+                                 pairs whose types store as this dict's, found {}",
+                                k.display(),
+                                v.display(),
+                                at.display()
+                            ),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+            "pop" | "setdefault" => {
+                let kt = self.infer(&positional[0].value);
+                if !matches!(kt, Ty::Unknown) && !self.coercible_probe_key(&kt, k) {
+                    self.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "dict.{name}() key has type {}, but this dict is keyed by {}",
+                            kt.display(),
+                            k.display()
+                        ),
+                        expr_span(&positional[0].value),
+                    );
+                }
+                match positional.get(1) {
+                    Some(d) => {
+                        let dt = self.infer(&d.value);
+                        if !matches!(dt, Ty::Unknown)
+                            && !assignable(&dt, v)
+                            && !self.coercible(&dt, v)
+                        {
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!(
+                                    "dict.{name}() default has type {}, but this dict has \
+                                     values of type {}",
+                                    dt.display(),
+                                    v.display()
+                                ),
+                                expr_span(&d.value),
+                            );
+                        }
+                    }
+                    // CPython's `setdefault(key)` inserts `None`, so the one-
+                    // argument form needs an `Optional` value type.
+                    None if name == "setdefault"
+                        && !Self::is_optional_ty(v)
+                        && !matches!(v, Ty::Unknown) =>
+                    {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            format!(
+                                "dict.setdefault(key) inserts None, but this dict has values \
+                                 of type {}; pass a default: setdefault(key, default)",
+                                v.display()
+                            ),
+                            span,
+                        );
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    /// Can `d.update(other)` store `other`'s entries in a `dict[k, v]`? The
+    /// same rule as `d |= other` (#2494): a dict whose key and value types
+    /// store as `k` / `v`, or an iterable of such `(key, value)` pairs.
+    fn dict_update_operand_ok(&mut self, k: &Ty, v: &Ty, at: &Ty) -> bool {
+        let d = Ty::Dict(Box::new(k.clone()), Box::new(v.clone()));
+        match at {
+            Ty::Unknown => true,
+            Ty::Dict(..) => {
+                self.coercible(at, &d) && self.elem_reinterpret_container(at, &d).is_none()
+            }
+            _ => match self.iterable_elem(at) {
+                // An empty display (`d.update([])`) has no element type yet.
+                Some(Ty::Unknown) => true,
+                Some(Ty::Tuple(kv)) => {
+                    kv.len() == 2
+                        && self.coercible_key(&kv[0], k)
+                        && self.coercible(&kv[1], v)
+                        && self.elem_reinterpret(&kv[0], k).is_none()
+                        && self.elem_reinterpret(&kv[1], v).is_none()
+                }
+                _ => false,
+            },
+        }
+    }
+
     fn check_dict_method(&mut self, name: &str, args: &[Arg], k: &Ty, v: &Ty, span: Span) -> Ty {
         // `reserve(n)` (#1083): pre-size the table so the next ~n inserts do not
         // regrow. A single positional integer argument (Rust-style — one obvious
@@ -21025,6 +21217,9 @@ impl Checker {
             // the payload — so `Optional[int64] x = counts.get(k)` stays accepted.
             return Ty::Optional(Box::new(default_type(v.clone())));
         }
+        if matches!(name, "update" | "pop" | "popitem" | "setdefault" | "clear") {
+            return self.check_dict_mutator(name, args, k, v, span);
+        }
         let ret = match name {
             "keys" => Ty::List(Box::new(k.clone())),
             "values" => Ty::List(Box::new(v.clone())),
@@ -21035,7 +21230,7 @@ impl Checker {
                     ErrorCode::ZAP4080,
                     format!(
                         "dict has no method '{other}' \
-                         (supported: keys, values, items, copy, get, reserve)"
+                         (supported: {DICT_METHODS})"
                     ),
                     span,
                 );
