@@ -125,6 +125,95 @@ impl IoHandleKind {
     }
 }
 
+/// The distinct kinds of opaque native handle owned by the `zlib`, `gzip`,
+/// `threading` and `http` modules (#2483), modelled on [`NetHandleKind`] (#1977)
+/// and [`TlsHandleKind`] (#2013). Each was typed `bytes`, so a forged `bytes`
+/// value (or one module's handle passed to another) type-checked and reached C
+/// code that casts it to the module's own struct (`z_stream`, the gzip codec, the
+/// thread record, the HTTP response / request / streaming writer). The
+/// subprocess and HTTP connection-pool handles were a bare `int64` (a non-GC
+/// `malloc` address), so `Popen(_h=12345)` or arithmetic on the handle forged
+/// one. Each kind is now a distinct opaque type: passing `bytes` / `int64` or
+/// another kind is a compile error, and a handle cannot be indexed, sliced,
+/// printed, measured, concatenated or used in arithmetic. Sema-only: the
+/// lowering facets still emit the same IR word — the one GC pointer word
+/// (`Ty::Bytes`) for the GC-managed kinds, an `I64` for
+/// [`NativeHandleKind::is_int_word`] kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeHandleKind {
+    /// The deflate stream inside the prelude `zlib.Compress` (`zlib.compressobj`).
+    /// Spelled `zlib.CompressHandle`.
+    ZlibCompress,
+    /// The inflate stream inside the prelude `zlib.Decompress`
+    /// (`zlib.decompressobj`). Spelled `zlib.DecompressHandle`.
+    ZlibDecompress,
+    /// The streaming codec inside the prelude `GzipFile`. Spelled `gzip.Codec`.
+    GzipCodec,
+    /// The OS-thread record inside the prelude `threading.Thread`. Spelled
+    /// `threading.ThreadHandle`.
+    Thread,
+    /// An HTTP client response (`http.get` / `post` / `request` / `stream` /
+    /// `request_from`, `http.Client` methods). Spelled `http.Response`.
+    HttpResponse,
+    /// An HTTP server request (`http.read_request` / `read_request_stream`).
+    /// Spelled `http.Request`.
+    HttpRequest,
+    /// An incremental server response writer (`http.begin_response`). Spelled
+    /// `http.ResponseWriter`.
+    HttpWriter,
+    /// The keep-alive connection pool inside the prelude `http.Client` (a non-GC
+    /// `malloc` address, an `I64` at the IR level). Spelled `http.Pool`.
+    HttpPool,
+    /// The child-process record inside the prelude `process.Popen` (a non-GC
+    /// `malloc` address, an `I64` at the IR level). Spelled
+    /// `process.PopenHandle`.
+    Popen,
+}
+
+impl NativeHandleKind {
+    /// Every kind, in declaration order (for exhaustive tests).
+    pub const ALL: [NativeHandleKind; 9] = [
+        NativeHandleKind::ZlibCompress,
+        NativeHandleKind::ZlibDecompress,
+        NativeHandleKind::GzipCodec,
+        NativeHandleKind::Thread,
+        NativeHandleKind::HttpResponse,
+        NativeHandleKind::HttpRequest,
+        NativeHandleKind::HttpWriter,
+        NativeHandleKind::HttpPool,
+        NativeHandleKind::Popen,
+    ];
+
+    /// Whether the handle is a non-GC `malloc` address carried as an `int64`
+    /// word at the IR level (`http.Pool`, `process.PopenHandle`) rather than a
+    /// GC pointer word (`Ty::Bytes`).
+    pub fn is_int_word(self) -> bool {
+        matches!(self, NativeHandleKind::HttpPool | NativeHandleKind::Popen)
+    }
+
+    /// The source spelling (`zlib.CompressHandle`, `http.Response`, …).
+    pub fn spelling(self) -> &'static str {
+        match self {
+            NativeHandleKind::ZlibCompress => "zlib.CompressHandle",
+            NativeHandleKind::ZlibDecompress => "zlib.DecompressHandle",
+            NativeHandleKind::GzipCodec => "gzip.Codec",
+            NativeHandleKind::Thread => "threading.ThreadHandle",
+            NativeHandleKind::HttpResponse => "http.Response",
+            NativeHandleKind::HttpRequest => "http.Request",
+            NativeHandleKind::HttpWriter => "http.ResponseWriter",
+            NativeHandleKind::HttpPool => "http.Pool",
+            NativeHandleKind::Popen => "process.PopenHandle",
+        }
+    }
+
+    /// The kind a source spelling names, if any.
+    pub fn from_spelling(name: &str) -> Option<NativeHandleKind> {
+        NativeHandleKind::ALL
+            .into_iter()
+            .find(|k| k.spelling() == name)
+    }
+}
+
 /// The distinct kinds of opaque `tls` handle (#2013), modelled on
 /// [`NetHandleKind`] (#1977). TLS contexts, listeners and connections were all
 /// typed `bytes`, so a wrong object or argument reached the runtime unchecked
@@ -417,6 +506,12 @@ pub enum Ty {
     /// spellable as `io.Reader` / `io.FileHandle` / … and never bridges into
     /// monomorphization.
     IoHandle(IoHandleKind),
+    /// A GC-managed opaque native handle of the `zlib` / `gzip` / `threading` /
+    /// `http` modules (#2483): see [`NativeHandleKind`]. Like [`Ty::NetHandle`]
+    /// it is sema-only (one GC pointer word at the IR level), spellable as
+    /// `http.Response` / `zlib.CompressHandle` / … and never bridges into
+    /// monomorphization.
+    NativeHandle(NativeHandleKind),
     /// A **raw, non-GC C pointer** `cptr[T]` (C FFI, FFI-2 / #542,
     /// `docs/design/c-ffi.md` §4): the Zap spelling of a C `T*`. Unlike every Zap
     /// reference type (`str`, collections, structs, …) it is **not** a GC-managed
@@ -730,6 +825,7 @@ impl Ty {
             Ty::TlsHandle(TlsHandleKind::Object) => "tls.SSLObject".into(),
             Ty::TlsHandle(TlsHandleKind::MemBio) => "tls.MemBio".into(),
             Ty::IoHandle(kind) => kind.spelling().into(),
+            Ty::NativeHandle(kind) => kind.spelling().into(),
             // C FFI types (#542) print as their Zap source spellings.
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
             Ty::CStr => "cstr".into(),
@@ -916,6 +1012,8 @@ impl Ty {
             Ty::TlsHandle(_) => return None,
             // The opaque io handles (#1805) likewise never bridge.
             Ty::IoHandle(_) => return None,
+            // The opaque native handles (#2483) likewise never bridge.
+            Ty::NativeHandle(_) => return None,
             // C FFI types (#542) bridge back to their source annotations for
             // fidelity. A `cptr[T]` whose pointee cannot bridge fails closed like
             // any other composite element.
@@ -1252,6 +1350,11 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
     // An `io` handle (#1805) follows the same rule: only the same kind (admitted
     // by `from == to` above) or an erased `Unknown` slot; never `bytes`.
     if matches!(from, Ty::IoHandle(_)) || matches!(to, Ty::IoHandle(_)) {
+        return matches!(from, Ty::Unknown) || matches!(to, Ty::Unknown);
+    }
+    // A native module handle (#2483) follows the same rule: only the same kind
+    // (admitted by `from == to` above) or an erased `Unknown` slot; never `bytes`.
+    if matches!(from, Ty::NativeHandle(_)) || matches!(to, Ty::NativeHandle(_)) {
         return matches!(from, Ty::Unknown) || matches!(to, Ty::Unknown);
     }
     // Numeric arrays (#2291, RFC #2290). This is the ONLY place #2291 adds a new

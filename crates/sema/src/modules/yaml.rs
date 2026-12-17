@@ -39,6 +39,12 @@ fn expect_strbytes(checker: &mut Checker, func: &str, arg: &Arg) {
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The underscore-prefixed entry points are the `_to_json` transpiler behind the prelude `__yaml_loads` (#2483). Outside a
+    // compiler-internal (prelude-origin) body fall through to `None`, so the
+    // registry reports "module 'yaml' has no function '…'".
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     match method {
         // yaml.load(s: str|bytes) -> JsonValue (the shared dynamic DOM).
         "load" => {

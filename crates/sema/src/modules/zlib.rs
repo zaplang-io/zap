@@ -24,6 +24,7 @@ use zapc_syntax::span::Span;
 
 use super::{ModuleCheck, ModuleConst};
 use crate::{expr_span, Checker, Ty};
+use zapc_sema_types::NativeHandleKind;
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "zlib",
@@ -140,7 +141,37 @@ fn exact_arity(checker: &mut Checker, func: &str, args: &[Arg], n: usize, span: 
     true
 }
 
+/// The deflate / inflate stream handles behind the prelude `Compress` /
+/// `Decompress` objects (#2483): distinct opaque types, never `bytes`.
+const COMPRESS: Ty = Ty::NativeHandle(NativeHandleKind::ZlibCompress);
+const DECOMPRESS: Ty = Ty::NativeHandle(NativeHandleKind::ZlibDecompress);
+
+/// The first argument of an internal streaming helper must be the stream handle
+/// of the expected kind (#2483); a `bytes` value or the other kind is rejected.
+fn expect_handle(checker: &mut Checker, func: &str, arg: &Arg, expected: &Ty) {
+    let t = checker.infer(&arg.value);
+    if &t != expected && !matches!(t, Ty::Unknown) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!(
+                "zlib.{func}() expects a {}, found {}",
+                expected.display(),
+                t.display()
+            ),
+            expr_span(&arg.value),
+        );
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The `_compressobj_*` / `_decompressobj_*` streaming primitives drive the
+    // prelude `Compress` / `Decompress` objects over a raw `z_stream` handle
+    // (#2483). Outside a compiler-internal (prelude-origin) body fall through to
+    // `None`, so the registry reports "module 'zlib' has no function '…'", as if
+    // the primitive did not exist (the json / xml / uuid convention).
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     match method {
         // zlib.compress(data, level?, wbits?) -> bytes.
         "compress" => {
@@ -268,7 +299,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(Ty::Named("Decompress".to_string(), vec![]))
         }
         // --- internal streaming seam helpers (positional; prelude-only) --------
-        // Each takes the opaque handle (`bytes`) as the first argument.
+        // Each takes the opaque stream handle (`zlib.CompressHandle` /
+        // `zlib.DecompressHandle`, #2483) as the first argument.
         "_compressobj_new" => {
             if exact_arity(checker, method, args, 6, span) {
                 for a in &args[..5] {
@@ -276,42 +308,60 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 }
                 expect_data(checker, "zlib", method, &args[5]);
             }
-            Some(Ty::Bytes)
+            Some(COMPRESS)
         }
         "_decompressobj_new" => {
             if exact_arity(checker, method, args, 2, span) {
                 checker.infer(&args[0].value);
                 expect_data(checker, "zlib", method, &args[1]);
             }
-            Some(Ty::Bytes)
+            Some(DECOMPRESS)
         }
-        "_compressobj_compress" | "_decompressobj_flush" | "_compressobj_flush" => {
+        "_compressobj_compress" | "_compressobj_flush" | "_decompressobj_flush" => {
             if exact_arity(checker, method, args, 2, span) {
-                expect_data(checker, "zlib", method, &args[0]);
-                checker.infer(&args[1].value);
+                let h = if method.starts_with("_compressobj") {
+                    COMPRESS
+                } else {
+                    DECOMPRESS
+                };
+                expect_handle(checker, method, &args[0], &h);
+                if method == "_compressobj_compress" {
+                    expect_data(checker, "zlib", method, &args[1]);
+                } else {
+                    expect_int(checker, "zlib", method, "mode", &args[1]);
+                }
             }
             Some(Ty::Bytes)
         }
         "_decompressobj_decompress" => {
             if exact_arity(checker, method, args, 3, span) {
-                expect_data(checker, "zlib", method, &args[0]);
+                expect_handle(checker, method, &args[0], &DECOMPRESS);
                 expect_data(checker, "zlib", method, &args[1]);
-                checker.infer(&args[2].value);
+                expect_int(checker, "zlib", method, "max_length", &args[2]);
             }
             Some(Ty::Bytes)
         }
-        "_compressobj_copy"
-        | "_decompressobj_copy"
-        | "_decompressobj_unused_data"
-        | "_decompressobj_unconsumed_tail" => {
+        "_compressobj_copy" => {
             if exact_arity(checker, method, args, 1, span) {
-                expect_data(checker, "zlib", method, &args[0]);
+                expect_handle(checker, method, &args[0], &COMPRESS);
+            }
+            Some(COMPRESS)
+        }
+        "_decompressobj_copy" => {
+            if exact_arity(checker, method, args, 1, span) {
+                expect_handle(checker, method, &args[0], &DECOMPRESS);
+            }
+            Some(DECOMPRESS)
+        }
+        "_decompressobj_unused_data" | "_decompressobj_unconsumed_tail" => {
+            if exact_arity(checker, method, args, 1, span) {
+                expect_handle(checker, method, &args[0], &DECOMPRESS);
             }
             Some(Ty::Bytes)
         }
         "_decompressobj_eof" => {
             if exact_arity(checker, method, args, 1, span) {
-                expect_data(checker, "zlib", method, &args[0]);
+                expect_handle(checker, method, &args[0], &DECOMPRESS);
             }
             Some(Ty::Bool)
         }

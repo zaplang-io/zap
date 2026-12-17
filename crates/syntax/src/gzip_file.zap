@@ -31,7 +31,7 @@ struct __GzipFd:
             return False
 
 struct GzipFile:
-    bytes _codec
+    gzip.Codec _codec
     GzipStream _stream
     int64 _fd
     bool _writing
@@ -369,7 +369,7 @@ def __gzip_make(
     str filename,
     str mode,
     int64 fd,
-    bytes codec,
+    gzip.Codec codec,
     int64 origin,
 ) -> GzipFile:
     return GzipFile(

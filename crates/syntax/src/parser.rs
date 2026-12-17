@@ -730,7 +730,7 @@ struct Atomic[T]:
 # method bodies delegate to the `threading` module's flat runtime entry points.
 struct Thread:
     fn() _target
-    bytes _handle
+    threading.ThreadHandle _handle
     str name
 
     def start(self):
@@ -2038,7 +2038,7 @@ struct TemporaryDirectory:
 # surface mirrors CPython's zlib.Compress / zlib.Decompress. Built by the
 # __zlib_compressobj / __zlib_decompressobj factories.
 struct Compress:
-    bytes _h
+    zlib.CompressHandle _h
 
     # Compress `data`, returning whatever output is now available (possibly b\"\").
     def compress(self, bytes data) -> bytes:
@@ -2058,7 +2058,7 @@ struct Compress:
 # `unused_data` (bytes after the end of the stream), `unconsumed_tail` (input
 # left unconsumed under a `max_length` cap) and `eof` (the stream has ended).
 struct Decompress:
-    bytes _h
+    zlib.DecompressHandle _h
     bytes unused_data = b\"\"
     bytes unconsumed_tail = b\"\"
     bool eof = False
@@ -4822,7 +4822,7 @@ value struct Cookie:
 # internal, positional-only seam calls (like `json._lex_*`). Call `.close()` to
 # drain and free the pool.
 struct HttpClient:
-    int64 _pool
+    http.Pool _pool
     int64 _max_redirects
     bool _follow
     int64 _timeout
@@ -4833,7 +4833,7 @@ struct HttpClient:
     # A per-request `max_redirects` of 0 disables redirect following for that one
     # request (a per-request redirect policy); a positive value follows with that
     # cap; a negative value inherits the client's `follow` + `max_redirects`.
-    def _do(self, str method, str url, str body, dict[str, str] headers, list[(str, str)] header_pairs, int64 timeout, int64 max_redirects) -> bytes:
+    def _do(self, str method, str url, str body, dict[str, str] headers, list[(str, str)] header_pairs, int64 timeout, int64 max_redirects) -> http.Response:
         auto eff_timeout = timeout
         if eff_timeout < 0:
             eff_timeout = self._timeout
@@ -4850,29 +4850,29 @@ struct HttpClient:
             return http._pool_do_l(self._pool, method, url, body, header_pairs, eff_timeout, eff_follow, eff_max, self._max_response_bytes)
         return http._pool_do(self._pool, method, url, body, headers, eff_timeout, eff_follow, eff_max, self._max_response_bytes)
 
-    def get(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+    def get(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> http.Response:
         return self._do(\"GET\", url, \"\", headers, header_pairs, timeout, max_redirects)
 
-    def post(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+    def post(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> http.Response:
         return self._do(\"POST\", url, body, headers, header_pairs, timeout, max_redirects)
 
-    def put(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+    def put(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> http.Response:
         return self._do(\"PUT\", url, body, headers, header_pairs, timeout, max_redirects)
 
-    def patch(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+    def patch(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> http.Response:
         return self._do(\"PATCH\", url, body, headers, header_pairs, timeout, max_redirects)
 
-    def delete(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+    def delete(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> http.Response:
         return self._do(\"DELETE\", url, \"\", headers, header_pairs, timeout, max_redirects)
 
-    def head(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+    def head(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> http.Response:
         return self._do(\"HEAD\", url, \"\", headers, header_pairs, timeout, max_redirects)
 
-    def options(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+    def options(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> http.Response:
         return self._do(\"OPTIONS\", url, \"\", headers, header_pairs, timeout, max_redirects)
 
     # The body is optional (#2002): `c.request(\"DELETE\", url)` sends no body.
-    def request(self, str method, str url, str body = \"\", dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+    def request(self, str method, str url, str body = \"\", dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> http.Response:
         return self._do(method, url, body, headers, header_pairs, timeout, max_redirects)
 
     # Streaming request over this Client's TLS policy (#2380): the response body
@@ -4880,7 +4880,7 @@ struct HttpClient:
     # TLS context governs the https handshake (so `http.Client(verify=False)` can
     # stream from a self-signed server). Streaming does not pool; the per-request
     # timeout is sentinel-encoded (negative inherits the Client's).
-    def stream(self, str method, str url, str body = \"\", dict[str, str] headers = {}, int64 timeout = -1) -> bytes:
+    def stream(self, str method, str url, str body = \"\", dict[str, str] headers = {}, int64 timeout = -1) -> http.Response:
         auto eff_timeout = timeout
         if eff_timeout < 0:
             eff_timeout = self._timeout
@@ -4918,14 +4918,17 @@ struct HttpClient:
 # `proxy=\"http://host:port\"` uses that explicit proxy (ignoring the environment),
 # and an empty `proxy=\"\"` forces a direct connection (ignoring the environment) —
 # the set_tunnel equivalent. Both are applied to the pool once at construction.
-def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int64 max_response_bytes=0, Optional[tls.Context] tls_context=None, bool verify=True, Optional[(str, int64)] source_address=None, Optional[str] proxy=None) -> HttpClient:
-    auto pool = 0
+# The connection pool for a new Client under its TLS policy: a custom context,
+# verification off, or the default verifying policy.
+def __http_pool_new(Optional[tls.Context] tls_context, bool verify) -> http.Pool:
     if tls_context.is_some():
-        pool = http._pool_new_tls(8, tls_context.unwrap())
-    elif not verify:
-        pool = http._pool_new_insecure(8)
-    else:
-        pool = http._pool_new(8)
+        return http._pool_new_tls(8, tls_context.unwrap())
+    if not verify:
+        return http._pool_new_insecure(8)
+    return http._pool_new(8)
+
+def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int64 max_response_bytes=0, Optional[tls.Context] tls_context=None, bool verify=True, Optional[(str, int64)] source_address=None, Optional[str] proxy=None) -> HttpClient:
+    auto pool = __http_pool_new(tls_context, verify)
     if source_address.is_some():
         http._pool_set_source(pool, source_address.unwrap())
     if proxy.is_some():
@@ -4948,7 +4951,7 @@ def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int
 # `poll()` returns the exit status or the `-256` still-running sentinel; `done()`
 # hides it.
 struct Popen:
-    int64 _h
+    process.PopenHandle _h
 
     # Write every byte of `data` to the child's stdin, parking while the pipe is
     # full; returns the number of bytes written (== len(data)).

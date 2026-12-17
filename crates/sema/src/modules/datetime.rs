@@ -310,6 +310,12 @@ fn check_civil_ctor(
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The underscore-prefixed entry points are the `_dt_cmp` / `_dt_hash` / `_date_add` / `_date_diff` helpers behind the prelude `DateTime` / `Date` operators (#2483). Outside a
+    // compiler-internal (prelude-origin) body fall through to `None`, so the
+    // registry reports "module 'datetime' has no function '…'".
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     match method {
         // DateTime from a Unix timestamp (seconds since the epoch). Accepts a
         // float too (AWS `unixTimestamp` may be fractional); it is truncated to
