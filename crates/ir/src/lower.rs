@@ -16412,20 +16412,11 @@ impl<'a> FnLower<'a> {
         // access on the received value then failed with "field access on a
         // non-struct value" (ZAP6001). This mirrors the #625/#1074 read-back
         // fixes (a collection element must stay recoverable, never flattened to
-        // `Ptr`). A **tuple** element is a value aggregate whose boxing/unboxing
-        // across the channel ABI this slice does not implement (unlike a set/dict
-        // key, which hashes a tuple through its key functions), so it is rejected
-        // cleanly here with a specific message (#703; tuple channels are a
-        // follow-up) before the generic classifier would intern it as a struct.
-        let elem = match elem_expr {
-            Expr::Tuple(..) => {
-                return Err(err(
-                    "channels of tuple elements are not supported yet (a tuple is a \
-                     value aggregate; channel elements are uniform words)",
-                ))
-            }
-            _ => value_elem_of(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?,
-        };
+        // `Ptr`). A **tuple** element interns as `Elem::Struct(tuple_sid)` like
+        // any struct (#2514): the send boxes it onto the heap
+        // (`box_elem_for_store`, #2508), so the word stays valid after the
+        // sender's frame and its stack spill are gone.
+        let elem = value_elem_of(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let cap = match args.len() {
             0 => self.iconst(Ty::I64, 0),
             1 => {
