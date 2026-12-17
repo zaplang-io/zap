@@ -17,6 +17,7 @@ pretty tell=97
 pretty load={"a":1.5,"z":{"y":[true,false]},"é":"😀"}
 '[\n\t1,\n\t[\n\t\t2,\n\t\t[]\n\t],\n\t{}\n]'
 prefixed=head:[1,"x"]
+native=[2,["y","z"]]{"k":[1.5]}
 middle=0173456789 tell=3
 '[\r\n 1,\r\n 2\r\n]'
 crlf load=[1,2]

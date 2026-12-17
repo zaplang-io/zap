@@ -528,6 +528,33 @@ The rest of the codepoint-oriented `str` methods — `find`/`index`,
 `rfind`/`rindex`, `count`, `expandtabs`, char-set `strip`/`lstrip`/`rstrip` — are
 behaviorally faithful to CPython over the shared subset (epic #1638).
 
+### `str.encode` and `bytes(str, encoding)` (#2519)
+
+`s.encode(encoding="utf-8", errors="strict")` returns `bytes`, and
+`bytes(source, encoding, errors="strict")` / `bytearray(...)` encode a `str`,
+with CPython's keywords. Before #2519 `str.encode()` returned a `list[int]`
+of the UTF-8 byte values and took no arguments; code that indexed it still
+works, because indexing `bytes` gives an integer. See the
+[encoding decision](../decisions/lang/2519-str-encode-bytes.md). Differences:
+
+- **Three codecs.** `utf-8`, `ascii` and `latin-1`, with CPython's alias
+  names and normalization (`UTF8`, `utf_8`, `us-ascii`, `iso8859-1`, `l1`,
+  ...). Any other name, including `utf-16` and `utf-32`, raises
+  `LookupError("unknown encoding: ...")`.
+- **Handlers.** `strict`, `replace`, `ignore`, `xmlcharrefreplace` and
+  `backslashreplace` behave as in CPython. `surrogateescape` and
+  `surrogatepass` behave like `strict`, since a Zap `str` holds no
+  surrogates. Other names raise `LookupError` when a character needs the
+  handler, as in CPython. Custom handlers (`codecs.register_error`) are not
+  supported.
+- **`UnicodeEncodeError` is a direct `ValueError`** (CPython inserts
+  `UnicodeError`), and carries only its message, which matches CPython's
+  (`'ascii' codec can't encode character '\xe9' in position 1: ordinal not
+  in range(128)`). It has no `encoding` / `object` / `start` / `end` /
+  `reason` attributes.
+- **`bytes(s)` without an encoding** is still UTF-8 (a Zap extension; CPython
+  raises `TypeError`). Spell `s.encode()` for portable code.
+
 ### `base64` module (#1923)
 
 `base64.decode` and `base64.urlsafe_decode` accept a final group of two or
@@ -720,7 +747,7 @@ that is not a string, as `1 in {"a": 1}` is in Python. An index may be
 ### JSON streams and input encoding (#1813)
 
 `json.load(fp, *, parse_float="float")` reads from the current position to
-EOF. `json.dump(v, fp, ...)` writes to a text stream and leaves its
+EOF. `json.dump(obj, fp, ...)` writes to a text stream and leaves its
 lifetime to the caller. Zap exposes prefix decoding as
 `json.raw_decode(s, idx=0, *, parse_float="float")`, returning the DOM and
 exclusive character offset without consuming trailing whitespace. A Zap
@@ -731,7 +758,7 @@ document.
 `json.load` also reads `io.StringIO` and `io.BytesIO`, and `json.dump`
 writes to `io.StringIO`, at the buffer's current position, as in Python.
 `json.dump` to an `io.BytesIO` is a compile-time error (ZAP4024) where
-Python raises `TypeError`; write `bytes(json.dumps(v))` to it instead.
+Python raises `TypeError`; write `json.dumps(obj).encode()` to it instead.
 A dump encodes the whole document before writing, so a value that cannot
 be encoded leaves the stream unchanged; Python may have written a prefix.
 See the [in-memory stream decision](../decisions/stdlib/2509-json-in-memory-streams.md).

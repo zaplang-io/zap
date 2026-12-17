@@ -32,7 +32,7 @@ position, as CPython does.
 `json.dump` writes `str`. CPython raises `TypeError` at run time when
 `BytesIO.write` receives the first chunk. Zap knows the stream type
 statically, so the call fails to compile with ZAP4024 and a hint to
-write `bytes(json.dumps(v))` instead. Binary `File` and `TempFile`
+write `json.dumps(obj).encode()` instead. Binary `File` and `TempFile`
 streams keep their run-time `io.UnsupportedOperation`, because their
 mode is not part of their type.
 

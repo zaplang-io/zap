@@ -1034,7 +1034,7 @@ Value ⇄ string conversion builtins (#285/#282, D-0026):
 | Builtin | Result | Notes |
 |---|---|---|
 | `str(x)` | `str` | renders an int/float/bool/char/str; decodes `bytes` as UTF-8 (raises on invalid); user types → Display protocol, #274 |
-| `bytes(x)` | `bytes` | `bytes()` empty · `bytes(str)` UTF-8 encode · `bytes(list[int])` each byte `0..=255` (#337) |
+| `bytes(x)` | `bytes` | `bytes()` empty · `bytes(str)` UTF-8 encode · `bytes(str, encoding, errors="strict")` encode (#2519) · `bytes(list[int])` each byte `0..=255` (#337) |
 | `int(s)` | `int64` | parses a decimal integer; raises a catchable `ValueError` on a malformed string (#456) |
 | `float(s)` | `float64` | parses a float; faults on a malformed string (also converts a number/bool) |
 | `bool(x)` | `bool` | Python truthiness: a number/char is false at zero, a str false when empty, a bool is itself |
@@ -1061,7 +1061,7 @@ count, `round(f, ndigits)` returns a Fraction.
 > `len(s)` currently returns the **byte** length (it equals the codepoint count
 > for ASCII). A codepoint-based `len(str)` is pending the `str`/`bytes`
 > representation split (#284). The reachable byte view for byte-level work (e.g.
-> SigV4 percent-encoding) is `s.encode()`, a `list[int]` of the UTF-8 bytes.
+> SigV4 percent-encoding) is `s.encode()`, the UTF-8 `bytes` (#2519).
 
 ### 9.2 Methods (ticket #284)
 
@@ -1077,7 +1077,7 @@ String operations are **methods on `str`** (there is no `strings` module):
 | `s.rfind(sub)` / `s.rindex(sub)` | `int` | last-match codepoint index (#1630); `rfind` → -1, `rindex` raises when absent; empty `sub` → `len(s)` |
 | `s.replace(old, new)` | `str` | all occurrences |
 | `s.startswith(p)` / `s.endswith(p)` / `s.contains(sub)` | `bool` | |
-| `s.encode()` | `list[int]` | UTF-8 byte values |
+| `s.encode(encoding="utf-8", errors="strict")` | `bytes` | utf-8 / ascii / latin-1; unknown codec → `LookupError`, unencodable character → `UnicodeEncodeError` (#2519) |
 
 The position- and character-oriented methods operate in **codepoints**, not
 UTF-8 bytes, consistent with indexing, slicing and `len` (#1638): `find`/`index`

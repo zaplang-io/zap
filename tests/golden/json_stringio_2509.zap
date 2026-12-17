@@ -51,7 +51,7 @@ def main():
     auto tabbed = io.StringIO()
     json.dump(
         fp=tabbed,
-        v=json.loads("[1, [2, []], {}]"),
+        obj=json.loads("[1, [2, []], {}]"),
         indent="\t",
         separators=(",", ": "),
     )
@@ -62,6 +62,11 @@ def main():
     prefixed.seek(0, io.SEEK_END)
     json.dump((1, "x"), prefixed, separators=(",", ":"))
     print("prefixed=" + prefixed.getvalue())
+    # A native value passed by CPython's keyword `obj` (#2520), in any order.
+    auto native = io.StringIO()
+    json.dump(fp=native, obj=(2, ["y", "z"]), separators=(",", ":"))
+    json.dump(obj={"k": [1.5]}, fp=native, separators=(",", ":"))
+    print("native=" + native.getvalue())
     # ... and overwrites in the middle like any write.
     auto middle = io.StringIO("0123456789")
     middle.seek(2)
@@ -111,7 +116,7 @@ def main():
     print("later bom=" + compact(json.load(later_bom)))
     # Bytes encoded from dumps round-trip through a BytesIO.
     auto encoded = io.BytesIO()
-    encoded.write(bytes(json.dumps({"q": "é"}, ensure_ascii=False)))
+    encoded.write(json.dumps({"q": "é"}, ensure_ascii=False).encode())
     encoded.seek(0)
     print("encoded=" + compact(json.load(encoded)))
 

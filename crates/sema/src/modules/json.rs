@@ -228,13 +228,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 check_value(checker, &args[0]);
                 // #2509: `dump` writes `str`, so a binary in-memory stream is
                 // rejected up front, where CPython raises TypeError from
-                // `BytesIO.write`. Write `bytes(json.dumps(v))` instead.
+                // `BytesIO.write`. Write `json.dumps(obj).encode()` instead.
                 let stream = checker.infer(&args[1].value);
                 if matches!(&stream, Ty::Named(n, _) if n == "BytesIO") {
                     checker.error(
                         ErrorCode::ZAP4024,
                         "json dump stream must be a text stream, found BytesIO \
-                         (json.dump writes str; write bytes(json.dumps(v)) \
+                         (json.dump writes str; write json.dumps(obj).encode() \
                          to a BytesIO)"
                             .to_string(),
                         expr_span(&args[1].value),

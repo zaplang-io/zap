@@ -382,8 +382,9 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     (
         "json",
         "dump",
+        // CPython's names (#2520): the value is `obj`.
         &[
-            "v",
+            "obj",
             "fp",
             "indent",
             "separators",
@@ -396,7 +397,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     (
         "json",
         "dumps",
-        &["v", "indent", "separators", "sort_keys", "ensure_ascii"],
+        &["obj", "indent", "separators", "sort_keys", "ensure_ascii"],
     ),
     ("yaml", "load", &["s"]),
     ("yaml", "dump", &["v"]),
