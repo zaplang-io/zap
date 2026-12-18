@@ -3999,86 +3999,228 @@ def __json_as_object(JsonValue v) -> dict[str, JsonValue]:
         case _:
             return {}
 
-def __yaml_obj_empty(dict[str, JsonValue] m) -> bool:
-    for k in json._obj_keys(m):
-        return False
-    return True
+struct __YamlFormat:
+    bool sort_keys
+    bool flow
+    int64 indent
+    int64 width
+    bool unicode
+    bool start
+    bool end
 
-def __yaml_arr_empty(list[JsonValue] xs) -> bool:
-    for x in xs:
-        return False
-    return True
+def __yaml_format(bool sort_keys, bool flow, int64 indent, int64 width, bool unicode, bool start, bool end) -> __YamlFormat:
+    if indent < 1 or indent > 9:
+        raise yaml.YAMLError(\"yaml.dump: indent must be from 1 to 9\")
+    if width < 0:
+        raise yaml.YAMLError(\"yaml.dump: width must be non-negative\")
+    return __YamlFormat(sort_keys, flow, indent, width, unicode, start, end)
 
-def __yaml_inline_p(JsonValue v) -> bool:
+def __yaml_push(list[int64] path, int64 container):
+    if container in path:
+        raise yaml.YAMLError(\"yaml.dump: circular reference\")
+    if len(path) == 128:
+        raise yaml.YAMLError(\"yaml.dump: nesting exceeds 128 containers\")
+    path.append(container)
+
+def __yaml_block_child(JsonValue v, __YamlFormat fmt) -> bool:
+    if fmt.flow:
+        return False
     match v:
         case JsonValue.Object(m):
-            return __yaml_obj_empty(m)
+            return len(m) > 0
         case JsonValue.Array(xs):
-            return __yaml_arr_empty(xs)
+            return len(xs) > 0
         case _:
-            return True
+            return False
 
-def __yaml_inline(JsonValue v) -> str:
+def __yaml_float(float64 f) -> str:
+    if math.isnan(f):
+        return \".nan\"
+    if math.isinf(f):
+        return \"-.inf\" if f < 0.0 else \".inf\"
+    str text = json._f64_str(f)
+    int64 e = text.find(\"e\")
+    if e < 0:
+        e = text.find(\"E\")
+    if e < 0:
+        return text if \".\" in text else text + \".0\"
+    str mantissa = text[:e]
+    str exponent = text[e + 1:]
+    if \".\" not in mantissa:
+        mantissa = mantissa + \".0\"
+    if not exponent.startswith(\"+\") and not exponent.startswith(\"-\"):
+        exponent = \"+\" + exponent
+    return mantissa + \"e\" + exponent
+
+def __yaml_derive_quote(str s) -> str:
+    return yaml._quote(s, 1, 0, 0, 0)
+
+def __yaml_derive_key(str s) -> str:
+    str quoted = __yaml_derive_quote(s)
+    return \"? \" + quoted + \" \" if len(quoted) > 1020 else quoted
+
+def __yaml_node(JsonValue v, int64 depth, int64 column, list[str] out, list[int64] path, __YamlFormat fmt):
+    int64 pad = depth * fmt.indent
     match v:
         case JsonValue.Null:
-            return \"null\"
+            out.append(\"null\")
         case JsonValue.Bool(b):
-            if b:
-                return \"true\"
-            return \"false\"
+            out.append(\"true\" if b else \"false\")
         case JsonValue.Int(i):
-            return str(i)
+            out.append(str(i))
         case JsonValue.Float(f):
-            return json._f64_str(f)
+            out.append(__yaml_float(f))
         case JsonValue.Decimal(d):
-            return __dec_to_str(d)
+            raise yaml.YAMLError(\"yaml.dump: JsonValue.Decimal has no YAML core type\")
         case JsonValue.Str(s):
-            return json._escape(s)
+            # Flow strings can begin after any preceding item. Limit wrapping
+            # to block values so the starting column is well-defined.
+            int64 width = 0 if fmt.flow else fmt.width
+            out.append(yaml._quote(s, 1 if fmt.unicode else 0, width, column, pad + fmt.indent))
         case JsonValue.Object(m):
-            return \"{}\"
+            __yaml_push(path, id(m))
+            __yaml_mapping(m, depth, out, path, fmt)
+            path.pop()
         case JsonValue.Array(xs):
-            return \"[]\"
+            __yaml_push(path, id(xs))
+            __yaml_sequence(xs, depth, out, path, fmt)
+            path.pop()
 
-def __yaml_dump_val(JsonValue v, str pad, list[str] out):
-    match v:
-        case JsonValue.Object(m):
-            for key in json._obj_keys(m):
-                auto cv = m[key]
-                out.append(pad)
-                out.append(key)
-                if __yaml_inline_p(cv):
-                    out.append(\": \")
-                    out.append(__yaml_inline(cv))
-                    out.append(\"\\n\")
-                else:
-                    out.append(\":\\n\")
-                    __yaml_dump_val(cv, pad + \"  \", out)
-        case JsonValue.Array(xs):
-            for x in xs:
-                out.append(pad)
-                if __yaml_inline_p(x):
-                    out.append(\"- \")
-                    out.append(__yaml_inline(x))
-                    out.append(\"\\n\")
-                else:
-                    out.append(\"-\\n\")
-                    __yaml_dump_val(x, pad + \"  \", out)
-        case _:
-            out.append(pad)
-            out.append(__yaml_inline(v))
-            out.append(\"\\n\")
+def __yaml_mapping(dict[str, JsonValue] m, int64 depth, list[str] out, list[int64] path, __YamlFormat fmt):
+    if len(m) == 0:
+        out.append(\"{}\")
+        return
+    auto keys = json._obj_keys(m)
+    if fmt.sort_keys:
+        keys.sort()
+    int64 pad = depth * fmt.indent
+    str spaces = \" \" * pad
+    if fmt.flow:
+        out.append(\"{\")
+    bool first = True
+    for key in keys:
+        if not first:
+            out.append(\", \" if fmt.flow else \"\\n\")
+        first = False
+        if not fmt.flow:
+            out.append(spaces)
+        str quoted = yaml._quote(key, 1 if fmt.unicode else 0, 0, 0, 0)
+        bool explicit = len(quoted) > 1020
+        if explicit:
+            out.append(\"? \")
+        out.append(quoted)
+        int64 column = pad + len(quoted) + 2
+        if explicit:
+            if fmt.flow:
+                out.append(\" \")
+            else:
+                out.append(\"\\n\")
+                out.append(spaces)
+            column = pad + 2
+        JsonValue child = m[key]
+        if __yaml_block_child(child, fmt):
+            out.append(\":\\n\")
+            __yaml_node(child, depth + 1, 0, out, path, fmt)
+        else:
+            out.append(\": \")
+            __yaml_node(child, depth, column, out, path, fmt)
+    if fmt.flow:
+        out.append(\"}\")
 
-def __yaml_dumps(JsonValue v) -> str:
-    list[str] parts = []
-    if __yaml_inline_p(v):
-        parts.append(__yaml_inline(v))
-        parts.append(\"\\n\")
-    else:
-        __yaml_dump_val(v, \"\", parts)
-    return json._join(parts)
+def __yaml_sequence(list[JsonValue] xs, int64 depth, list[str] out, list[int64] path, __YamlFormat fmt):
+    if len(xs) == 0:
+        out.append(\"[]\")
+        return
+    int64 pad = depth * fmt.indent
+    str spaces = \" \" * pad
+    if fmt.flow:
+        out.append(\"[\")
+    bool first = True
+    for child in xs:
+        if not first:
+            out.append(\", \" if fmt.flow else \"\\n\")
+        first = False
+        if fmt.flow:
+            __yaml_node(child, depth, 0, out, path, fmt)
+        else:
+            out.append(spaces)
+            if __yaml_block_child(child, fmt):
+                out.append(\"-\\n\")
+                __yaml_node(child, depth + 1, 0, out, path, fmt)
+            else:
+                out.append(\"- \")
+                __yaml_node(child, depth, pad + 2, out, path, fmt)
+    if fmt.flow:
+        out.append(\"]\")
+
+def __yaml_document(JsonValue v, bool start, list[str] out, __YamlFormat fmt):
+    if start:
+        out.append(\"---\\n\")
+    list[int64] path = []
+    __yaml_node(v, 0, 0, out, path, fmt)
+    out.append(\"\\n\")
+    if fmt.end:
+        out.append(\"...\\n\")
+
+def __yaml_dumps(JsonValue v, __YamlFormat fmt) -> str:
+    list[str] out = []
+    __yaml_document(v, fmt.start, out, fmt)
+    return json._join(out)
+
+def __yaml_dump_all(list[JsonValue] values, __YamlFormat fmt) -> str:
+    list[str] out = []
+    bool start = fmt.start
+    for v in values:
+        __yaml_document(v, start, out, fmt)
+        start = True
+    return json._join(out)
 
 def __yaml_loads(str s) -> JsonValue:
-    return __json_loads(yaml._to_json(s))
+    auto c = yaml._lex(s, 0)
+    return __json_value(c, json._lex_next(c), False)
+
+def __yaml_load_all(str s) -> list[JsonValue]:
+    auto c = yaml._lex(s, 1)
+    json._lex_next(c)
+    return __json_as_array(__json_array(c, False))
+
+def __yaml_read_file(File fp) -> bytes:
+    if \"b\" in fp.mode:
+        return fp.read_bytes()
+    return fp.read().encode()
+
+def __yaml_read_temp(TempFile fp) -> bytes:
+    try:
+        return fp.read().encode()
+    except io.UnsupportedOperation:
+        return fp.read_bytes()
+
+def __yaml_read_lines(LineReader fp) -> str:
+    return io.readall(fp._h)
+
+def __yaml_read_reader(io.Reader fp) -> str:
+    return io.readall(fp)
+
+def __yaml_read_sio(StringIO fp) -> str:
+    return fp.read()
+
+def __yaml_read_bio(BytesIO fp) -> bytes:
+    return fp.read()
+
+def __yaml_write_file(File fp, str text):
+    if \"b\" in fp.mode:
+        fp.write_bytes(text.encode())
+    else:
+        fp.write(text)
+
+def __yaml_write_temp(TempFile fp, str text):
+    try:
+        fp.write(text)
+    except io.UnsupportedOperation:
+        fp.write_bytes(text.encode())
+
+def __yaml_write_bio(BytesIO fp, str text):
+    fp.write(text.encode())
 
 enum JsonToken:
     End

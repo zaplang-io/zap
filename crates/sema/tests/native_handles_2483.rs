@@ -450,8 +450,9 @@ const GATED: &[(&str, &str, &str)] = &[
     // fs (2 gated)
     ("fs", "_rmtree_quiet", "\"/tmp/x\""),
     ("fs", "_unlink_quiet", "\"/tmp/x\""),
-    // yaml (1)
-    ("yaml", "_to_json", "\"a: 1\""),
+    // yaml (2)
+    ("yaml", "_lex", "\"a: 1\", 0"),
+    ("yaml", "_quote", "\"x\", 0, 0, 0, 0"),
     // ffi (6)
     ("ffi", "_alloc_bytes", "1"),
     ("ffi", "_alloc_count", "1"),

@@ -118,9 +118,16 @@ fn print_json(value: &Json) {
     let _ = out.flush();
 }
 
+// libc exposes the glibc resource enum separately. Darwin and the other
+// supported POSIX libc bindings declare the selector as a C int.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type RlimitResource = libc::c_int;
+
 /// Lower a soft resource limit to `value`, leaving the hard limit alone (we only
 /// ever tighten). Best-effort: a failure is non-fatal.
-fn set_rlimit(resource: libc::__rlimit_resource_t, value: u64) {
+fn set_rlimit(resource: RlimitResource, value: u64) {
     // SAFETY: read the current limit, lower the soft limit, write it back.
     unsafe {
         let mut lim = libc::rlimit {

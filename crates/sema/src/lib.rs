@@ -1242,6 +1242,7 @@ const BUILTINS: &[&str] = &[
     "statistics.StatisticsError",
     "argparse.ArgumentError",
     "json.JSONDecodeError",
+    "yaml.YAMLError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1429,6 +1430,7 @@ fn is_exception_type(name: &str) -> bool {
             | "statistics.StatisticsError"
             | "argparse.ArgumentError"
             | "json.JSONDecodeError"
+            | "yaml.YAMLError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -1469,7 +1471,8 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "AttributeError"
         | "zlib.error"
         | "concurrent.CancelledError"
-        | "concurrent.InvalidStateError" => "Exception",
+        | "concurrent.InvalidStateError"
+        | "yaml.YAMLError" => "Exception",
         "IndexError" | "KeyError" => "LookupError",
         "FileNotFoundError"
         | "ResponseTooLargeError"
@@ -10297,7 +10300,11 @@ impl Checker {
                     if let Some(b) = &ex.binding {
                         let bound_ty = match &ex.ty {
                             Some(Type::Named { name, .. })
-                                if !ex.is_star && name == "json.JSONDecodeError" =>
+                                if !ex.is_star
+                                    && matches!(
+                                        name.as_str(),
+                                        "json.JSONDecodeError" | "yaml.YAMLError"
+                                    ) =>
                             {
                                 Ty::Named(name.clone(), vec![])
                             }
@@ -12028,6 +12035,13 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
+                if matches!(&b, Ty::Named(class, _) if class == "yaml.YAMLError") {
+                    match name.as_str() {
+                        "problem" | "msg" => return Ty::Str,
+                        "lineno" | "colno" => return Ty::Int64,
+                        _ => {}
+                    }
+                }
                 if matches!(&b, Ty::Named(class, _) if class == "json.JSONDecodeError") {
                     match name.as_str() {
                         "msg" | "doc" => return Ty::Str,

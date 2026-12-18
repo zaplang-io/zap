@@ -1233,3 +1233,9 @@ dotted_name   ::= IDENT { "." IDENT } ;
    Comments   "#" to end of line. Discarded by the parser, but recoverable as
               trivia for tooling (zap fmt/doc) via tokenize_with_trivia (#225).
    ---------------------------------------------------------------------- *)
+
+(* YAML library calls use the ordinary qualified call and keyword argument
+   productions above. yaml.load and yaml.safe_load read one document;
+   yaml.load_all and yaml.safe_load_all read a stream. Dump formatting
+   arguments are keyword-only. yaml.YAMLError is a qualified exception type.
+   The YAML input language is described in decisions/stdlib/2119-yaml-parity.md. *)
