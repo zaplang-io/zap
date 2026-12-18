@@ -676,6 +676,8 @@ while (v, ok) = it.__next__(); ok: ...`. A user type is iterable by defining
 a Python-style `__next__ -> T` raising `StopIteration` is also accepted for
 porting. Generators (`yield`), built-in collections, `str`, and channels all use
 this one protocol; comprehensions and `in`-fallback do too.
+A loop such as `for name, value in obj` can unpack a statically known tuple
+element from a struct iterator. The simple names must match the tuple's arity.
 
 **`iter()` / `next()` (explicit iterator access, #1382, D-0048):** `iter(x)`
 returns an explicit iterator over `x` and is idempotent on an iterator (an
