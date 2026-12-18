@@ -21822,6 +21822,16 @@ impl Checker {
     }
 
     fn check_user_call(&mut self, sig: &FnSig, fname: &str, args: &[Arg], span: Span) -> Ty {
+        // A non-generic prelude factory reached through the seam callee-rewrite
+        // (`process.run(...)` → `__process_run`) reports its argument errors under
+        // the name the user wrote (#2045). Generic factories keep the bare name:
+        // the generic machinery below keys on it.
+        let surface = if self.generic_fns.contains_key(fname) {
+            None
+        } else {
+            zapc_syntax::seam::seam_source_callee_name(fname)
+        };
+        let fname = surface.as_deref().unwrap_or(fname);
         if args.iter().any(|a| a.spread != ArgSpread::None) {
             self.check_user_call_spread(sig, fname, args, span)
         } else {

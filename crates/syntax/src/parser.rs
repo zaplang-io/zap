@@ -5464,21 +5464,93 @@ def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int
     return HttpClient(_pool=pool, _max_redirects=max_redirects, _follow=follow, _timeout=timeout, _max_response_bytes=max_response_bytes)
 
 
-# The streaming subprocess handle (#976, D-0237). `process.Popen(...)` desugars
-# (D-0202 seam ctor sugar) to the `__process_popen` factory, which spawns the
-# child with pipes for the selected streams and returns this struct wrapping the
-# opaque runtime handle `_h` (a stable non-GC `int64` address, the `http.Client`
-# pool pattern). Methods drive the low-level `process._popen_*` primitives
-# (internal, positional-only seam calls, like `http._pool_*`). Non-blocking pipe
-# reads and writes park the calling coroutine on the netpoller (POSIX); streaming
-# is not yet available on Windows (the primitive raises there — see D-0237).
-# `poll()` returns the exit status or the `-256` still-running sentinel; `done()`
-# hides it.
+# The result of `process.run` / `check_run` / `run_shell` (#2052) — CPython's
+# `subprocess.CompletedProcess`. `args` is the command as given (`[cmd]` for
+# `run_shell`'s single shell string); `returncode` is the exit status, or `-N`
+# when signal N killed the child (POSIX); `stdout` / `stderr` hold the captured
+# output (\"\" when not captured; `stderr` is \"\" when merged into stdout).
+# Build one directly with `process.CompletedProcess(args, returncode, ...)`.
+struct CompletedProcess:
+    list[str] args
+    int64 returncode
+    str stdout
+    str stderr
+
+    # Raise RuntimeError when `returncode` is non-zero (CPython raises
+    # CalledProcessError); return normally otherwise.
+    def check_returncode(self):
+        if self.returncode != 0:
+            raise RuntimeError(\"Command \" + str(self.args) + \" returned non-zero exit status \" + str(self.returncode) + \".\")
+
+
+def __process_completed(list[str] args, int64 returncode, str stdout=\"\", str stderr=\"\") -> CompletedProcess:
+    return CompletedProcess(args=args, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+# `process.run` (#97, #976, D-0237; typed prelude surface #2045). Spawns `cmd`
+# (argv, no shell), waits and returns a `CompletedProcess`. `env` overrides /
+# augments the inherited environment; `cwd` (non-empty) is the working
+# directory; `timeout` (seconds, int or float; None = wait forever) SIGKILLs the
+# child and raises TimeoutError once it passes — zero or negative has already
+# passed; `input` (None = inherit stdin) is the child's whole stdin, \"\" giving
+# it immediate EOF; `capture_output` collects stdout / stderr (else they go to
+# this program's streams); `merge_stderr` sends stderr wherever stdout goes.
+# The wait parks the calling coroutine, and a cancelled scope kills the child.
+def __process_run(list[str] cmd, dict[str, str] env={}, str cwd=\"\", Optional[float64] timeout=None, Optional[str] input=None, bool capture_output=True, bool merge_stderr=False) -> CompletedProcess:
+    float64 secs = 0.0
+    if timeout.is_some():
+        secs = timeout.unwrap()
+    str data = \"\"
+    if input.is_some():
+        data = input.unwrap()
+    auto code, out, err = process._run(cmd, env, cwd, secs, timeout.is_some(), data, input.is_some(), capture_output, merge_stderr, False)
+    return CompletedProcess(args=cmd, returncode=code, stdout=out, stderr=err)
+
+
+# `process.check_run`: `run` that raises RuntimeError on a non-zero exit
+# (CPython's `run(..., check=True)`); the message carries the command, the
+# status and a tail of the captured error output.
+def __process_check_run(list[str] cmd, dict[str, str] env={}, str cwd=\"\", Optional[float64] timeout=None, Optional[str] input=None, bool capture_output=True, bool merge_stderr=False) -> CompletedProcess:
+    float64 secs = 0.0
+    if timeout.is_some():
+        secs = timeout.unwrap()
+    str data = \"\"
+    if input.is_some():
+        data = input.unwrap()
+    auto code, out, err = process._run(cmd, env, cwd, secs, timeout.is_some(), data, input.is_some(), capture_output, merge_stderr, True)
+    return CompletedProcess(args=cmd, returncode=code, stdout=out, stderr=err)
+
+
+# `process.run_shell`: `run` for one command string through the system shell
+# (`/bin/sh -c`, `cmd.exe /C`) — CPython's `shell=True`, an explicit form here.
+def __process_run_shell(str cmd, dict[str, str] env={}, str cwd=\"\", Optional[float64] timeout=None, Optional[str] input=None, bool capture_output=True, bool merge_stderr=False) -> CompletedProcess:
+    float64 secs = 0.0
+    if timeout.is_some():
+        secs = timeout.unwrap()
+    str data = \"\"
+    if input.is_some():
+        data = input.unwrap()
+    auto code, out, err = process._run_shell(cmd, env, cwd, secs, timeout.is_some(), data, input.is_some(), capture_output, merge_stderr, False)
+    return CompletedProcess(args=[cmd], returncode=code, stdout=out, stderr=err)
+
+
+# The streaming subprocess handle (#976, D-0237; #2049 #2051 #2052).
+# `process.Popen(...)` desugars (D-0202 seam ctor sugar) to the `__process_popen`
+# factory, which spawns the child and returns this struct wrapping the opaque
+# runtime handle `_h` (a stable non-GC `int64` address, the `http.Client` pool
+# pattern). Each std stream is inherited unless `stdin=` / `stdout=` /
+# `stderr=True` pipes it (CPython's default of None). Methods drive the
+# low-level `process._popen_*` primitives (internal, positional-only seam calls,
+# like `http._pool_*`). Pipe reads and writes and `wait()` park the calling
+# coroutine (POSIX); streaming is not yet available on Windows (the primitive
+# raises there — see D-0237).
 struct Popen:
     process.PopenHandle _h
 
     # Write every byte of `data` to the child's stdin, parking while the pipe is
-    # full; returns the number of bytes written (== len(data)).
+    # full; returns the number of bytes written (== len(data)). Raises
+    # BrokenPipeError once the child stopped reading, OSError when stdin was not
+    # piped or is closed.
     def write(self, str data) -> int64:
         return process._popen_write(self._h, data)
 
@@ -5487,12 +5559,12 @@ struct Popen:
         process._popen_close_stdin(self._h)
 
     # Read up to `n` bytes from the child's stdout, parking until data arrives;
-    # returns b\"\" at end-of-output.
+    # returns b\"\" at end-of-output (or when stdout was not piped).
     def read_stdout(self, int64 n = 65536) -> bytes:
         return process._popen_read(self._h, 1, n)
 
     # Read up to `n` bytes from the child's stderr (b\"\" at EOF, or always b\"\"
-    # when stderr was merged into stdout).
+    # when stderr was not piped or was merged into stdout).
     def read_stderr(self, int64 n = 65536) -> bytes:
         return process._popen_read(self._h, 2, n)
 
@@ -5504,26 +5576,38 @@ struct Popen:
     def read_stderr_all(self) -> bytes:
         return process._popen_read_all(self._h, 2)
 
-    # Non-blocking status check: the exit status if the child has exited, else
-    # the `-256` sentinel (see `done`). Reaps the child without blocking.
-    def poll(self) -> int64:
-        return process._popen_poll(self._h)
+    # Non-blocking status check: the exit status once the child has exited
+    # (reaping it), else None. A death by signal N is -N.
+    def poll(self) -> Optional[int64]:
+        if process._popen_poll(self._h) != 0:
+            return process._popen_returncode(self._h)
+        return None
 
     # True once the child has exited (a non-blocking reap under the hood).
     def done(self) -> bool:
-        return process._popen_poll(self._h) != -256
+        return process._popen_poll(self._h) != 0
 
-    # Block until the child exits and return its exit status.
+    # Park until the child exits and return its exit status (-N for a death by
+    # signal N). Output still unread stays readable afterwards. A cancelled
+    # scope raises Cancelled and leaves the child running.
     def wait(self) -> int64:
         return process._popen_wait(self._h)
 
-    # The child's exit status. Raises RuntimeError if it has not exited yet.
-    def returncode(self) -> int64:
-        return process._popen_returncode(self._h)
+    # The exit status recorded by an earlier poll() / done() / wait(), else
+    # None (CPython's `returncode` attribute; it never reaps by itself).
+    def returncode(self) -> Optional[int64]:
+        if process._popen_exited(self._h) != 0:
+            return process._popen_returncode(self._h)
+        return None
 
     # The child's process id.
     def pid(self) -> int64:
         return process._popen_pid(self._h)
+
+    # Release every pipe still open to the child (unread output is dropped); the
+    # child is neither waited for nor signalled. (`close` is a keyword.)
+    def close_(self):
+        process._popen_close(self._h)
 
     # Request graceful termination (SIGTERM on POSIX; TerminateProcess on Windows).
     def terminate(self):
@@ -5534,7 +5618,7 @@ struct Popen:
         process._popen_signal(self._h, 9)
 
 
-def __process_popen(list[str] cmd, dict[str, str] env={}, str cwd=\"\", bool merge_stderr=False, bool stdin=True, bool stdout=True, bool stderr=True) -> Popen:
+def __process_popen(list[str] cmd, dict[str, str] env={}, str cwd=\"\", bool merge_stderr=False, bool stdin=False, bool stdout=False, bool stderr=False) -> Popen:
     auto flags = 0
     if merge_stderr:
         flags = flags + 1
