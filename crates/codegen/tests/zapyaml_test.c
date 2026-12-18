@@ -102,6 +102,8 @@ int main(void) {
     parsed("", "null");
     parsed("\xef\xbb\xbf---\r'a': 1\r\nb: 2\r...", "{\"a\":1,\"b\":2}");
     parsed("-   a: 1\n    b: 2\n- - 3\n  - 4\n- -", "[{\"a\":1,\"b\":2},[3,4],[null]]");
+    parsed("don't: it's # comment\nq: 'it''s'\n", "{\"don't\":\"it's\",\"q\":\"it's\"}");
+    parsed("x: \"\\x41\\0\\a\\ \\N\\U0001F600\t\"\n", "{\"x\":\"A\\u0000\\u0007 \xc2\x85\xf0\x9f\x98\x80\\u0009\"}");
     const char *invalid[] = {"a: 1\nb", "a: 1\n- b", "- a\n-2\n- c", "a:\n    b: 1\n  c: 2",
         "  a: 1\nb: 2", "a: 1\n...\nb: 2", "a: 'abc", "a: 'abc' junk",
         "a: \"x\", \"admin\": true", "- \"x\", \"y\"", "a: [1], \"admin\": true", "[1, 2",
