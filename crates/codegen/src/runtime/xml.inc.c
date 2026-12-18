@@ -91,6 +91,7 @@ void *zap_xml_lex_new(void *s) {
  * re-derived from the traced source on entry and is never cached across a call. */
 int64_t zap_xml_lex_next(void *h) {
     ZapXmlLex *lx = (ZapXmlLex *)h;
+    if (lx->kind == ZAP_XTOK_ERR) return ZAP_XTOK_ERR;
     const char *d = lx->src->data;
     int64_t n = lx->len;
 
@@ -124,6 +125,7 @@ int64_t zap_xml_lex_next(void *h) {
         while (ne < n && zap_xml_is_name(d[ne])) {
             ne++;
         }
+        if (ne == ns) return lx->kind = ZAP_XTOK_ERR;
         lx->nmoff = ns;
         lx->nmlen = ne - ns;
         int64_t j = ne;

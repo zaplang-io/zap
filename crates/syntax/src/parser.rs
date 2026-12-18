@@ -5110,6 +5110,8 @@ def __xml_build(bytes c, str pdef, dict[str, str] ppre) -> XmlElement:
     while k == 2:
         at.append(XmlAttr(name=xml._lex_name(c), value=xml._lex_value(c)))
         k = xml._lex_next(c)
+    if k == -1:
+        raise ValueError(\"invalid XML start tag\")
     str cdef = pdef
     dict[str, str] cpre = ppre.copy()
     for a in at:
