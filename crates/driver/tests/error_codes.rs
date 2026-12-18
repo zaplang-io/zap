@@ -987,9 +987,14 @@ fn bytearray_codes() {
     );
     assert!(ok.ok, "unexpected diagnostics: {:?}", ok.diagnostics);
 
-    // Constructor arity: more than one argument -> ZAP4025.
+    // A second argument is the encoding (#2519): it needs a str source and a
+    // str encoding -> ZAP4024 (CPython: TypeError). Four arguments is arity.
     assert_code(
         "def main():\n    auto a = bytearray(b\"a\", b\"b\")\n",
+        "ZAP4024",
+    );
+    assert_code(
+        "def main():\n    auto a = bytearray(\"a\", \"utf-8\", \"strict\", \"x\")\n",
         "ZAP4025",
     );
     // Constructor arg type: a float is neither a count, a str/bytes, nor a list

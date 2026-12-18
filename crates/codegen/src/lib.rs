@@ -3145,7 +3145,13 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             );
             self.declare_rt("zap_str_split", &[p.into(), p.into()], Some(p.into()));
             self.declare_rt("zap_str_join", &[p.into(), p.into()], Some(p.into()));
-            self.declare_rt("zap_str_encode", &[p.into()], Some(p.into()));
+            // str.encode(encoding, errors) / bytes(str, encoding, errors) ->
+            // bytes (#2519); raises LookupError / UnicodeEncodeError.
+            self.declare_rt(
+                "zap_str_encode_to",
+                &[p.into(), p.into(), p.into()],
+                Some(p.into()),
+            );
             // Thin str method set (#971, D-0210). Split family: an `int64`
             // maxsplit trails each split variant (-1 = unlimited).
             self.declare_rt("zap_str_split_ws", &[p.into(), i.into()], Some(p.into()));

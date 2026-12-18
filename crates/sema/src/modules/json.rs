@@ -38,7 +38,12 @@ fn expect_strbytes(checker: &mut Checker, func: &str, arg: &Arg) {
 
 fn check_type(checker: &mut Checker, arg: &Arg, name: &str, types: &[Ty]) {
     let actual = checker.infer(&arg.value);
-    if !types.iter().any(|ty| assignable(&actual, ty)) {
+    expect_one_of(checker, arg, &actual, name, types);
+}
+
+/// Report ZAP4024 unless the already-inferred `actual` fits one of `types`.
+fn expect_one_of(checker: &mut Checker, arg: &Arg, actual: &Ty, name: &str, types: &[Ty]) {
+    if !types.iter().any(|ty| assignable(actual, ty)) {
         let expected = types
             .iter()
             .map(Ty::display)
@@ -202,6 +207,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                         Ty::Named("File".to_string(), vec![]),
                         Ty::Named("TempFile".to_string(), vec![]),
                         Ty::Named("LineReader".to_string(), vec![]),
+                        Ty::Named("StringIO".to_string(), vec![]),
+                        Ty::Named("BytesIO".to_string(), vec![]),
                     ],
                 );
                 if let Some(pf) = args.get(1) {
@@ -219,16 +226,33 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "dump" => {
             if (2..=6).contains(&args.len()) {
                 check_value(checker, &args[0]);
-                check_type(
-                    checker,
-                    &args[1],
-                    "dump stream",
-                    &[
-                        Ty::Named("File".to_string(), vec![]),
-                        Ty::Named("TempFile".to_string(), vec![]),
-                        Ty::Named("Writer".to_string(), vec![]),
-                    ],
-                );
+                // #2509: `dump` writes `str`, so a binary in-memory stream is
+                // rejected up front, where CPython raises TypeError from
+                // `BytesIO.write`. Write `json.dumps(obj).encode()` instead.
+                let stream = checker.infer(&args[1].value);
+                if matches!(&stream, Ty::Named(n, _) if n == "BytesIO") {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        "json dump stream must be a text stream, found BytesIO \
+                         (json.dump writes str; write json.dumps(obj).encode() \
+                         to a BytesIO)"
+                            .to_string(),
+                        expr_span(&args[1].value),
+                    );
+                } else {
+                    expect_one_of(
+                        checker,
+                        &args[1],
+                        &stream,
+                        "dump stream",
+                        &[
+                            Ty::Named("File".to_string(), vec![]),
+                            Ty::Named("TempFile".to_string(), vec![]),
+                            Ty::Named("Writer".to_string(), vec![]),
+                            Ty::Named("StringIO".to_string(), vec![]),
+                        ],
+                    );
+                }
                 check_format(checker, &args[2..]);
             } else {
                 checker.error(

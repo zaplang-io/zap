@@ -254,7 +254,8 @@ status is in [`docs/STABILITY.md`](docs/STABILITY.md); documented behavior is in
 The `json` module decodes UTF-8 input into `JsonValue`, with exact
 integers, optional exact decimals, and positioned `JSONDecodeError`
 diagnostics. Use `json.dumps(value, indent=2, sort_keys=True)` for DOM or
-native Zap values, `json.load` and `json.dump` for streams, and
+native Zap values, `json.load` and `json.dump` for files, readers,
+writers and `io.StringIO` buffers (`json.load` also reads `io.BytesIO`), and
 `json.raw_decode` for an in-memory prefix.
 See the [JSON API](design/0010-json.md#2-dynamic-dom--jsonvalue) and
 [Python differences](docs/PYTHON_DIFFERENCES.md#json-values-1812).
@@ -292,6 +293,14 @@ Native handles are opaque types, not `bytes`: an http response is an
 `process.Popen`, `threading.Thread` and `http.Client` cannot be forged or read
 as data. Module internals (`zlib._…`, `http._pool_…`) are not callable from user
 code. See [opaque native handles](decisions/stdlib/2483-opaque-native-handles.md).
+
+`process.run`, `check_run` and `run_shell` return a `CompletedProcess`
+(`args`, `returncode`, `stdout`, `stderr`, `check_returncode()`), with `-N` for
+a child killed by signal N. Children see only fds 0, 1 and 2 and start with
+default signal handling, and every wait parks its coroutine, so a
+`scope(timeout=...)` can cancel it. `process.Popen` inherits each stream unless
+`stdin=` / `stdout=` / `stderr=True` pipes it. See
+[process runtime behaviour](decisions/stdlib/2058-process-runtime-correctness.md).
 
 ### Exact decimal arithmetic
 

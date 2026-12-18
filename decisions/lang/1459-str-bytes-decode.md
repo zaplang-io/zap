@@ -6,12 +6,15 @@ pr:
 date: 2026-11-25
 domain: lang
 supersedes:
-superseded-by:
+superseded-by: 2523-str-decode-cpython-errors
 ---
 
 # `str(bytes, encoding[, errors])`
 
-**Status:** Locked. Batch B of the overload-parity epic #1386.
+**Status:** Locked. Batch B of the overload-parity epic #1386. The encoding
+names and the error classes below are superseded by
+[#2523](2523-str-decode-cpython-errors.md): unknown names raise `LookupError`
+and strict failures raise `UnicodeDecodeError`, as in CPython.
 
 ## Decision
 

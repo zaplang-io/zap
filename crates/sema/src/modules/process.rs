@@ -1,13 +1,14 @@
 //! `process` module — sema facet (ticket #97, D-0056; subprocess ergonomics
 //! #976, D-0237).
 //!
-//! Blocking capture: `run` / `check_run` / `run_shell` spawn a child, feed an
-//! optional `input`, capture stdout/stderr, wait (with an optional `timeout`
-//! that SIGKILLs on expiry), and return a `(exit_code, stdout, stderr)` tuple.
-//! `check_run` raises `RuntimeError` on a non-zero exit; `run_shell` runs its
-//! `str` command through the system shell. The options (`env`/`cwd`/`timeout`/
-//! `input`/`capture_output`/`merge_stderr`) are keyword-bound via the seam
-//! registry (mirroring Python `subprocess.run`).
+//! Blocking capture: the public `run` / `check_run` / `run_shell` are prelude
+//! functions (`__process_run` / `__process_check_run` / `__process_run_shell`,
+//! reached through the seam callee-rewrite in `zapc_syntax::seam`), so every
+//! argument is type-checked by their declared signatures (#2045) and they
+//! return the prelude `CompletedProcess` (#2052). They drive the internal,
+//! positional-only `_run` (argv) / `_run_shell` (shell string) primitives here,
+//! which spawn, feed stdin, capture, wait and return the
+//! `(returncode, stdout, stderr)` triple.
 //!
 //! Streaming: the prelude `Popen` struct (built by `process.Popen(...)` ⇒
 //! `__process_popen`) drives these internal, positional-only `_popen_*`
@@ -22,7 +23,7 @@ use zapc_sema_types::NativeHandleKind;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, expect_argc_range, ModuleCheck};
+use super::{expect_argc, ModuleCheck};
 use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
@@ -61,13 +62,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         return None;
     }
     Some(match method {
-        // process.run(cmd: list[str], env={}, cwd="", timeout=0.0, input="",
-        // capture_output=True, merge_stderr=False) -> (int64, str, str).
-        // check_run is identical but raises RuntimeError on a non-zero exit;
-        // run_shell takes a `str` command run through the system shell. The
-        // options are keyword-bound (seam registry); `cmd` is the one positional.
-        "run" | "check_run" | "run_shell" => {
-            expect_argc_range(checker, "process", method, args, 1, 7, span);
+        // --- internal blocking-capture primitives (prelude run family) ---
+        // _run(cmd: list[str], env: dict[str,str], cwd: str, timeout: float64,
+        // has_timeout: bool, input: str, has_input: bool, capture: bool,
+        // merge: bool, check: bool) -> (int64, str, str); `_run_shell` takes the
+        // command as one `str`. Arguments are typed by the prelude callers.
+        "_run" | "_run_shell" => {
+            expect_argc(checker, "process", method, args, 10, span);
             Ty::Tuple(vec![Ty::Int64, Ty::Str, Ty::Str])
         }
         // --- internal streaming primitives (prelude `Popen` only; positional) ---
@@ -99,12 +100,23 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_popen(checker, method, args, 2, span);
             Ty::Bytes
         }
-        // _popen_poll(h) -> int64 (exit status, or -256 while still running).
+        // _popen_poll(h) -> int64 (1 once the child has exited, reaping it
+        // without blocking; else 0).
         "_popen_poll" => {
             expect_popen(checker, method, args, 1, span);
             Ty::Int64
         }
-        // _popen_wait(h) -> int64 (blocks, returns the exit status).
+        // _popen_exited(h) -> int64 (1 if already reaped; never reaps itself).
+        "_popen_exited" => {
+            expect_popen(checker, method, args, 1, span);
+            Ty::Int64
+        }
+        // _popen_close(h) — release every pipe the handle still holds.
+        "_popen_close" => {
+            expect_popen(checker, method, args, 1, span);
+            Ty::Unit
+        }
+        // _popen_wait(h) -> int64 (parks, returns the exit status).
         "_popen_wait" => {
             expect_popen(checker, method, args, 1, span);
             Ty::Int64

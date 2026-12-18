@@ -5688,7 +5688,7 @@ int64_t zap_str_eq(void *a, void *b) {
  * **Unicode codepoint** (Python semantics, D-0025) with an ASCII fast path;
  * `char` is a Unicode scalar passed as `i32`. The byte buffer is reachable for
  * byte-level work (SigV4 percent-encoding) via `ord`/iteration on the ASCII
- * fast path and `zap_str_encode` (UTF-8 byte values as a `list[int]`).
+ * fast path and `str.encode()` (a `bytes` value, `zap_str_encode_to`, #2519).
  *
  * Case folding and whitespace stripping are ASCII-only in v1 (documented in
  * SPEC/STABILITY); the full Unicode tables are a follow-up.
@@ -6718,14 +6718,4 @@ void *zap_str_join(void *sepp, void *listp) {
     return zap_str_adopt(buf, total);
 }
 
-/* encode() -> list[int]: the UTF-8 byte values of `s` (0..255). The reachable
- * byte-level view (SigV4 percent-encoding) until the full `bytes` type lands. */
-void *zap_str_encode(void *sp) {
-    const ZapStr *s = (const ZapStr *)sp;
-    void *out = zap_list_new();
-    for (int64_t i = 0; i < s->len; i++) {
-        zap_list_push_i64(out, (int64_t)(unsigned char)s->data[i]);
-    }
-    return out;
-}
 

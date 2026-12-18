@@ -528,6 +528,41 @@ The rest of the codepoint-oriented `str` methods — `find`/`index`,
 `rfind`/`rindex`, `count`, `expandtabs`, char-set `strip`/`lstrip`/`rstrip` — are
 behaviorally faithful to CPython over the shared subset (epic #1638).
 
+### `str.encode`, `bytes(str, encoding)` and `str(bytes, encoding)` (#2519, #2523)
+
+`s.encode(encoding="utf-8", errors="strict")` returns `bytes`, and
+`bytes(source, encoding, errors="strict")` / `bytearray(...)` encode a `str`,
+with CPython's keywords. Before #2519 `str.encode()` returned a `list[int]`
+of the UTF-8 byte values and took no arguments; code that indexed it still
+works, because indexing `bytes` gives an integer. See the
+[encoding decision](../decisions/lang/2519-str-encode-bytes.md). Differences:
+
+- **Three codecs.** `utf-8`, `ascii` and `latin-1`, with CPython's alias
+  names and normalization (`UTF8`, `utf_8`, `us-ascii`, `iso8859-1`, `l1`,
+  ...). Any other name, including `utf-16` and `utf-32`, raises
+  `LookupError("unknown encoding: ...")`.
+- **Handlers.** `strict`, `replace`, `ignore`, `xmlcharrefreplace` and
+  `backslashreplace` behave as in CPython. `surrogateescape` and
+  `surrogatepass` behave like `strict`, since a Zap `str` holds no
+  surrogates. Other names raise `LookupError` when a character needs the
+  handler, as in CPython. Custom handlers (`codecs.register_error`) are not
+  supported.
+- **`UnicodeEncodeError` is a direct `ValueError`** (CPython inserts
+  `UnicodeError`), and carries only its message, which matches CPython's
+  (`'ascii' codec can't encode character '\xe9' in position 1: ordinal not
+  in range(128)`). It has no `encoding` / `object` / `start` / `end` /
+  `reason` attributes.
+- **`bytes(s)` without an encoding** is still UTF-8 (a Zap extension; CPython
+  raises `TypeError`). Spell `s.encode()` for portable code.
+- **Decoding** is `str(b, encoding, errors="strict")`; `bytes.decode` is not
+  provided. It uses the same codec names, raises `LookupError` for an unknown
+  encoding or handler and `UnicodeDecodeError` (a `ValueError`) with CPython's
+  message for a strict failure, and supports `replace`, `ignore` and
+  `backslashreplace`. `surrogateescape` / `surrogatepass` act as `strict`
+  (CPython would produce lone surrogates); `xmlcharrefreplace` raises
+  CPython's `TypeError`. See the
+  [decode decision](../decisions/lang/2523-str-decode-cpython-errors.md).
+
 ### `base64` module (#1923)
 
 `base64.decode` and `base64.urlsafe_decode` accept a final group of two or
@@ -720,13 +755,21 @@ that is not a string, as `1 in {"a": 1}` is in Python. An index may be
 ### JSON streams and input encoding (#1813)
 
 `json.load(fp, *, parse_float="float")` reads from the current position to
-EOF. `json.dump(v, fp, ...)` writes to a text stream and leaves its
+EOF. `json.dump(obj, fp, ...)` writes to a text stream and leaves its
 lifetime to the caller. Zap exposes prefix decoding as
 `json.raw_decode(s, idx=0, *, parse_float="float")`, returning the DOM and
 exclusive character offset without consuming trailing whitespace. A Zap
 string has no character index, so finding `idx` scans the bytes before
 it (eight at a time); the rest of each call touches only the decoded
 document.
+
+`json.load` also reads `io.StringIO` and `io.BytesIO`, and `json.dump`
+writes to `io.StringIO`, at the buffer's current position, as in Python.
+`json.dump` to an `io.BytesIO` is a compile-time error (ZAP4024) where
+Python raises `TypeError`; write `json.dumps(obj).encode()` to it instead.
+A dump encodes the whole document before writing, so a value that cannot
+be encoded leaves the stream unchanged; Python may have written a prefix.
+See the [in-memory stream decision](../decisions/stdlib/2509-json-in-memory-streams.md).
 
 String input rejects an initial BOM. Bytes and bytearray input accept an
 optional UTF-8 BOM. UTF-16 and UTF-32 data require explicit conversion
@@ -1513,6 +1556,44 @@ use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)
   leaves `os.write(1, ...)` unordered and does not flush stdout before stderr
   writes. An `io.writer(1)` keeps its own buffer: its bytes appear when it is
   flushed or closed (or at exit), not merged into `print`'s buffer.
+
+### `process` (`subprocess`) runtime behaviour (epic #2058; decisions/stdlib/2058-process-runtime-correctness.md)
+
+- **Result.** `process.run` / `check_run` / `run_shell` return a
+  `CompletedProcess` with CPython's `args`, `returncode`, `stdout`, `stderr` and
+  `check_returncode()`. `args` is a `list[str]` (`[cmd]` for `run_shell`, where
+  CPython keeps the string). `stdout` / `stderr` are `str` and are `""` when not
+  captured (CPython: `None`); `check_returncode()` raises `RuntimeError`
+  (CPython: `CalledProcessError`). Unlike CPython's result, it also unpacks in
+  field order: `auto args, code, out, err = process.run(...)`.
+- **Signal deaths** are `-N`, as in CPython. `Popen.poll()` /
+  `Popen.returncode()` are methods returning `Optional[int64]` (CPython:
+  `poll()` and the `returncode` attribute); `pid()` is a method.
+- **Options.** `check_run` is `run(..., check=True)` and `run_shell` is
+  `run(..., shell=True)`. `timeout` is `None` (wait forever) or seconds as an
+  int or float; zero or negative raises `TimeoutError` at once. `input=None`
+  inherits stdin and `input=""` gives EOF. `merge_stderr=True` is
+  `stderr=STDOUT`; `env` augments the inherited environment (D-0237).
+- **Descriptors and signals.** Children receive only fds 0, 1 and 2
+  (`close_fds=True`) and start with an empty signal mask and default
+  dispositions (`restore_signals=True`); `pass_fds` is not offered. On glibc
+  older than 2.34 a descriptor the program opened without close-on-exec can
+  still reach a child.
+- **Capture.** On POSIX output is read to end-of-file through pipes, as in
+  CPython, so a background grandchild that keeps stdout open makes `run` wait
+  for it. Windows captures into temp files, so there the capture ends when the
+  direct child exits and later grandchild output is lost.
+- **Waiting and cancellation.** `run` and `Popen.wait()` park the coroutine
+  (Linux: the child's pidfd on the netpoller), so other coroutines keep running.
+  A cancelled scope makes `run` kill and reap the child before raising
+  `Cancelled`; a cancelled `Popen.wait()` raises and leaves the child running.
+  On macOS and on the native main thread the wait polls in short blocking naps.
+- **`Popen` streams.** Each stream is inherited unless `stdin=True` /
+  `stdout=True` / `stderr=True` pipes it (CPython: `stdin=PIPE`, ...). Reading
+  a stream that was not piped returns `b""` (CPython: `proc.stdout` is
+  `None`). `wait()` leaves unread output readable. `close()` (or the older
+  `close_()`, #2525) releases the pipes (CPython releases them with `with`). Streaming
+  `Popen` is POSIX-only (D-0237).
 
 ### Recursion and stack limits (#1896)
 

@@ -13828,6 +13828,35 @@ impl<'a> FnLower<'a> {
                 });
                 return Ok((d, Ty::Ptr));
             }
+            if (fname == "bytes" || fname == "bytearray")
+                && (args.len() > 1 || args.iter().any(|a| a.name.is_some()))
+            {
+                // bytes(source, encoding, errors="strict") / bytearray(...)
+                // (#2519): sema checked the source is a str and an encoding is
+                // present (or only `source=` was named, the one-argument form).
+                let bound = bind_builtin_args(args, &["source", "encoding", "errors"]);
+                let src = bound[0].ok_or_else(|| err("bytes() requires a source"))?;
+                let (v, vt) = self.expr(&src.value)?;
+                let b = if bound[1].is_some() {
+                    self.lower_str_encode(v, bound[1], bound[2])?
+                } else {
+                    // `bytes(source=x)`: the one-argument conversion.
+                    match vt {
+                        Ty::Ptr | Ty::Bytes => v,
+                        _ => return Err(err("bytes(source=...) supports a str or bytes source")),
+                    }
+                };
+                if fname == "bytes" {
+                    return Ok((b, Ty::Bytes));
+                }
+                let d = self.new_value(Ty::ByteArray);
+                self.emit(Inst::Call {
+                    dest: Some(d),
+                    func: "zap_bytearray_from_bytes".to_string(),
+                    args: vec![b],
+                });
+                return Ok((d, Ty::ByteArray));
+            }
             if fname == "bytes" {
                 // bytes(): empty; bytes(str): the UTF-8 bytes (shares the ZapStr
                 // buffer — both are immutable); bytes(list[int64]): one byte per
@@ -25548,6 +25577,9 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "concurrent.BrokenThreadPool" => 56,
         "argparse.ArgumentError" => 57,
         "json.JSONDecodeError" => 58,
+        // #2519: `UnicodeEncodeError` ⊂ ValueError (strict encode fault). Must
+        // match the zaprt.c enum + zap_exception_parent.
+        "UnicodeEncodeError" => 59,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,
@@ -26246,6 +26278,33 @@ fn parse_int_lit_opt(s: &str) -> Option<i64> {
     } else {
         clean.parse::<i64>().ok()
     }
+}
+
+/// Bind a built-in call's arguments to `params` by position, then keyword
+/// (#2519) — the lowering twin of sema's `Checker::bind_builtin_args`, which
+/// has already rejected unknown, repeated and surplus arguments.
+pub(crate) fn bind_builtin_args<'x>(
+    args: &'x [ast::Arg],
+    params: &[&str],
+) -> Vec<Option<&'x ast::Arg>> {
+    let mut slots: Vec<Option<&'x ast::Arg>> = vec![None; params.len()];
+    let mut next_pos = 0;
+    for a in args {
+        match &a.name {
+            None => {
+                if next_pos < slots.len() {
+                    slots[next_pos] = Some(a);
+                }
+                next_pos += 1;
+            }
+            Some(name) => {
+                if let Some(i) = params.iter().position(|p| p == name) {
+                    slots[i] = Some(a);
+                }
+            }
+        }
+    }
+    slots
 }
 
 #[cfg(test)]

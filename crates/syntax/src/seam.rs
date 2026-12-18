@@ -64,6 +64,20 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
     // opaque runtime handle. Same callee-rewrite sugar as `http.Client`:
     // `process.Popen(...)` → `__process_popen(...)`, args carried through.
     ("process", "Popen", "__process_popen", "Popen"),
+    // The blocking run family (#2045, #2052): `process.run(...)` /
+    // `check_run(...)` / `run_shell(...)` are prelude functions, so the prelude
+    // signature type-checks and binds every argument (positional or keyword);
+    // they return the prelude `CompletedProcess`, which is also constructible
+    // and spellable as `process.CompletedProcess`.
+    ("process", "run", "__process_run", ""),
+    ("process", "check_run", "__process_check_run", ""),
+    ("process", "run_shell", "__process_run_shell", ""),
+    (
+        "process",
+        "CompletedProcess",
+        "__process_completed",
+        "CompletedProcess",
+    ),
     // collections (#972, epic #966) — Python-`collections` conveniences, each a
     // generic prelude struct over the built-in `dict`/`list`. The surface names
     // match Python; the backing prelude structs are renamed so `Counter` does
@@ -139,6 +153,22 @@ pub fn seam_source_type_name(bare: &str) -> Option<String> {
     SEAM_GENERIC_CTORS
         .iter()
         .find(|(_, t, _, b)| *b == bare && *t != bare)
+        .map(|(m, t, _, _)| format!("{m}.{t}"))
+}
+
+/// The source spelling `module.name` of a call to an internal prelude factory
+/// (`__process_run` → `process.run`, `__process_popen` → `process.Popen`),
+/// for argument diagnostics on a call the user wrote module-qualified (#2045).
+/// Only `__`-prefixed factories map: a bare public constructor such as `deque`
+/// keeps its own name. The first row for a factory wins (`concurrent.Executor`
+/// and `concurrent.ThreadPoolExecutor` share one).
+pub fn seam_source_callee_name(factory: &str) -> Option<String> {
+    if !factory.starts_with("__") {
+        return None;
+    }
+    SEAM_GENERIC_CTORS
+        .iter()
+        .find(|(_, _, ctor, _)| *ctor == factory)
         .map(|(m, t, _, _)| format!("{m}.{t}"))
 }
 

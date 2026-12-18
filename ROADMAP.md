@@ -120,6 +120,12 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   threading handles are distinct opaque types, and module `_*` internals are
   prelude-only
   ([#2483](decisions/stdlib/2483-opaque-native-handles.md)).
+- **`process` runtime correctness** (epic #2058, PR 1: #2045 #2046 #2047
+  #2048 #2049 #2051 #2052) — typed run family returning `CompletedProcess`,
+  `-N` signal status, children with clean descriptors and signals, pipe
+  capture to end-of-file, parked and cancellable child waits, and inherited
+  `Popen` streams by default
+  ([#2058](decisions/stdlib/2058-process-runtime-correctness.md)).
 - **Call binding and `close`** (#2524, #2525; found under epic #2058) — sema
   reports a missing required argument or a duplicate keyword at the call, and
   `close` is no longer reserved, so types define Python's `close()`

@@ -250,9 +250,11 @@ left operand tests subsequence membership (#1355). `==`/`!=`
 and ordering are byte-wise; `b1 + b2` concatenates. Construct it with the
 `b"..."` literal (its content is the UTF-8 encoding of the escaped text — there
 is no `\xNN` escape yet, so arbitrary non-UTF-8 bytes use `bytes([...])`),
-`bytes(s)` (UTF-8 encode), `bytes([…])` (from a `list` of ints in `0..=255`), or
-`bytes()` (empty). `str(b)` decodes the bytes as UTF-8, raising on invalid
-UTF-8. Encoding codecs live in the `base64` and `hex` modules (§8). String
+`bytes(s)` / `s.encode()` (UTF-8 encode; `s.encode(encoding, errors)` and
+`bytes(s, encoding, errors)` for ascii / latin-1, #2519), `bytes([…])` (from a
+`list` of ints in `0..=255`), or `bytes()` (empty). `str(b, "utf-8")` decodes
+the bytes, raising `UnicodeDecodeError` on invalid input (#1459, #2523);
+one-argument `str(b)` renders the `b'…'` repr (#2178). Encoding codecs live in the `base64` and `hex` modules (§8). String
 slices are cheap **views** (strings are immutable).
 
 ```python
@@ -261,9 +263,9 @@ print(s[0])          # 'h'  (a char)
 print(s[1:3])        # "él" (a view)
 for ch in s:
     print(ch)
-auto raw = bytes(s)  # UTF-8 bytes (a `bytes` value)
-print(raw[0])        # 104   (a byte, as int64)
-print(str(raw))      # "héllo" (UTF-8 decode)
+auto raw = s.encode()  # UTF-8 bytes (a `bytes` value)
+print(raw[0])          # 104   (a byte, as int64)
+print(str(raw, "utf-8"))  # "héllo" (UTF-8 decode)
 auto blob = bytes([0, 255, 16])
 print(sum(blob))      # 271  (byte values reduced to int64)
 print(sorted(blob))   # [0, 16, 255]  (a list[int64])
@@ -1033,8 +1035,8 @@ Value ⇄ string conversion builtins (#285/#282, D-0026):
 
 | Builtin | Result | Notes |
 |---|---|---|
-| `str(x)` | `str` | renders an int/float/bool/char/str; decodes `bytes` as UTF-8 (raises on invalid); user types → Display protocol, #274 |
-| `bytes(x)` | `bytes` | `bytes()` empty · `bytes(str)` UTF-8 encode · `bytes(list[int])` each byte `0..=255` (#337) |
+| `str(x)` | `str` | renders an int/float/bool/char/str; `bytes` renders its `b'…'` repr (#2178); `str(b, encoding, errors="strict")` decodes (utf-8 / ascii / latin-1; unknown codec → `LookupError`, strict failure → `UnicodeDecodeError`, #1459, #2523); user types → Display protocol, #274 |
+| `bytes(x)` | `bytes` | `bytes()` empty · `bytes(str)` UTF-8 encode · `bytes(str, encoding, errors="strict")` encode (#2519) · `bytes(list[int])` each byte `0..=255` (#337) |
 | `int(s)` | `int64` | parses a decimal integer; raises a catchable `ValueError` on a malformed string (#456) |
 | `float(s)` | `float64` | parses a float; faults on a malformed string (also converts a number/bool) |
 | `bool(x)` | `bool` | Python truthiness: a number/char is false at zero, a str false when empty, a bool is itself |
@@ -1061,7 +1063,7 @@ count, `round(f, ndigits)` returns a Fraction.
 > `len(s)` currently returns the **byte** length (it equals the codepoint count
 > for ASCII). A codepoint-based `len(str)` is pending the `str`/`bytes`
 > representation split (#284). The reachable byte view for byte-level work (e.g.
-> SigV4 percent-encoding) is `s.encode()`, a `list[int]` of the UTF-8 bytes.
+> SigV4 percent-encoding) is `s.encode()`, the UTF-8 `bytes` (#2519).
 
 ### 9.2 Methods (ticket #284)
 
@@ -1077,7 +1079,7 @@ String operations are **methods on `str`** (there is no `strings` module):
 | `s.rfind(sub)` / `s.rindex(sub)` | `int` | last-match codepoint index (#1630); `rfind` → -1, `rindex` raises when absent; empty `sub` → `len(s)` |
 | `s.replace(old, new)` | `str` | all occurrences |
 | `s.startswith(p)` / `s.endswith(p)` / `s.contains(sub)` | `bool` | |
-| `s.encode()` | `list[int]` | UTF-8 byte values |
+| `s.encode(encoding="utf-8", errors="strict")` | `bytes` | utf-8 / ascii / latin-1; unknown codec → `LookupError`, unencodable character → `UnicodeEncodeError` (#2519) |
 
 The position- and character-oriented methods operate in **codepoints**, not
 UTF-8 bytes, consistent with indexing, slicing and `len` (#1638): `find`/`index`

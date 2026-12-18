@@ -103,14 +103,20 @@ b'hello'
 0
 b'E'
 0
--256
+False
+False
 0
 0
-143
+0
+-15
 == case: process_run ==
 0
 hello world
 
+3
+/bin/echo
+0
+0
 == case: process_run_options ==
 0
 hello

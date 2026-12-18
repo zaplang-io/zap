@@ -353,11 +353,11 @@ def c11_main():
     if sys.platform() == "win32":
         child = ["cmd.exe", "/D", "/C", "set", key]
     os.setenv(key, "child-value")
-    auto set_code, set_out, set_err = process.run(child)
-    print(set_code == 0 and "child-value" in set_out)
+    auto set_run = process.run(child)
+    print(set_run.returncode == 0 and "child-value" in set_run.stdout)
     os.unsetenv(key)
-    auto unset_code, unset_out, unset_err = process.run(child)
-    print(unset_code != 0 and len(unset_out) == 0)
+    auto unset_run = process.run(child)
+    print(unset_run.returncode != 0 and len(unset_run.stdout) == 0)
 
     try:
         os.putenv(key, "\0not-a-value")
