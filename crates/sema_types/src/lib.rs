@@ -168,11 +168,13 @@ pub enum NativeHandleKind {
     /// `malloc` address, an `I64` at the IR level). Spelled
     /// `process.PopenHandle`.
     Popen,
+    /// The traced cursor behind XML parsing and incremental input.
+    XmlCursor,
 }
 
 impl NativeHandleKind {
     /// Every kind, in declaration order (for exhaustive tests).
-    pub const ALL: [NativeHandleKind; 9] = [
+    pub const ALL: [NativeHandleKind; 10] = [
         NativeHandleKind::ZlibCompress,
         NativeHandleKind::ZlibDecompress,
         NativeHandleKind::GzipCodec,
@@ -182,6 +184,7 @@ impl NativeHandleKind {
         NativeHandleKind::HttpWriter,
         NativeHandleKind::HttpPool,
         NativeHandleKind::Popen,
+        NativeHandleKind::XmlCursor,
     ];
 
     /// Whether the handle is a non-GC `malloc` address carried as an `int64`
@@ -203,6 +206,7 @@ impl NativeHandleKind {
             NativeHandleKind::HttpWriter => "http.ResponseWriter",
             NativeHandleKind::HttpPool => "http.Pool",
             NativeHandleKind::Popen => "process.PopenHandle",
+            NativeHandleKind::XmlCursor => "xml.Cursor",
         }
     }
 

@@ -30,7 +30,7 @@
 //! `ConcurrentStack` siblings are a documented follow-up, D-0202) — is a single
 //! row here.
 
-use crate::ast::Expr;
+use crate::ast::{Arg, Expr};
 
 /// The seam-exposed prelude generic collections that admit module-qualified
 /// construction `module.Type[T](...)`, each mapped to the bare prelude free
@@ -116,6 +116,30 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
         "__concurrent_as_completed",
         "",
     ),
+    ("xml", "element", "__xml_element", "XmlElement"),
+    ("xml", "Element", "__xml_element", "XmlElement"),
+    ("xml", "subelement", "__xml_subelement", ""),
+    ("xml", "SubElement", "__xml_subelement", ""),
+    ("xml", "iselement", "__xml_iselement", ""),
+    ("xml", "dumps", "__xml_dumps", ""),
+    ("xml", "tostring", "__xml_tostring", ""),
+    ("xml", "tostringlist", "__xml_tostringlist", ""),
+    ("xml", "dump", "__xml_dump_stdout", ""),
+    ("xml", "indent", "__xml_indent", ""),
+    ("xml", "escape", "__xml_escape", ""),
+    ("xml", "unescape", "__xml_unescape", ""),
+    ("xml", "quoteattr", "__xml_quoteattr", ""),
+    ("xml", "comment", "__xml_comment", ""),
+    ("xml", "Comment", "__xml_comment", ""),
+    ("xml", "processing_instruction", "__xml_pi", ""),
+    ("xml", "ProcessingInstruction", "__xml_pi", ""),
+    ("xml", "PI", "__xml_pi", ""),
+    ("xml", "parse_file", "__xml_parse_file", ""),
+    ("xml", "load", "__xml_load", ""),
+    ("xml", "write", "__xml_write", ""),
+    ("xml", "fromstringlist", "__xml_fromstringlist", ""),
+    ("xml", "XMLPullParser", "__xml_pull_parser", "XmlPullParser"),
+    ("xml", "iterparse", "__xml_iterparse", ""),
     ("collections", "deque", "deque", "deque"),
     ("collections", "ChainMap", "new_chain_map", "ChainMap"),
     ("collections", "Counter", "new_counter", "CounterMap"),
@@ -235,6 +259,33 @@ pub fn desugar_seam_ctor_callee(callee: &Expr) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// Resolve the result type of XML serialization from a literal Unicode
+/// encoding. Nonliteral encodings use the byte-returning entry point.
+pub fn desugar_seam_call_callee(callee: &Expr, args: &[Arg]) -> Option<Expr> {
+    if let Expr::Attr { base, name, span } = callee {
+        if matches!(base.as_ref(), Expr::Name(module, _) if module == "xml")
+            && matches!(name.as_str(), "tostring" | "tostringlist")
+        {
+            let encoding = args
+                .iter()
+                .find(|arg| arg.name.as_deref() == Some("encoding"))
+                .or_else(|| args.iter().filter(|arg| arg.name.is_none()).nth(1));
+            if encoding.is_some_and(|arg| matches!(
+                &arg.value,
+                Expr::Str { value, bytes: false, fstring: false, .. } if value.eq_ignore_ascii_case("unicode")
+            )) {
+                let helper = if name == "tostring" {
+                    "__xml_tostring_unicode"
+                } else {
+                    "__xml_tostringlist_unicode"
+                };
+                return Some(Expr::Name(helper.into(), *span));
+            }
+        }
+    }
+    desugar_seam_ctor_callee(callee)
 }
 
 /// Implementation names for the opaque synchronization types.

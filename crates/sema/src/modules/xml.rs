@@ -1,21 +1,18 @@
 //! `xml` module — sema facet (ticket #351, D-0085).
 //!
-//! Core XML DOM for the AWS rest-xml / query protocols. The public surface is
-//! `xml.parse(str|bytes) -> XmlElement` (the DOM root; `XmlElement`/`XmlAttr` are
-//! compiler-known prelude structs), `xml.dumps(XmlElement) -> str` (deterministic
-//! serialization) and `xml.element(str) -> XmlElement` (a fresh empty element).
-//! The tree build and serialize walk live in Zap prelude functions (see
-//! `zapc_syntax::parser::PRELUDE_SRC`) that drive a C tokenizer through the
-//! internal `xml._lex_*` cursor primitives plus the `_esc_*`/`_join` helpers, so
-//! XML<->XmlElement construction stays in compiler-emitted code and the runtime
-//! never depends on the DOM layout (design/0033-xml.md).
+//! Content parsing accepts str or bytes. The prelude owns the public DOM,
+//! iteration, file and serialization APIs. This facet types its internal
+//! tokenizer and escaping calls.
 
 use zapc_diag::ErrorCode;
+use zapc_sema_types::NativeHandleKind;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
 use super::ModuleCheck;
 use crate::{assignable, expr_span, Checker, Ty};
+
+const CURSOR: Ty = Ty::NativeHandle(NativeHandleKind::XmlCursor);
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "xml", check };
 
@@ -66,7 +63,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     }
     match method {
         // xml.parse(s: str|bytes) -> XmlElement (the DOM root).
-        "parse" => {
+        "parse" | "fromstring" | "XML" => {
             if args.len() != 1 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -78,58 +75,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Named("XmlElement".to_string(), vec![]))
         }
-        // xml.dumps(e: XmlElement) -> str (deterministic serialization).
-        "dumps" => {
-            if args.len() != 1 {
-                checker.error(
-                    ErrorCode::ZAP4025,
-                    format!("xml.dumps(e) takes 1 argument, found {}", args.len()),
-                    span,
-                );
-            } else {
-                let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Named("XmlElement".to_string(), vec![])) {
-                    checker.error(
-                        ErrorCode::ZAP4024,
-                        format!("xml.dumps() expects an XmlElement, found {}", t.display()),
-                        expr_span(&args[0].value),
-                    );
-                }
-            }
-            Some(Ty::Str)
-        }
-        // xml.element(name: str) -> XmlElement (fresh empty element).
-        "element" => {
-            if args.len() != 1 {
-                checker.error(
-                    ErrorCode::ZAP4025,
-                    format!("xml.element(name) takes 1 argument, found {}", args.len()),
-                    span,
-                );
-            } else {
-                let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Str) {
-                    checker.error(
-                        ErrorCode::ZAP4024,
-                        format!("xml.element() expects a str name, found {}", t.display()),
-                        expr_span(&args[0].value),
-                    );
-                }
-            }
-            Some(Ty::Named("XmlElement".to_string(), vec![]))
-        }
-        // Internal tokenizer-cursor primitive: xml._lex_new(s) -> bytes (handle).
+        // Internal tokenizer cursor over string or byte input.
         "_lex_new" => {
-            if args.len() != 1 {
-                checker.error(
-                    ErrorCode::ZAP4025,
-                    format!("xml._lex_new(s) takes 1 argument, found {}", args.len()),
-                    span,
-                );
+            if args.len() != 2 {
+                checker.error(ErrorCode::ZAP4025, "xml._lex_new() takes 2 arguments", span);
             } else {
                 expect_strbytes(checker, "_lex_new", &args[0]);
+                checker.infer(&args[1].value);
             }
-            Some(Ty::Bytes)
+            Some(CURSOR)
         }
         // xml._lex_next(h) -> int64 token kind.
         "_lex_next" => {
@@ -140,6 +94,50 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "_lex_name" | "_lex_value" => {
             expect_one(checker, method, args, span);
             Some(Ty::Str)
+        }
+        "_lex_offset" => {
+            expect_one(checker, method, args, span);
+            Some(Ty::Int64)
+        }
+        "_lex_fail" => {
+            if args.len() != 4 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "xml._lex_fail() takes 4 arguments",
+                    span,
+                );
+            }
+            for arg in args {
+                checker.infer(&arg.value);
+            }
+            Some(Ty::Unit)
+        }
+        "_valid_name" => {
+            expect_one(checker, method, args, span);
+            Some(Ty::Bool)
+        }
+        "_stream_new" => {
+            if !args.is_empty() {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "xml._stream_new() takes no arguments",
+                    span,
+                );
+            }
+            Some(CURSOR)
+        }
+        "_stream_feed" => {
+            if args.len() != 3 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "xml._stream_feed() takes 3 arguments",
+                    span,
+                );
+            }
+            for arg in args {
+                checker.infer(&arg.value);
+            }
+            Some(Ty::Unit)
         }
         // Serializer helpers: text/attribute escaping and fragment join.
         "_esc_text" | "_esc_attr" | "_join" => {

@@ -1334,6 +1334,7 @@ static const char *zap_log_builtin_exception_name(int64_t type) {
         [ZAP_EXC_ARGUMENT_ERROR] = "ArgumentError",
         [ZAP_EXC_JSON_DECODE_ERROR] = "JSONDecodeError",
         [ZAP_EXC_UNICODE_ENCODE_ERROR] = "UnicodeEncodeError",
+        [ZAP_EXC_XML_PARSE_ERROR] = "ParseError",
     };
     return type > 0 && (size_t)type < sizeof names / sizeof *names && names[type]
         ? names[type] : "Exception";

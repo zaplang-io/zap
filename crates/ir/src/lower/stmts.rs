@@ -4538,18 +4538,20 @@ impl<'a> FnLower<'a> {
                 }
                 // `for x in <user iterable>` — the general D-0048 protocol.
                 if let Ty::Struct(sid) = lty {
-                    let name = match target {
-                        Expr::Name(n, _) => n.clone(),
-                        _ => {
-                            return Err(err(
-                                "only a simple loop variable is supported by codegen yet",
-                            ))
+                    return self.drive_iteration(lst, sid, |s, value, ty| {
+                        match target {
+                            Expr::Name(name, _) => {
+                                let slot = s.alloca(ty);
+                                s.store(slot, value);
+                                s.declare(name, slot, ty);
+                            }
+                            Expr::Tuple(elems, _) => s.bind_tuple_loop_target(elems, value, ty)?,
+                            _ => {
+                                return Err(err(
+                                    "a struct iterator requires a name or tuple loop target",
+                                ))
+                            }
                         }
-                    };
-                    return self.drive_iteration(lst, sid, |s, v, ty| {
-                        let slot = s.alloca(ty);
-                        s.store(slot, v);
-                        s.declare(&name, slot, ty);
                         for st in &body.stmts {
                             s.stmt(st)?;
                         }

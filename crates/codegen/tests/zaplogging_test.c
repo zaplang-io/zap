@@ -47,6 +47,7 @@ enum { ZAP_EXC_BASE = 1, ZAP_EXC_EXCEPTION = 2, ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC
     ZAP_EXC_JSON_DECODE_ERROR = 58,
     /* #2519: str.encode strict failure, also indexed by that table. */
     ZAP_EXC_UNICODE_ENCODE_ERROR = 59,
+    ZAP_EXC_XML_PARSE_ERROR = 60,
 };
 
 typedef struct { int64_t len; int64_t *data; } ZapList;
@@ -625,6 +626,7 @@ int main(void) {
     test_callback_plan();
     assert(strcmp(zap_log_exception_name(ZAP_EXC_ITIMER_ERROR), "ItimerError") == 0);
     assert(strcmp(zap_log_exception_name(ZAP_EXC_ARGUMENT_ERROR), "ArgumentError") == 0);
+    assert(strcmp(zap_log_exception_name(ZAP_EXC_XML_PARSE_ERROR), "ParseError") == 0);
     assert(strcmp(zap_log_exception_name(ZAP_EXC_VALUE_ERROR), "ValueError") == 0);
     assert(strcmp(zap_log_exception_name(INT64_MAX), "Exception") == 0);
     return 0;

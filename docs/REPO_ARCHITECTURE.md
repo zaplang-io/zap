@@ -156,6 +156,12 @@ symbols each stdlib module needs are declared in `crates/codegen/src/modules/`.
 
 ## Standard library
 
+XML keeps its tokenizer and incremental input cursor in
+`crates/codegen/src/runtime/xml.inc.c`. The cursor traces its source and
+stores token slices as offsets. `crates/syntax/src/xml_prelude.zap` implements
+the tree, namespace resolution, ElementPath, serialization, and file adapters.
+See the [XML design](../design/0033-xml.md).
+
 Built-in, compiler-known namespaced modules (`os`, `io`, `time`, `net`, …) are
 implemented through a **three-facet module seam** (I#121, D-0056/D-0058). A
 module is *parallel-addable*: adding one means creating a `<name>.rs` in each

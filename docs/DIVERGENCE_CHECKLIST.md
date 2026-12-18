@@ -75,3 +75,11 @@ intentional divergence (a `D-00xx` line + a conformance case that pins it).
 * **Unintended divergence you can't fix in this PR:** file it, add a `TODO` row
   to `CLAIMS.md` flagged `(impl gap …)`, and call it out in the PR description —
   do not pin the buggy behavior as a passing case.
+
+## XML module
+
+Check raw names with default and prefixed namespace aliases, qualified
+attributes, optional lookup results, ordered attributes, and XML whitespace
+round-trips. Pin the documented depth limit, strict errors, the local namespace
+policy, and the difference between content and file entry points.
+[XML parity decision](../decisions/stdlib/2106-xml-parity.md)
