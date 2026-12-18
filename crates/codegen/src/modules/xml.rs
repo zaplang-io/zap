@@ -22,6 +22,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_xml_lex_fail", &[p.into(), p.into()], None);
     cg.declare_rt("zap_xml_error_line", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_xml_error_column", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_xml_valid_name", &[p.into()], Some(i.into()));
     // Serializer helpers: text / attribute-value escaping (the join reuses
     // zap_json_join).
     cg.declare_rt("zap_xml_esc_text", &[p.into()], Some(p.into()));

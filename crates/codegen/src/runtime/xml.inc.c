@@ -116,6 +116,11 @@ static int64_t zap_xml_name_end(const char *d, int64_t n, int64_t i) {
     return i;
 }
 
+int64_t zap_xml_valid_name(void *sp) {
+    ZapStr *s = sp;
+    return s->len > 0 && zap_xml_name_end(s->data, s->len, 0) == s->len;
+}
+
 static int64_t zap_xml_bad(ZapXmlLex *lx, int64_t pos, const char *message) {
     lx->token_start = pos;
     lx->error = message;

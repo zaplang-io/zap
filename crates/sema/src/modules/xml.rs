@@ -147,6 +147,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Unit)
         }
+        "_valid_name" => {
+            expect_one(checker, method, args, span);
+            Some(Ty::Bool)
+        }
         // Serializer helpers: text/attribute escaping and fragment join.
         "_esc_text" | "_esc_attr" | "_join" => {
             expect_one(checker, method, args, span);

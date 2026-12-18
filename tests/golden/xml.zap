@@ -394,7 +394,54 @@ def xml_namespaces():
     for source in ["<r xmlns:p=''/>", "<r xmlns:xml='urn:wrong'/>", "<r xmlns:xmlns='urn:wrong'/>", "<r xmlns:p='urn:x' xmlns:q='urn:x' p:a='1' q:a='2'/>"]:
         rejects_xml(source)
 
+def xml_paths():
+    auto root = xml.parse("<r><g><b k='1'>a<i/>b</b><b k='2'><c>t</c></b><b/></g><g><b k='3'>z</b></g></r>")
+    assert root.find(".").unwrap() is root
+    assert root.find("..").is_none()
+    assert root.find("g/b/..").unwrap() is root.children[0]
+    assert len(root.findall("g/b/..")) == 2
+    assert len(root.findall("g/*")) == 4
+    assert len(root.findall(".//b")) == 4
+    assert len(root.findall(".//b[@k]")) == 3
+    assert root.find(".//b[@k='2']").unwrap().children[0].text == "t"
+    assert len(root.findall(".//b[@k!='2']")) == 2
+    assert root.find(".//b[c]").unwrap().name == "b"
+    assert len(root.findall(".//b[c='t']")) == 1
+    assert len(root.findall(".//b[c!='t']")) == 0
+    assert root.find(".//b[.='ab']").unwrap().text == "a"
+    assert len(root.findall("g/b[2]")) == 1
+    assert len(root.findall("g/b[last()]")) == 2
+    assert len(root.findall("g/b[last()-1]")) == 1
+    assert root.findtext("g/b/c").unwrap() == "t"
+    assert root.findtext("missing").is_none()
+    assert root.findtext("missing", default="fallback").unwrap() == "fallback"
+    assert root.findtext("g/b[c]", default="fallback").unwrap() == ""
+    auto namespaced = xml.parse("<r><n:a xmlns:n='https://example.invalid/ns' n:x='v'/></r>")
+    assert len(namespaced.findall("{https://example.invalid/ns}*")) == 1
+    assert len(namespaced.findall("{*}a")) == 1
+    dict[str, str] ns = {"q": "https://example.invalid/ns"}
+    assert namespaced.find("q:a[@q:x='v']", namespaces=ns).is_some()
+    list[str] tags = []
+    for node in root.iter("b"):
+        tags.append(node.get_attr("k").unwrap_or("-"))
+    assert ",".join(tags) == "1,2,-,3"
+    list[str] pieces = []
+    for piece in root.itertext():
+        pieces.append(piece)
+    assert "|".join(pieces) == "a|b|t|z"
+    assert len(root.findall("missing/child")) == 0
+    auto lazy = root.iterfind(".//b")
+    auto first, found = lazy.__next__()
+    assert found and first.get_attr("k").unwrap() == "1"
+    for path in ["", "/g", "g///b", "g[b", "g[b[]]", ".//.", "g[@x=1]", "g[0]", "g[2:3]", "g|b", "{u"]:
+        try:
+            root.find(path)
+        except ValueError:
+            continue
+        raise AssertionError("unsupported XML path was accepted")
+
 def main():
+    xml_paths()
     xml_namespaces()
     xml_mixed()
     xml_depth()

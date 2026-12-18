@@ -10,7 +10,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_ret, call_void, lower_args};
+use super::support::{call_bool, call_ret, call_void, lower_args};
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -68,6 +68,7 @@ fn lower(
         "_lex_name" => call_ret(lowerer, "zap_xml_lex_name", a, Ty::Ptr, false),
         "_lex_value" => call_ret(lowerer, "zap_xml_lex_value", a, Ty::Ptr, false),
         "_lex_fail" => call_void(lowerer, "zap_xml_lex_fail", a, true),
+        "_valid_name" => call_bool(lowerer, "zap_xml_valid_name", a),
         // Serializer helpers (text/attr escaping, fragment join).
         "_esc_text" => call_ret(lowerer, "zap_xml_esc_text", a, Ty::Ptr, false),
         "_esc_attr" => call_ret(lowerer, "zap_xml_esc_attr", a, Ty::Ptr, false),

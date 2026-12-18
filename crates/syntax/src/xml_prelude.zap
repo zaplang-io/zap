@@ -18,19 +18,34 @@ struct XmlElement:
     bool _resolved_namespace = False
 
     def find(self, str name, Optional[dict[str, str]] namespaces = None) -> Optional[XmlElement]:
-        auto query = __xml_lookup_name(name, namespaces, False)
-        for child in self.children:
-            if __xml_matches(child.name, child.namespace, query):
-                return Optional.Some(child)
+        for hit in self.iterfind(name, namespaces):
+            return Optional.Some(hit)
         return Optional.None
 
     def find_all(self, str name, Optional[dict[str, str]] namespaces = None) -> list[XmlElement]:
-        auto query = __xml_lookup_name(name, namespaces, False)
-        list[XmlElement] out = []
-        for child in self.children:
-            if __xml_matches(child.name, child.namespace, query):
-                out.append(child)
-        return out
+        list[XmlElement] result = []
+        for hit in self.iterfind(name, namespaces):
+            result.append(hit)
+        return result
+
+    def findall(self, str path, Optional[dict[str, str]] namespaces = None) -> list[XmlElement]:
+        return self.find_all(path, namespaces)
+
+    def findtext(self, str path, Optional[str] default = None, Optional[dict[str, str]] namespaces = None) -> Optional[str]:
+        auto element = self.find(path, namespaces)
+        if element.is_none():
+            return default
+        return Optional.Some(element.unwrap().text)
+
+    def iterfind(self, str path, Optional[dict[str, str]] namespaces = None) -> XmlPathIterator:
+        auto steps = __xml_path(path, namespaces)
+        return XmlPathIterator(steps, [XmlPathWork(XmlPathNode(node=self), 0)], {})
+
+    def iter(self, str tag = "*") -> XmlElementIterator:
+        return XmlElementIterator([XmlWalkFrame(node=self)], __xml_path_name(tag, None, False))
+
+    def itertext(self) -> XmlTextIterator:
+        return XmlTextIterator([XmlWalkFrame(node=self)])
 
     def get_attr(self, str name, Optional[dict[str, str]] namespaces = None) -> Optional[str]:
         auto query = __xml_lookup_name(name, namespaces, True)
@@ -376,3 +391,312 @@ def __xml_dumps(XmlElement e) -> str:
             else:
                 __xml_put_tail(child, parts)
     return xml._join(parts)
+
+struct XmlWalkFrame:
+    XmlElement node
+    int64 next_child = 0
+    bool entered = False
+
+struct XmlElementIterator:
+    list[XmlWalkFrame] _frames
+    str _query
+
+    def __iter__(self) -> XmlElementIterator:
+        return self
+
+    def __next__(self) -> (XmlElement, bool):
+        while len(self._frames) > 0:
+            auto frame = self._frames[-1]
+            if not frame.entered:
+                frame.entered = True
+                if __xml_matches(frame.node.name, frame.node.namespace, self._query):
+                    return (frame.node, True)
+            elif frame.next_child == len(frame.node.children):
+                self._frames.pop()
+            else:
+                if len(self._frames) >= 256:
+                    raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+                auto child = frame.node.children[frame.next_child]
+                frame.next_child += 1
+                self._frames.append(XmlWalkFrame(node=child))
+        return (__xml_raw_element(""), False)
+
+struct XmlTextIterator:
+    list[XmlWalkFrame] _frames
+
+    def __iter__(self) -> XmlTextIterator:
+        return self
+
+    def __next__(self) -> (str, bool):
+        while len(self._frames) > 0:
+            auto frame = self._frames[-1]
+            if not frame.entered:
+                frame.entered = True
+                if frame.node.text != "":
+                    return (frame.node.text, True)
+            elif frame.next_child == len(frame.node.children):
+                self._frames.pop()
+                if len(self._frames) > 0 and frame.node.tail != "":
+                    return (frame.node.tail, True)
+            else:
+                if len(self._frames) >= 256:
+                    raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+                auto child = frame.node.children[frame.next_child]
+                frame.next_child += 1
+                self._frames.append(XmlWalkFrame(node=child))
+        return ("", False)
+
+def __xml_all_text(XmlElement node) -> str:
+    list[str] parts = []
+    for piece in node.itertext():
+        parts.append(piece)
+    return xml._join(parts)
+
+struct XmlPredicate:
+    str axis
+    str name
+    str op = ""
+    str value = ""
+    int64 position = 0
+
+struct XmlPathStep:
+    str axis
+    str query
+    list[XmlPredicate] predicates
+
+def __xml_path_name(str name, Optional[dict[str, str]] namespaces, bool attribute) -> str:
+    auto query = __xml_lookup_name(name, namespaces, attribute)
+    auto local = query
+    if query.startswith("{"):
+        local = query[query.find("}") + 1:]
+    if local == "*":
+        return query
+    if not xml._valid_name(local):
+        raise ValueError("invalid XML path name " + name)
+    return query
+
+def __xml_predicate(str expression, Optional[dict[str, str]] namespaces) -> XmlPredicate:
+    auto expr = expression.strip()
+    if expr == "last()":
+        return XmlPredicate(axis="position", name="", position=-1)
+    if expr.startswith("last()-"):
+        auto offset = expr[7:].strip()
+        if not offset.isdigit():
+            raise ValueError("invalid last() offset in XML path")
+        auto distance = int64(offset)
+        if distance == 9223372036854775807:
+            raise ValueError("last() offset is too large")
+        return XmlPredicate(axis="position", name="", position=-1 - distance)
+    if expr.isdigit():
+        auto position = int64(expr)
+        if position < 1:
+            raise ValueError("XML path positions start at 1")
+        return XmlPredicate(axis="position", name="", position=position)
+    int64 eq = 0
+    bool in_uri = False
+    while eq < len(expr):
+        auto ch = expr[eq]
+        if ch == "{":
+            in_uri = True
+        elif ch == "}":
+            in_uri = False
+        elif ch == "=" and not in_uri:
+            break
+        eq += 1
+    auto name = expr[:eq].strip()
+    auto op = ""
+    auto value = ""
+    if eq < len(expr):
+        op = "="
+        if name.endswith("!"):
+            op = "!="
+            name = name[:-1].strip()
+        auto literal = expr[eq + 1:].strip()
+        if len(literal) < 2:
+            raise ValueError("XML path comparison requires a quoted string")
+        auto quote = literal[0]
+        if (quote != "'" and quote != "\"") or literal[-1] != quote or literal[1:-1].contains(quote):
+            raise ValueError("invalid XML path string literal")
+        value = literal[1:-1]
+    if name == "." and op != "":
+        return XmlPredicate(axis="text", name="", op=op, value=value)
+    if name.startswith("@"):
+        return XmlPredicate(axis="attr", name=__xml_path_name(name[1:], namespaces, True), op=op, value=value)
+    return XmlPredicate(axis="child", name=__xml_path_name(name, namespaces, False), op=op, value=value)
+
+def __xml_path(str path, Optional[dict[str, str]] namespaces) -> list[XmlPathStep]:
+    if path == "" or path.startswith("/"):
+        raise ValueError("XML path must be nonempty and relative")
+    list[XmlPathStep] result = []
+    int64 i = 0
+    auto axis = "child"
+    while i < len(path):
+        auto start = i
+        bool uri = False
+        while i < len(path):
+            auto ch = path[i]
+            if ch == "{":
+                uri = True
+            elif ch == "}":
+                uri = False
+            elif not uri and (ch == "/" or ch == "["):
+                break
+            i += 1
+        auto name = path[start:i]
+        auto direction = axis
+        if name == "." or name == "..":
+            if axis == "descendant":
+                raise ValueError("XML descendant step requires a name")
+            direction = "self" if name == "." else "parent"
+        else:
+            name = __xml_path_name(name, namespaces, False)
+        list[XmlPredicate] predicates = []
+        while i < len(path) and path[i] == "[":
+            if direction == "self" or direction == "parent":
+                raise ValueError("XML predicates require a name step")
+            i += 1
+            start = i
+            auto quote = ""
+            uri = False
+            while i < len(path):
+                auto ch = path[i]
+                if quote != "":
+                    if ch == quote:
+                        quote = ""
+                elif ch == "{":
+                    uri = True
+                elif ch == "}":
+                    uri = False
+                elif not uri:
+                    if ch == "'" or ch == "\"":
+                        quote = ch
+                    elif ch == "]":
+                        break
+                    elif ch == "[":
+                        raise ValueError("nested XML path predicate")
+                i += 1
+            if i == len(path):
+                raise ValueError("unclosed XML path predicate")
+            predicates.append(__xml_predicate(path[start:i], namespaces))
+            i += 1
+        result.append(XmlPathStep(direction, name, predicates))
+        if i < len(path):
+            if path[i] != "/":
+                raise ValueError("expected '/' in XML path")
+            i += 1
+            axis = "child"
+            if i < len(path) and path[i] == "/":
+                axis = "descendant"
+                i += 1
+            if i == len(path):
+                result.append(XmlPathStep(axis, "*", []))
+    return result
+
+struct XmlPathNode:
+    XmlElement node
+    Optional[XmlPathNode] parent = None
+    int64 slot = 0
+    int64 depth = 1
+
+    def child(self, int64 slot) -> XmlPathNode:
+        if self.depth >= 256:
+            raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+        return XmlPathNode(self.node.children[slot], self, slot, self.depth + 1)
+
+def __xml_path_compare(str actual, XmlPredicate predicate) -> bool:
+    if predicate.op == "":
+        return True
+    if predicate.op == "=":
+        return actual == predicate.value
+    return actual != predicate.value
+
+def __xml_path_accept(XmlPathNode hit, XmlPredicate predicate) -> bool:
+    auto node = hit.node
+    if predicate.axis == "attr":
+        for attr in node.attrs:
+            if __xml_matches(attr.name, attr.namespace, predicate.name) and __xml_path_compare(attr.value, predicate):
+                return True
+        return False
+    if predicate.axis == "text":
+        return __xml_path_compare(__xml_all_text(node), predicate)
+    if predicate.axis == "child":
+        for child in node.children:
+            if __xml_matches(child.name, child.namespace, predicate.name):
+                if predicate.op == "" or __xml_path_compare(__xml_all_text(child), predicate):
+                    return True
+        return False
+    if hit.parent.is_none():
+        return False
+    auto siblings = hit.parent.unwrap().node.children
+    int64 count = 0
+    int64 position = 0
+    for i in range(len(siblings)):
+        auto sibling = siblings[i]
+        if sibling.namespace == node.namespace and sibling.local_name() == node.local_name():
+            count += 1
+            if i == hit.slot:
+                position = count
+    auto wanted = predicate.position
+    if wanted < 0:
+        wanted = count + wanted + 1
+    return position == wanted
+
+def __xml_path_matches(XmlPathNode hit, XmlPathStep step) -> bool:
+    if not __xml_matches(hit.node.name, hit.node.namespace, step.query):
+        return False
+    for predicate in step.predicates:
+        if not __xml_path_accept(hit, predicate):
+            return False
+    return True
+
+# The stack holds pending axis inputs. Each resume advances only as far as the
+# next hit. Parent steps deduplicate by identity, as in ElementPath.
+struct XmlPathWork:
+    XmlPathNode hit
+    int64 step
+    int64 next_child = 0
+    bool entered = False
+    bool descending = False
+
+struct XmlPathIterator:
+    list[XmlPathStep] _steps
+    list[XmlPathWork] _work
+    dict[int64, set[int64]] _parents
+
+    def __iter__(self) -> XmlPathIterator:
+        return self
+
+    def __next__(self) -> (XmlElement, bool):
+        while len(self._work) > 0:
+            auto work = self._work[-1]
+            if work.step == len(self._steps):
+                self._work.pop()
+                return (work.hit.node, True)
+            auto step = self._steps[work.step]
+            if step.axis == "self" or step.axis == "parent":
+                self._work.pop()
+                if step.axis == "self":
+                    self._work.append(XmlPathWork(work.hit, work.step + 1))
+                elif work.hit.parent.is_some():
+                    auto parent = work.hit.parent.unwrap()
+                    if work.step not in self._parents:
+                        self._parents[work.step] = set[int64]()
+                    auto seen = self._parents[work.step]
+                    auto identity = id(parent.node)
+                    if identity not in seen:
+                        seen.add(identity)
+                        self._work.append(XmlPathWork(parent, work.step + 1))
+            elif not work.entered:
+                work.entered = True
+                if work.descending and __xml_path_matches(work.hit, step):
+                    self._work.append(XmlPathWork(work.hit, work.step + 1))
+            elif work.next_child == len(work.hit.node.children):
+                self._work.pop()
+            else:
+                auto child = work.hit.child(work.next_child)
+                work.next_child += 1
+                if step.axis == "descendant":
+                    self._work.append(XmlPathWork(hit=child, step=work.step, descending=True))
+                elif __xml_path_matches(child, step):
+                    self._work.append(XmlPathWork(child, work.step + 1))
+        return (__xml_raw_element(""), False)
