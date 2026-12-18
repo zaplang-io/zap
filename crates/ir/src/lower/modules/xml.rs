@@ -47,8 +47,9 @@ fn lower(
     // xml.parse(s) -> XmlElement / xml.element(name) -> XmlElement: call the
     // prelude builders, whose result type is the compiler-known `XmlElement`.
     if method == "parse" {
-        let (s, _) = lowerer.expr(&args[0].value)?;
-        return Ok(Some(call_xml_element(lowerer, "__xml_parse", vec![s])?));
+        let (s, ty) = lowerer.expr(&args[0].value)?;
+        let raw = lowerer.iconst(Ty::I64, i64::from(ty == Ty::Bytes));
+        return Ok(Some(call_xml_element(lowerer, "__xml_parse", vec![s, raw])?));
     }
     if method == "element" {
         let (s, _) = lowerer.expr(&args[0].value)?;

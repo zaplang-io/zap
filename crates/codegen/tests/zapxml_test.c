@@ -69,7 +69,7 @@ static void zap_panic(void *error) { caught = error; }
 #include "../src/runtime/xml.inc.c"
 
 static int64_t scan(const char *source, size_t len) {
-    ZapXmlLex *cursor = zap_xml_lex_new(zap_str_new(source, (int64_t)len));
+    ZapXmlLex *cursor = zap_xml_lex_new(zap_str_new(source, (int64_t)len), 1);
     for (;;) {
         int64_t before = cursor->pos;
         int64_t token = zap_xml_lex_next(cursor);

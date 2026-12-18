@@ -15,7 +15,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let p = cg.ctx.ptr_type(AddressSpace::default());
     // Cursor: open over a str/bytes source, advance, read the current token's
     // name/value.
-    cg.declare_rt("zap_xml_lex_new", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_xml_lex_new", &[p.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_xml_lex_next", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_xml_lex_name", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_xml_lex_value", &[p.into()], Some(p.into()));

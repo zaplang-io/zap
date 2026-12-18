@@ -303,7 +303,37 @@ def xml_doctype():
     rejects_xml("<!DOCTYPE r><!DOCTYPE r><r/>")
     rejects_xml("<r><!DOCTYPE r></r>")
 
+def xml_encoding():
+    auto normalized = xml.parse("<a k='one\r\ntwo\tthree\nfour&#13;&#09;&#10;'>one\r\ntwo\rthree<![CDATA[\rfour]]></a>")
+    assert normalized.text == "one\ntwo\nthree\nfour"
+    assert normalized.get_attr("k").unwrap() == "one two three four\r\t\n"
+    auto saved = xml.element("café")
+    saved.set_text("x\ry\né 🌍")
+    saved.set_attr("v", "x\ny\tz\r>")
+    auto encoded = xml.dumps(saved)
+    assert encoded == "<café v=\"x&#10;y&#09;z&#13;&gt;\">x&#13;y\né 🌍</café>"
+    auto decoded = xml.parse(encoded)
+    assert decoded.text == saved.text
+    assert decoded.get_attr("v") == saved.get_attr("v")
+    assert xml.parse("<a>&#000000000065;&#x00000000000041;&#x10FFFF;</a>").text.startswith("AA")
+    for source in ["<a>&#0;</a>", "<a>&#1;</a>", "<a>&#xD800;</a>", "<a>&#x110000;</a>", "<a>&#X41;</a>", "<a>&#;</a>", "<a>&#xFFFE;</a>"]:
+        rejects_xml(source)
+    assert xml.parse(b"\xef\xbb\xbf<a/>").name == "a"
+    assert xml.parse(b"\xff\xfe<\x00a\x00/\x00>\x00").name == "a"
+    assert xml.parse(b"\xfe\xff\x00<\x00a\x00/\x00>").name == "a"
+    assert xml.parse(b"<?xml version='1.0' encoding='ISO-8859-1'?><a>caf\xe9</a>").text == "café"
+    assert xml.parse(b"<?xml version='1.0' encoding='ASCII'?><a>&#233;</a>").text == "é"
+    for source in [b"<a>\xff</a>", b"<a>\xc0\xaf</a>", b"<a>\xed\xa0\x80</a>", b"<a>\x00</a>", b"\xff\xfe<", b"<?xml version='1.0' encoding='koi8-r'?><a/>", b"<?xml version='1.0' encoding='ASCII'?><a>\xe9</a>"]:
+        try:
+            xml.parse(source)
+        except ParseError:
+            continue
+        raise AssertionError("invalid XML encoding accepted")
+    for source in [" <?xml version='1.0'?><a/>", "<a/><?XML?>", "<?xml standalone='yes'?><a/>", "<?xml version='1.0' standalone='invalid'?><a/>", "<×/>"]:
+        rejects_xml(source)
+
 def main():
+    xml_encoding()
     xml_doctype()
     strict_xml()
     print("== case: xml_aws_shapes ==")

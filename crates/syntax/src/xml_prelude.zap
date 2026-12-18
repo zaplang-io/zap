@@ -84,7 +84,7 @@ def __xml_next(bytes c) -> int64:
 def __xml_build(bytes c, str pdef, dict[str, str] ppre) -> XmlElement:
     str nm = xml._lex_name(c)
     list[XmlAttr] at = []
-    set[str] seen = set()
+    set[str] seen = set[str]()
     auto k = __xml_next(c)
     while k == 2:
         auto name = xml._lex_name(c)
@@ -124,8 +124,8 @@ def __xml_build(bytes c, str pdef, dict[str, str] ppre) -> XmlElement:
 
 # Parse exactly one document element surrounded by optional XML whitespace
 # and miscellaneous markup. The C cursor consumes comments and PIs.
-def __xml_parse(str s) -> XmlElement:
-    auto c = xml._lex_new(s)
+def __xml_parse(str s, int64 raw) -> XmlElement:
+    auto c = xml._lex_new(s, raw)
     dict[str, str] pre = {"xml": "http://www.w3.org/XML/1998/namespace"}
     auto k = __xml_next(c)
     while k == 9:

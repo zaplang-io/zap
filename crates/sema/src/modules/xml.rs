@@ -120,14 +120,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // Internal tokenizer-cursor primitive: xml._lex_new(s) -> bytes (handle).
         "_lex_new" => {
-            if args.len() != 1 {
-                checker.error(
-                    ErrorCode::ZAP4025,
-                    format!("xml._lex_new(s) takes 1 argument, found {}", args.len()),
-                    span,
-                );
+            if args.len() != 2 {
+                checker.error(ErrorCode::ZAP4025, "xml._lex_new() takes 2 arguments".into(), span);
             } else {
                 expect_strbytes(checker, "_lex_new", &args[0]);
+                checker.infer(&args[1].value);
             }
             Some(Ty::Bytes)
         }
