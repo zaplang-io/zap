@@ -256,9 +256,20 @@ static ZapYamlProblem zap_yaml_parse(const unsigned char *data, size_t len, int 
         yaml_event_t event;
         if (!yaml_parser_parse(&parser, &event)) {
             error.problem = parser.problem ? parser.problem : "could not parse YAML";
-            error.mark = parser.error == YAML_READER_ERROR
-                ? zap_yaml_reader_mark(data, len, parser.problem_offset, parser.encoding)
-                : parser.problem_mark;
+            if (parser.error == YAML_READER_ERROR) {
+                error.mark = zap_yaml_reader_mark(data, len, parser.problem_offset, parser.encoding);
+            } else {
+                error.mark = parser.problem_mark;
+                if (parser.eof) {
+                    /* libyaml may append an implicit line break internally.
+                     * An EOF error belongs at the end of the original source. */
+                    yaml_mark_t eof = zap_yaml_reader_mark(data, len, len, parser.encoding);
+                    if (error.mark.line > eof.line ||
+                        (error.mark.line == eof.line && error.mark.column > eof.column)) {
+                        error.mark = eof;
+                    }
+                }
+            }
             break;
         }
         int finished = event.type == YAML_STREAM_END_EVENT;
