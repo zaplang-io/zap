@@ -208,7 +208,8 @@ def roundtrip(int64 i, Atomic[int64] good):
     auto msg = "msg" + str(i)
     p.write(msg)
     p.close_stdin()
-    if p.read_stdout_all() == msg.encode():
+    # Compare as text: `str.encode()` yields list[int64] today (#2519).
+    if str(p.read_stdout_all(), "utf-8") == msg:
         if p.wait() == 0:
             good.add(1)
 
@@ -351,16 +352,23 @@ def cancellation():
     print(done.load() == n)  # True
     print(ticks.load() >= 10)  # True
 
-    # A cancelled Popen.wait() leaves the child running.
+    # A cancelled Popen.wait() leaves the child running. The wait runs in a
+    # coroutine: the native main thread has no scheduler to park on, so a
+    # scope deadline cannot interrupt a wait made directly in a scope body (the
+    # same holds for time.sleep_for).
     auto p = process.Popen(["/bin/sleep", "30"])
     try:
-        scope(timeout=100):
-            p.wait()
+        scope(timeout=100, grace=3000):
+            spawn waiter(p)
     except ScopeTimeout:
         print("wait timed out")  # wait timed out
     print(p.poll().is_some())  # False
     p.kill()
     print(p.wait())  # -9
+
+
+def waiter(Popen p):
+    p.wait()
 
 
 def sleeper(Atomic[int64] done):
