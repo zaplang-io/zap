@@ -1335,6 +1335,7 @@ enum {
      * `ValueError` (CPython: `UnicodeEncodeError` ⊂ `UnicodeError` ⊂
      * `ValueError`; Zap flattens `UnicodeError`, as for UnicodeDecodeError). */
     ZAP_EXC_UNICODE_ENCODE_ERROR = 59,
+    ZAP_EXC_XML_PARSE_ERROR = 60,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1497,6 +1498,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_UNICODE_DECODE_ERROR: case ZAP_EXC_UNSUPPORTED_OPERATION:
     case ZAP_EXC_ARGUMENT_ERROR: case ZAP_EXC_JSON_DECODE_ERROR:
     case ZAP_EXC_UNICODE_ENCODE_ERROR:
+    case ZAP_EXC_XML_PARSE_ERROR:
         return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: case ZAP_EXC_BROKEN_EXECUTOR:
         return ZAP_EXC_RUNTIME_ERROR;

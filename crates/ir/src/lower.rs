@@ -25580,6 +25580,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // #2519: `UnicodeEncodeError` ⊂ ValueError (strict encode fault). Must
         // match the zaprt.c enum + zap_exception_parent.
         "UnicodeEncodeError" => 59,
+        "ParseError" | "xml.ParseError" => 60,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

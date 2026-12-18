@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,6 +44,27 @@ static ZapStr *zap_str_new(const char *data, int64_t len) {
     if (len) memcpy(str->data, data, (size_t)len);
     return str;
 }
+
+typedef struct {
+    ZapStr *message;
+    void *payload;
+} TestError;
+
+enum { ZAP_EXC_XML_PARSE_ERROR = 60 };
+static TestError *caught;
+
+static void *zap_exception_new(int64_t type, void *message) {
+    assert(type == ZAP_EXC_XML_PARSE_ERROR);
+    TestError *error = alloc(sizeof *error);
+    error->message = message;
+    return error;
+}
+
+static void zap_exception_set_payload(void *error, void *payload) {
+    ((TestError *)error)->payload = payload;
+}
+static void *zap_exception_payload(void *error) { return ((TestError *)error)->payload; }
+static void zap_panic(void *error) { caught = error; }
 
 #include "../src/runtime/xml.inc.c"
 

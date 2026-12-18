@@ -141,6 +141,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_one(checker, method, args, span);
             Some(Ty::Str)
         }
+        "_lex_fail" => {
+            if args.len() != 2 {
+                checker.error(ErrorCode::ZAP4025, "xml._lex_fail() takes 2 arguments".into(), span);
+            }
+            for arg in args {
+                checker.infer(&arg.value);
+            }
+            Some(Ty::Unit)
+        }
         // Serializer helpers: text/attribute escaping and fragment join.
         "_esc_text" | "_esc_attr" | "_join" => {
             expect_one(checker, method, args, span);

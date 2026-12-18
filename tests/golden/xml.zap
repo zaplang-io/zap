@@ -254,7 +254,45 @@ def c3_main():
     d.set_attr("k", "2")
     print(xml.dumps(d))  # <D k="2"/>
 
+def rejects_xml(str source):
+    try:
+        xml.parse(source)
+    except ParseError as error:
+        assert error.line >= 1
+        assert error.column >= 0
+        return
+    raise AssertionError("malformed XML accepted")
+
+def strict_xml():
+    list[str] invalid = [
+        "", "   ", "hello", "<a>", "<a><b>x</b>", "<a><b></a></b>",
+        "<a></b>", "</x><a/>", "<a/><b/>", "<a/>junk", "junk<a/>",
+        "<a b=\"1", "<a>x</a junk>", "<a><b>x</b></a", "<a b=1/>",
+        "<a b/>", "<a b=\"1\"c=\"2\"/>", "<a b=\"1\" b=\"2\"/>",
+        "<a b=\"<\"/>", "<1a/>", "< a/>", "<a>&</a>", "<a>&nbsp;</a>",
+        "<a>x]]>y</a>", "<a><!-- x</a>", "<a><![CDATA[x</a>", "<r:a/>",
+        "<a r:b='v'/>", "<a/", "<a / >", "<a//>", "<a b='x'/", "<a><b/",
+        "<a x='1' / >", "&#32;<a/>", "<![CDATA[ ]]><a/>", "<a/><![CDATA[ ]]>",
+    ]
+    for source in invalid:
+        rejects_xml(source)
+    auto sample = "<root key='&amp;'><item>value</item></root>"
+    for i in range(len(sample)):
+        rejects_xml(sample[:i])
+    assert xml.parse(sample).children[0].text == "value"
+    try:
+        xml.parse("<a>\n  </b>")
+    except xml.ParseError as error:
+        assert error.line == 2
+        assert error.column == 2
+    try:
+        xml.parse("<x>")
+    except ValueError:
+        return
+    raise AssertionError("ParseError must be a ValueError")
+
 def main():
+    strict_xml()
     print("== case: xml_aws_shapes ==")
     c0_main()
     print("== case: xml_cursor_gc_survive ==")
