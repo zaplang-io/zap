@@ -246,6 +246,43 @@ def c4_main():
         case _:
             print("notobject")
 
+# The YAML parser must enforce its container limit before building a DOM.
+def yaml_nested(int64 n, str form) -> str:
+    list[str] parts = []
+    for i in range(n):
+        if form == "compact":
+            parts.append("- ")
+        elif form == "mapping":
+            parts.append("  " * i + "key:\n")
+        else:
+            parts.append("    " * i + "- key:\n")
+    if form == "compact":
+        parts.append("0")
+    elif form == "mapping":
+        parts.append("  " * n + "0")
+    else:
+        parts.append("    " * n + "0")
+    return "".join(parts)
+
+def yaml_depth_in_context():
+    for n in [127, 128]:
+        yaml.load(yaml_nested(n, "compact"))
+        yaml.load(yaml_nested(n, "mapping"))
+    yaml.load(yaml_nested(64, "sequence-mapping"))
+    for s in [yaml_nested(129, "compact"), yaml_nested(129, "mapping"), yaml_nested(65, "sequence-mapping")]:
+        bool caught = False
+        try:
+            yaml.load(s)
+        except Exception:
+            caught = True
+        assert caught
+
+def case_yaml_depth():
+    yaml_depth_in_context()
+    scope:
+        spawn yaml_depth_in_context()
+    print("depth limits passed")
+
 def main():
     print("== case: yaml_derive_optional ==")
     c0_main()
@@ -257,3 +294,4 @@ def main():
     c3_main()
     print("== case: yaml_load_gc_1799 ==")
     c4_main()
+    case_yaml_depth()

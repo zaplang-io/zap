@@ -1335,6 +1335,7 @@ enum {
      * `ValueError` (CPython: `UnicodeEncodeError` ⊂ `UnicodeError` ⊂
      * `ValueError`; Zap flattens `UnicodeError`, as for UnicodeDecodeError). */
     ZAP_EXC_UNICODE_ENCODE_ERROR = 59,
+    ZAP_EXC_YAML_ERROR = 60,
     /* #2053: the `process` (CPython `subprocess`) failure types.
      * `process.SubprocessError` sits under RuntimeError (CPython: Exception) so
      * an `except RuntimeError` written for the former check_run keeps working;
@@ -1478,6 +1479,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_ZLIB_ERROR:
     case ZAP_EXC_CANCELLED_ERROR: case ZAP_EXC_INVALID_STATE_ERROR:
         return ZAP_EXC_EXCEPTION;
+    case ZAP_EXC_YAML_ERROR: return ZAP_EXC_EXCEPTION;
     case ZAP_EXC_INDEX_ERROR: case ZAP_EXC_KEY_ERROR: return ZAP_EXC_LOOKUP_ERROR;
     /* TimeoutError ⊂ OSError (CPython parity; socket.timeout is an alias) and the
      * HTTP protocol error + response-size cap live under OSError too (#1992). */

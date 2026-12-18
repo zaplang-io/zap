@@ -1,490 +1,445 @@
-/* zap runtime fragment: yaml.inc.c -- one translation unit: #include'd by zaprt.c at a
- * fixed position (order is semantic). NOT a standalone TU; it relies on declarations
- * made earlier in zaprt.c (and may leave a preprocessor #if open for a later
- * fragment). Registered in crates/codegen/src/runtime_manifest.rs; see
- * crates/codegen/FOLDER_ARCHITECTURE.md for the add-a-fragment checklist.
- */
-/* ===========================================================================
- * yaml — subset YAML -> JSON transpiler (ticket #149, D-0063)
- * ---------------------------------------------------------------------------
- * `yaml.load` reuses the existing JsonValue DOM: YAML 1.2 is a JSON superset,
- * so rather than invent a parallel DOM we transpile the supported YAML subset
- * to a JSON string here in C, then hand it to the json tokenizer + the Zap
- * prelude tree builder (`__yaml_loads(s) = __json_loads(yaml._to_json(s))`).
- * This keeps all JsonValue layout knowledge out of the runtime (the json
- * precedent) and keeps the core dependency-free (no libyaml).
- *
- * Supported (v1): block mappings + block sequences (incl. sequences of
- * mappings via the `- key: val` form), JSON-compatible flow style (`{...}` /
- * `[...]` passed through verbatim), plain / single- / double-quoted scalars,
- * `#` comments, a leading `---`/`...` document marker, and the standard scalar
- * coercions (null/~, true/false, int, float, else string). Indentation must be
- * spaces (a tab in indentation is rejected). Deferred (see the PR / DECISIONS):
- * anchors & aliases, tags (`!!`), merge keys (`<<`), multi-doc streams, block
- * scalars (`|` / `>`), complex keys, directives.
- * ======================================================================== */
+/* YAML event adapter. libyaml handles syntax and decoding. The adapter owns the
+ * schema, position errors and container limit, and passes a normalized token
+ * stream to the existing JsonValue builder. No Zap object layout is used here. */
+#if __has_include("../libyaml/zap_libyaml.h")
+#include "../libyaml/zap_libyaml.h"
+#else
+/* Source-tree C contract builds, as opposed to materialized runtime sources. */
+#include "../../../../third_party/libyaml/zap_libyaml.h"
+#endif
 
-/* One preprocessed logical line: content with indentation stripped, trailing
- * comment removed, and right-trimmed. `p` points into the source ZapStr (kept
- * live by the caller across the transpile). */
+enum { ZAP_YAML_MAX_DEPTH = 128 };
+
 typedef struct {
-    const char *p;
-    int64_t len;
-    int64_t indent;
-} ZapYamlLine;
+    char *data;
+    size_t len, cap;
+    int failed;
+} ZapYamlBuffer;
 
-/* A growable malloc output buffer for the emitted JSON text. */
-typedef struct {
-    char *buf;
-    int64_t len;
-    int64_t cap;
-} ZapYamlOut;
-
-static void zap_yaml_fault(const char *msg) {
-    zap_panic(zap_str_new(msg, (int64_t)strlen(msg)));
-}
-
-static void yo_reserve(ZapYamlOut *o, int64_t extra) {
-    if (o->len + extra <= o->cap) {
+static void zap_yaml_write(ZapYamlBuffer *out, const char *data, size_t len) {
+    if (out->failed || !len) return;
+    if (len > (size_t)INT64_MAX - out->len || len > SIZE_MAX - out->len) {
+        out->failed = 1;
         return;
     }
-    int64_t cap = o->cap > 0 ? o->cap : 64;
-    while (o->len + extra > cap) {
-        cap *= 2;
+    size_t needed = out->len + len;
+    if (needed > out->cap) {
+        size_t cap = out->cap ? out->cap : 128;
+        while (cap < needed) {
+            if (cap > SIZE_MAX / 2) {
+                cap = needed;
+                break;
+            }
+            cap *= 2;
+        }
+        char *data = (char *)realloc(out->data, cap);
+        if (!data) {
+            out->failed = 1;
+            return;
+        }
+        out->data = data;
+        out->cap = cap;
     }
-    char *nb = (char *)realloc(o->buf, (size_t)cap);
-    if (!nb) {
-        free(o->buf);
-        zap_yaml_fault("yaml: out of memory");
-        return;
-    }
-    o->buf = nb;
-    o->cap = cap;
+    memcpy(out->data + out->len, data, len);
+    out->len = needed;
 }
 
-static void yo_putc(ZapYamlOut *o, char c) {
-    yo_reserve(o, 1);
-    o->buf[o->len++] = c;
+static void zap_yaml_putc(ZapYamlBuffer *out, char c) {
+    zap_yaml_write(out, &c, 1);
 }
 
-static void yo_putn(ZapYamlOut *o, const char *s, int64_t n) {
-    if (n <= 0) {
-        return;
-    }
-    yo_reserve(o, n);
-    memcpy(o->buf + o->len, s, (size_t)n);
-    o->len += n;
+static void zap_yaml_puts(ZapYamlBuffer *out, const char *s) {
+    zap_yaml_write(out, s, strlen(s));
 }
 
-static void yo_puts(ZapYamlOut *o, const char *s) { yo_putn(o, s, (int64_t)strlen(s)); }
-
-/* Emit `s[0..n)` as a JSON string literal (quoted + escaped). */
-static void yaml_emit_jstr(ZapYamlOut *o, const char *s, int64_t n) {
+static void zap_yaml_json_string(ZapYamlBuffer *out, const unsigned char *p, size_t len) {
     static const char hex[] = "0123456789abcdef";
-    yo_putc(o, '"');
-    for (int64_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        switch (c) {
-        case '"': yo_putc(o, '\\'); yo_putc(o, '"'); break;
-        case '\\': yo_putc(o, '\\'); yo_putc(o, '\\'); break;
-        case '\n': yo_putc(o, '\\'); yo_putc(o, 'n'); break;
-        case '\t': yo_putc(o, '\\'); yo_putc(o, 't'); break;
-        case '\r': yo_putc(o, '\\'); yo_putc(o, 'r'); break;
-        default:
-            if (c < 0x20) {
-                yo_putc(o, '\\');
-                yo_putc(o, 'u');
-                yo_putc(o, '0');
-                yo_putc(o, '0');
-                yo_putc(o, hex[(c >> 4) & 0xF]);
-                yo_putc(o, hex[c & 0xF]);
-            } else {
-                yo_putc(o, (char)c);
-            }
+    zap_yaml_putc(out, '"');
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = p[i];
+        if (c < 0x20) {
+            char escape[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
+            zap_yaml_write(out, escape, sizeof escape);
+        } else {
+            if (c == '"' || c == '\\') zap_yaml_putc(out, '\\');
+            zap_yaml_putc(out, (char)c);
         }
     }
-    yo_putc(o, '"');
+    zap_yaml_putc(out, '"');
 }
 
-/* Emit a YAML single-quoted scalar `s[0..n)` (including the surrounding
- * quotes) as a JSON string. A doubled `''` is a literal single quote. */
-static void yaml_emit_squoted(ZapYamlOut *o, const char *s, int64_t n) {
-    /* s[0] == '\'' ; scan content until a lone closing quote. */
-    int64_t i = 1;
-    ZapYamlOut tmp = {0};
-    while (i < n) {
-        char c = s[i];
-        if (c == '\'') {
-            if (i + 1 < n && s[i + 1] == '\'') {
-                yo_putc(&tmp, '\'');
-                i += 2;
-                continue;
-            }
-            break; /* closing quote */
-        }
-        yo_putc(&tmp, c);
-        i++;
-    }
-    yaml_emit_jstr(o, tmp.buf ? tmp.buf : "", tmp.len);
-    free(tmp.buf);
+static int zap_yaml_equal(const unsigned char *p, size_t len, const char *literal) {
+    return strlen(literal) == len && memcmp(p, literal, len) == 0;
 }
 
-/* Classify a plain scalar: 1 = integer, 2 = float, 0 = neither (string). */
-static int yaml_num_kind(const char *p, int64_t n) {
-    if (n == 0) {
+/* Core schema permits exactly these three case variants. */
+static int zap_yaml_cases(const unsigned char *p, size_t n,
+                          const char *lower, const char *title, const char *upper) {
+    return zap_yaml_equal(p, n, lower) || zap_yaml_equal(p, n, title) ||
+           zap_yaml_equal(p, n, upper);
+}
+
+static int zap_yaml_digit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
+static int zap_yaml_nondecimal(const unsigned char *p, size_t n) {
+    if (n < 3 || p[0] != '0' || (p[1] != 'x' && p[1] != 'o')) return 0;
+    for (size_t i = 2; i < n; i++) {
+        unsigned char c = p[i];
+        if (c >= '0' && c <= (p[1] == 'o' ? '7' : '9')) continue;
+        if (p[1] == 'x' && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) continue;
         return 0;
     }
-    int64_t i = 0;
-    if (p[i] == '-' || p[i] == '+') {
-        i++;
-    }
-    int64_t digits = 0;
-    while (i < n && p[i] >= '0' && p[i] <= '9') {
-        i++;
-        digits++;
-    }
-    int is_float = 0;
+    return 1;
+}
+
+static int zap_yaml_decimal(const unsigned char *p, size_t n) {
+    size_t i = 0;
+    if (i < n && (p[i] == '+' || p[i] == '-')) i++;
+    size_t start = i;
+    while (i < n && zap_yaml_digit(p[i])) i++;
+    size_t digits = i - start;
     if (i < n && p[i] == '.') {
-        is_float = 1;
-        i++;
-        while (i < n && p[i] >= '0' && p[i] <= '9') {
-            i++;
-            digits++;
-        }
+        size_t fraction = ++i;
+        while (i < n && zap_yaml_digit(p[i])) i++;
+        digits += i - fraction;
     }
+    if (!digits) return 0;
     if (i < n && (p[i] == 'e' || p[i] == 'E')) {
-        is_float = 1;
         i++;
-        if (i < n && (p[i] == '+' || p[i] == '-')) {
-            i++;
-        }
-        int64_t edig = 0;
-        while (i < n && p[i] >= '0' && p[i] <= '9') {
-            i++;
-            edig++;
-        }
-        if (edig == 0) {
-            return 0;
-        }
+        if (i < n && (p[i] == '+' || p[i] == '-')) i++;
+        size_t exponent = i;
+        while (i < n && zap_yaml_digit(p[i])) i++;
+        if (i == exponent) return 0;
     }
-    if (i != n || digits == 0) {
-        return 0;
-    }
-    return is_float ? 2 : 1;
+    return i == n;
 }
 
-static int yaml_eq(const char *p, int64_t n, const char *lit) {
-    return (int64_t)strlen(lit) == n && memcmp(p, lit, (size_t)n) == 0;
-}
-
-/* Emit a scalar value `p[0..n)` (already right-trimmed, non-empty handled by
- * caller) with YAML 1.2 core scalar resolution. */
-static void yaml_emit_scalar(ZapYamlOut *o, const char *p, int64_t n) {
-    if (n == 0) {
-        yo_puts(o, "null");
-        return;
-    }
-    /* Flow collections and JSON-style quoted strings pass through verbatim
-     * (the supported flow subset is JSON-compatible). */
-    if (p[0] == '{' || p[0] == '[' || p[0] == '"') {
-        yo_putn(o, p, n);
-        return;
-    }
-    if (p[0] == '\'') {
-        yaml_emit_squoted(o, p, n);
-        return;
-    }
-    if (yaml_eq(p, n, "~") || yaml_eq(p, n, "null") || yaml_eq(p, n, "Null") ||
-        yaml_eq(p, n, "NULL")) {
-        yo_puts(o, "null");
-        return;
-    }
-    if (yaml_eq(p, n, "true") || yaml_eq(p, n, "True") || yaml_eq(p, n, "TRUE")) {
-        yo_puts(o, "true");
-        return;
-    }
-    if (yaml_eq(p, n, "false") || yaml_eq(p, n, "False") || yaml_eq(p, n, "FALSE")) {
-        yo_puts(o, "false");
-        return;
-    }
-    int k = yaml_num_kind(p, n);
-    if (k != 0) {
-        yo_putn(o, p, n); /* numeric literal — valid JSON number */
-        return;
-    }
-    yaml_emit_jstr(o, p, n); /* plain string */
-}
-
-/* Find the key/value separator colon in a block-mapping line: a ':' that is at
- * end of content or followed by a space, outside quotes. Returns its index, or
- * -1 if the line is not a mapping entry. */
-static int64_t yaml_find_colon(const char *p, int64_t n) {
-    int in_s = 0, in_d = 0;
-    for (int64_t i = 0; i < n; i++) {
-        char c = p[i];
-        if (in_s) {
-            if (c == '\'') {
-                in_s = 0;
-            }
-            continue;
-        }
-        if (in_d) {
-            if (c == '\\') {
-                i++;
-            } else if (c == '"') {
-                in_d = 0;
-            }
-            continue;
-        }
-        if (c == '\'') {
-            in_s = 1;
-        } else if (c == '"') {
-            in_d = 1;
-        } else if (c == ':' && (i + 1 >= n || p[i + 1] == ' ')) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static int yaml_is_seq_item(const ZapYamlLine *l) {
-    return l->len > 0 && l->p[0] == '-' && (l->len == 1 || l->p[1] == ' ');
-}
-
-/* Forward declaration: emit the block whose first line is L[*i] at the given
- * indent (== L[*i].indent). */
-static void yaml_emit_block(ZapYamlLine *L, int64_t n, int64_t *i, int64_t base, ZapYamlOut *o);
-
-/* Emit one mapping-entry key, then the ':' separator. `p[0..colon)` is the key
- * (right-trimmed); keys are always emitted as JSON strings. */
-static void yaml_emit_key(ZapYamlOut *o, const char *p, int64_t colon) {
-    int64_t klen = colon;
-    while (klen > 0 && p[klen - 1] == ' ') {
-        klen--;
-    }
-    if (klen > 0 && p[0] == '"') {
-        yo_putn(o, p, klen); /* JSON-compatible quoted key, verbatim */
-    } else if (klen > 0 && p[0] == '\'') {
-        yaml_emit_squoted(o, p, klen);
+static void zap_yaml_scalar(ZapYamlBuffer *out, const yaml_event_t *ev, int is_key) {
+    const unsigned char *p = ev->data.scalar.value;
+    size_t n = ev->data.scalar.length;
+    if (is_key || ev->data.scalar.style != YAML_PLAIN_SCALAR_STYLE) {
+        zap_yaml_json_string(out, p, n);
+    } else if (!n || zap_yaml_equal(p, n, "~") || zap_yaml_cases(p, n, "null", "Null", "NULL")) {
+        zap_yaml_puts(out, "null");
+    } else if (zap_yaml_cases(p, n, "true", "True", "TRUE")) {
+        zap_yaml_puts(out, "true");
+    } else if (zap_yaml_cases(p, n, "false", "False", "FALSE")) {
+        zap_yaml_puts(out, "false");
+    } else if (zap_yaml_cases(p, n, ".nan", ".NaN", ".NAN")) {
+        zap_yaml_puts(out, "NaN");
     } else {
-        yaml_emit_jstr(o, p, klen);
-    }
-    yo_putc(o, ':');
-}
-
-/* Emit a block mapping: consecutive lines at indent `base` that are `key:`
- * entries (and their nested blocks). */
-static void yaml_emit_map(ZapYamlLine *L, int64_t n, int64_t *i, int64_t base, ZapYamlOut *o) {
-    yo_putc(o, '{');
-    int first = 1;
-    while (*i < n && L[*i].indent == base && !yaml_is_seq_item(&L[*i])) {
-        const char *p = L[*i].p;
-        int64_t len = L[*i].len;
-        int64_t colon = yaml_find_colon(p, len);
-        if (colon < 0) {
-            break; /* not a mapping entry */
-        }
-        if (!first) {
-            yo_putc(o, ',');
-        }
-        first = 0;
-        yaml_emit_key(o, p, colon);
-        int64_t vs = colon + 1;
-        while (vs < len && p[vs] == ' ') {
-            vs++;
-        }
-        int64_t vlen = len - vs;
-        const char *vp = p + vs;
-        if (vlen == 0) {
-            (*i)++;
-            if (*i < n && L[*i].indent > base) {
-                yaml_emit_block(L, n, i, L[*i].indent, o);
-            } else if (*i < n && L[*i].indent == base && yaml_is_seq_item(&L[*i])) {
-                /* a block sequence nested under the key at the same indent */
-                yaml_emit_block(L, n, i, base, o);
-            } else {
-                yo_puts(o, "null");
+        size_t sign = p[0] == '+' || p[0] == '-';
+        if (zap_yaml_cases(p + sign, n - sign, ".inf", ".Inf", ".INF")) {
+            zap_yaml_puts(out, p[0] == '-' ? "-Infinity" : "Infinity");
+        } else if (zap_yaml_nondecimal(p, n) || zap_yaml_decimal(p, n)) {
+            if (p[0] == '+') {
+                p++;
+                n--;
             }
+            zap_yaml_write(out, (const char *)p, n);
         } else {
-            yaml_emit_scalar(o, vp, vlen);
-            (*i)++;
+            zap_yaml_json_string(out, p, n);
         }
     }
-    yo_putc(o, '}');
 }
 
-/* Emit a block sequence: consecutive `-` items at indent `base`. */
-static void yaml_emit_seq(ZapYamlLine *L, int64_t n, int64_t *i, int64_t base, ZapYamlOut *o) {
-    yo_putc(o, '[');
-    int first = 1;
-    while (*i < n && L[*i].indent == base && yaml_is_seq_item(&L[*i])) {
-        if (!first) {
-            yo_putc(o, ',');
-        }
-        first = 0;
-        const char *p = L[*i].p;
-        int64_t len = L[*i].len;
-        /* content after the dash, with one optional separating space */
-        int64_t rs = 1;
-        while (rs < len && p[rs] == ' ') {
-            rs++;
-        }
-        int64_t rlen = len - rs;
-        const char *rp = p + rs;
-        if (rlen == 0) {
-            /* bare dash: a nested block on the following deeper-indented lines */
-            (*i)++;
-            if (*i < n && L[*i].indent > base) {
-                yaml_emit_block(L, n, i, L[*i].indent, o);
-            } else {
-                yo_puts(o, "null");
-            }
-        } else if (yaml_find_colon(rp, rlen) >= 0) {
-            /* sequence of mappings: rewrite this line as a map entry at column
-             * base+2 and re-dispatch, so the entry plus its aligned
-             * continuation lines are consumed as one mapping. */
-            L[*i].p = rp;
-            L[*i].len = rlen;
-            L[*i].indent = base + 2;
-            yaml_emit_block(L, n, i, base + 2, o);
+typedef struct {
+    const char *problem;
+    yaml_mark_t mark;
+} ZapYamlProblem;
+
+/* Reader faults use a raw byte offset, whereas parser/scanner marks already
+ * contain line and character columns. Reconstruct the mark only on failure. */
+static yaml_mark_t zap_yaml_reader_mark(const unsigned char *s, size_t n, size_t offset,
+                                        yaml_encoding_t encoding) {
+    yaml_mark_t mark = {0};
+    size_t i = 0;
+    if (n >= 3 && memcmp(s, "\xef\xbb\xbf", 3) == 0) i = 3;
+    if (encoding == YAML_UTF16LE_ENCODING || encoding == YAML_UTF16BE_ENCODING) i = 2;
+    int after_cr = 0;
+    while (i < n && i < offset) {
+        unsigned cp;
+        size_t width = 1;
+        if (encoding == YAML_UTF16LE_ENCODING || encoding == YAML_UTF16BE_ENCODING) {
+            if (n - i < 2) break;
+            cp = encoding == YAML_UTF16LE_ENCODING
+                ? (unsigned)s[i] | ((unsigned)s[i + 1] << 8)
+                : ((unsigned)s[i] << 8) | (unsigned)s[i + 1];
+            width = cp >= 0xd800 && cp < 0xdc00 ? 4 : 2;
         } else {
-            yaml_emit_scalar(o, rp, rlen);
-            (*i)++;
+            int bytes = zap_utf8_width(s[i]);
+            if (bytes <= 0 || (size_t)bytes > n - i) break;
+            width = (size_t)bytes;
+            cp = (unsigned)zap_utf8_decode(s, (int64_t)i, bytes);
         }
+        if (width > offset - i) break;
+        if (cp == '\r' || cp == '\n' || cp == 0x85 || cp == 0x2028 || cp == 0x2029) {
+            if (cp != '\n' || !after_cr) mark.line++;
+            mark.column = 0;
+        } else {
+            mark.column++;
+        }
+        after_cr = cp == '\r';
+        mark.index++;
+        i += width;
     }
-    yo_putc(o, ']');
+    return mark;
 }
 
-static void yaml_emit_block(ZapYamlLine *L, int64_t n, int64_t *i, int64_t base, ZapYamlOut *o) {
-    if (*i >= n) {
-        yo_puts(o, "null");
-        return;
+typedef struct {
+    unsigned char mapping;
+    unsigned char need_value;
+    unsigned char seen;
+} ZapYamlFrame;
+
+static const char *zap_yaml_node(ZapYamlBuffer *out, const yaml_event_t *ev,
+                                 ZapYamlFrame *frames, size_t *depth) {
+    int key = 0;
+    if (*depth) {
+        ZapYamlFrame *parent = &frames[*depth - 1];
+        key = parent->mapping && !parent->need_value;
+        if (key && ev->type != YAML_SCALAR_EVENT) return "mapping keys must be scalar";
+        if (parent->need_value) {
+            zap_yaml_putc(out, ':');
+        } else if (parent->seen) {
+            zap_yaml_putc(out, ',');
+        }
+        parent->seen = 1;
+        parent->need_value = (unsigned char)key;
     }
-    const char *p = L[*i].p;
-    int64_t len = L[*i].len;
-    /* A line that opens with a flow collection or a quote is a single scalar
-     * value (flow `{...}`/`[...]`, or a quoted string) — not a block mapping,
-     * even though it may contain a `:` inside the flow/quotes. */
-    int leading_flow = len > 0 && (p[0] == '{' || p[0] == '[' || p[0] == '"' || p[0] == '\'');
-    if (yaml_is_seq_item(&L[*i])) {
-        yaml_emit_seq(L, n, i, base, o);
-    } else if (!leading_flow && yaml_find_colon(p, len) >= 0) {
-        yaml_emit_map(L, n, i, base, o);
-    } else {
-        /* a bare scalar / flow / quoted document */
-        yaml_emit_scalar(o, p, len);
-        (*i)++;
+    switch (ev->type) {
+    case YAML_ALIAS_EVENT:
+        return "aliases are unsupported";
+    case YAML_SCALAR_EVENT:
+        if (ev->data.scalar.anchor) return "anchors are unsupported";
+        if (ev->data.scalar.tag) return "explicit tags are unsupported";
+        if (key && ev->data.scalar.style == YAML_PLAIN_SCALAR_STYLE) {
+            if (!ev->data.scalar.length) return "empty plain mapping keys are unsupported";
+            if (zap_yaml_equal(ev->data.scalar.value, ev->data.scalar.length, "<<"))
+                return "merge keys are unsupported";
+        }
+        zap_yaml_scalar(out, ev, key);
+        return NULL;
+    case YAML_SEQUENCE_START_EVENT:
+    case YAML_MAPPING_START_EVENT: {
+        int mapping = ev->type == YAML_MAPPING_START_EVENT;
+        if (*depth == ZAP_YAML_MAX_DEPTH) return "nesting exceeds 128 containers";
+        if (mapping ? ev->data.mapping_start.anchor : ev->data.sequence_start.anchor)
+            return "anchors are unsupported";
+        if (mapping ? ev->data.mapping_start.tag : ev->data.sequence_start.tag)
+            return "explicit tags are unsupported";
+        zap_yaml_putc(out, mapping ? '{' : '[');
+        frames[(*depth)++] = (ZapYamlFrame){(unsigned char)mapping, 0, 0};
+        return NULL;
+    }
+    default:
+        return "expected a YAML node";
     }
 }
 
-/* Strip a trailing ` #...` comment (outside quotes) and right-trim spaces from a
- * line's content `[*start, *end)`. A line whose first non-space char is `#` is a
- * whole-line comment (becomes empty). */
-static void yaml_strip_comment(const char *d, int64_t *start, int64_t *end) {
-    int in_s = 0, in_d = 0;
-    int64_t s = *start, e = *end;
-    for (int64_t i = s; i < e; i++) {
-        char c = d[i];
-        if (in_s) {
-            if (c == '\'') {
-                in_s = 0;
-            }
-            continue;
-        }
-        if (in_d) {
-            if (c == '\\') {
-                i++;
-            } else if (c == '"') {
-                in_d = 0;
-            }
-            continue;
-        }
-        if (c == '\'') {
-            in_s = 1;
-        } else if (c == '"') {
-            in_d = 1;
-        } else if (c == '#' && (i == s || d[i - 1] == ' ' || d[i - 1] == '\t')) {
-            e = i;
+static ZapYamlProblem zap_yaml_parse(const unsigned char *data, size_t len, int all,
+                                    ZapYamlBuffer *out) {
+    yaml_parser_t parser;
+    ZapYamlProblem error = {0};
+    if (!yaml_parser_initialize(&parser)) {
+        error.problem = "out of memory";
+        return error;
+    }
+    yaml_parser_set_input_string(&parser, data, len);
+    ZapYamlFrame frames[ZAP_YAML_MAX_DEPTH];
+    size_t depth = 0;
+    int seen_document = 0;
+    if (all) zap_yaml_putc(out, '[');
+    for (;;) {
+        yaml_event_t event;
+        if (!yaml_parser_parse(&parser, &event)) {
+            error.problem = parser.problem ? parser.problem : "could not parse YAML";
+            error.mark = parser.error == YAML_READER_ERROR
+                ? zap_yaml_reader_mark(data, len, parser.problem_offset, parser.encoding)
+                : parser.problem_mark;
             break;
         }
+        int finished = event.type == YAML_STREAM_END_EVENT;
+        error.mark = event.start_mark;
+        switch (event.type) {
+        case YAML_STREAM_START_EVENT:
+        case YAML_STREAM_END_EVENT:
+        case YAML_DOCUMENT_END_EVENT:
+            break;
+        case YAML_DOCUMENT_START_EVENT: {
+            const yaml_version_directive_t *version = event.data.document_start.version_directive;
+            if (seen_document && !all) {
+                error.problem = "expected one YAML document; use load_all for a stream";
+            } else if (version && (version->major != 1 || version->minor != 2)) {
+                error.problem = "only the YAML 1.2 version directive is supported";
+            } else if (event.data.document_start.tag_directives.start !=
+                       event.data.document_start.tag_directives.end) {
+                error.problem = "tag directives are unsupported";
+            } else if (seen_document) {
+                zap_yaml_putc(out, ',');
+            }
+            seen_document = 1;
+            break;
+        }
+        case YAML_SEQUENCE_END_EVENT:
+        case YAML_MAPPING_END_EVENT:
+            depth--;
+            zap_yaml_putc(out, event.type == YAML_SEQUENCE_END_EVENT ? ']' : '}');
+            break;
+        default:
+            error.problem = zap_yaml_node(out, &event, frames, &depth);
+            break;
+        }
+        yaml_event_delete(&event);
+        if (out->failed) error.problem = "out of memory";
+        if (finished || error.problem) break;
     }
-    while (e > s && (d[e - 1] == ' ' || d[e - 1] == '\t')) {
-        e--;
+    yaml_parser_delete(&parser);
+    if (!error.problem) {
+        if (all) zap_yaml_putc(out, ']');
+        else if (!seen_document) zap_yaml_puts(out, "null");
+        if (out->failed) error.problem = "out of memory";
     }
-    *end = e;
+    return error;
 }
 
-/* yaml._to_json(s): transpile the supported YAML subset to a JSON string. */
-void *zap_yaml_to_json(void *sp) {
-    ZapStr *src = (ZapStr *)sp;
-    const char *d = src->data;
-    int64_t slen = src->len;
+typedef struct {
+    void *problem;
+    int64_t line, column;
+} ZapYamlError;
 
-    /* Preprocess into logical lines (skip blanks, comments, document markers). */
-    int64_t cap = 16;
-    ZapYamlLine *L = (ZapYamlLine *)malloc((size_t)cap * sizeof(ZapYamlLine));
-    if (!L) {
-        zap_yaml_fault("yaml: out of memory");
-    }
-    int64_t nlines = 0;
-    int64_t pos = 0;
-    while (pos < slen) {
-        int64_t ls = pos;
-        while (pos < slen && d[pos] != '\n') {
-            pos++;
-        }
-        int64_t le = pos; /* [ls, le) is the physical line (no newline) */
-        if (pos < slen) {
-            pos++; /* consume '\n' */
-        }
-        /* indentation: count spaces; reject a tab in the indentation. */
-        int64_t j = ls;
-        int64_t indent = 0;
-        while (j < le && (d[j] == ' ' || d[j] == '\t')) {
-            if (d[j] == '\t') {
-                free(L);
-                zap_yaml_fault("yaml: tab character in indentation (use spaces)");
-            }
-            indent++;
-            j++;
-        }
-        int64_t cstart = j;
-        int64_t cend = le;
-        yaml_strip_comment(d, &cstart, &cend);
-        int64_t clen = cend - cstart;
-        if (clen == 0) {
-            continue; /* blank or comment-only */
-        }
-        if ((clen == 3 && memcmp(d + cstart, "---", 3) == 0) ||
-            (clen == 3 && memcmp(d + cstart, "...", 3) == 0)) {
-            continue; /* single-document marker: ignored */
-        }
-        if (nlines == cap) {
-            cap *= 2;
-            ZapYamlLine *nl = (ZapYamlLine *)realloc(L, (size_t)cap * sizeof(ZapYamlLine));
-            if (!nl) {
-                free(L);
-                zap_yaml_fault("yaml: out of memory");
-            }
-            L = nl;
-        }
-        L[nlines].p = d + cstart;
-        L[nlines].len = clen;
-        L[nlines].indent = indent;
-        nlines++;
-    }
+static const int32_t zap_yaml_error_offsets[] = {(int32_t)offsetof(ZapYamlError, problem)};
+static const ZapTypeDesc zap_desc_yaml_error = {
+    (int64_t)sizeof(ZapYamlError), ZAP_TD_PRECISE, 1, zap_yaml_error_offsets, 0, "YAMLError"
+};
 
-    ZapYamlOut o = {0};
-    if (nlines == 0) {
-        yo_puts(&o, "null");
-    } else {
-        int64_t i = 0;
-        yaml_emit_block(L, nlines, &i, L[0].indent, &o);
+void *zap_yaml_error_new(void *problem, int64_t line, int64_t column) {
+    void *message = problem;
+    if (line > 0 && column > 0) {
+        const ZapStr *text = (const ZapStr *)problem;
+        char suffix[80];
+        size_t n = (size_t)snprintf(suffix, sizeof suffix, " (line %lld, column %lld)",
+                                    (long long)line, (long long)column);
+        char *display = (char *)zap_buf(text->len + (int64_t)n);
+        memcpy(display, text->data, (size_t)text->len);
+        memcpy(display + text->len, suffix, n);
+        message = zap_str_new(display, text->len + (int64_t)n);
     }
-    free(L);
-    void *r = zap_str_new(o.buf ? o.buf : "null", o.buf ? o.len : 4);
-    free(o.buf);
-    return r;
+    void *exc = zap_exception_new(ZAP_EXC_YAML_ERROR, message);
+    ZapYamlError *payload = (ZapYamlError *)zap_obj(&zap_desc_yaml_error);
+    payload->problem = problem;
+    payload->line = line;
+    payload->column = column;
+    zap_exception_set_payload(exc, payload);
+    return exc;
+}
+
+void *zap_yaml_error_problem(void *exc) {
+    return ((ZapYamlError *)zap_exception_payload(exc))->problem;
+}
+int64_t zap_yaml_error_line(void *exc) { return ((ZapYamlError *)zap_exception_payload(exc))->line; }
+int64_t zap_yaml_error_column(void *exc) { return ((ZapYamlError *)zap_exception_payload(exc))->column; }
+
+void *zap_yaml_lex(void *input, int64_t all) {
+    const ZapStr *s = (const ZapStr *)input;
+    const unsigned char *data = (const unsigned char *)s->data;
+    /* JSON-escaped surrogate pairs and raw JSON line-separator characters
+     * retain JSON's meaning. The fallback handles YAML's larger grammar. */
+    int64_t start = s->len >= 3 && memcmp(data, "\xef\xbb\xbf", 3) == 0 ? 3 : 0;
+    if (start < s->len && (data[start] == '{' || data[start] == '[' || data[start] == '"' ||
+                           zap_json_is_ws((char)data[start]))) {
+        ZapJsonCheck check = {data, s->len, start, NULL};
+        if (zap_json_check_value(&check, 0)) {
+            zap_json_check_ws(&check);
+            if (check.pos == s->len && zap_json_utf8_bad(data, start, s->len) < 0) {
+                if (!all) return zap_json_cursor(input, start, s->len, 0, 0);
+                ZapYamlBuffer array = {0};
+                zap_yaml_putc(&array, '[');
+                zap_yaml_write(&array, s->data + start, (size_t)(s->len - start));
+                zap_yaml_putc(&array, ']');
+                if (array.failed) {
+                    free(array.data);
+                    const char *msg = "out of memory";
+                    zap_raise(zap_yaml_error_new(zap_str_new(msg, (int64_t)strlen(msg)), 1, 1));
+                    return NULL;
+                }
+                int64_t length = (int64_t)array.len;
+                void *text = zap_str_new(array.data, length);
+                free(array.data);
+                return zap_json_cursor(text, 0, length, 0, 0);
+            }
+        }
+    }
+    ZapYamlBuffer out = {0};
+    ZapYamlProblem error = zap_yaml_parse(data, (size_t)s->len, all != 0, &out);
+    if (error.problem) {
+        free(out.data);
+        void *message = zap_str_new(error.problem, (int64_t)strlen(error.problem));
+        zap_raise(zap_yaml_error_new(message, (int64_t)error.mark.line + 1,
+                                     (int64_t)error.mark.column + 1));
+        return NULL;
+    }
+    void *text = zap_str_new(out.data, (int64_t)out.len);
+    free(out.data);
+    return zap_json_cursor(text, 0, (int64_t)out.len, 0, 1);
+}
+
+/* YAML double-quoted escapes use scalar code points, including \U for astral
+ * characters. JSON's surrogate-pair escapes are not YAML double-quote escapes. */
+void *zap_yaml_quote(void *sp, int64_t unicode, int64_t width, int64_t column, int64_t pad) {
+    const ZapStr *s = (const ZapStr *)sp;
+    const unsigned char *data = (const unsigned char *)s->data;
+    if (zap_json_utf8_bad(data, 0, s->len) >= 0) {
+        const char message[] = "yaml.dump: invalid UTF-8 string";
+        zap_raise(zap_yaml_error_new(zap_str_new(message, sizeof message - 1), 0, 0));
+        return NULL;
+    }
+    ZapYamlBuffer out = {0};
+    zap_yaml_putc(&out, '"');
+    column++;
+    for (int64_t i = 0; i < s->len;) {
+        int bytes = zap_utf8_width(data[i]);
+        unsigned cp = (unsigned)zap_utf8_decode(data, i, bytes);
+        char escape[12];
+        const char *token = s->data + i;
+        int chars = 1;
+        i += bytes;
+        if (cp == '"' || cp == '\\' || cp == '\t' || cp == '\r' || cp == '\n') {
+            escape[0] = '\\';
+            escape[1] = cp == '\t' ? 't' : cp == '\r' ? 'r' : cp == '\n' ? 'n' : (char)cp;
+            token = escape;
+            bytes = chars = 2;
+        } else if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0) ||
+                   cp == 0x2028 || cp == 0x2029 || cp == 0xfeff ||
+                   cp == 0xfffe || cp == 0xffff || (!unicode && cp >= 0x80)) {
+            const char *fmt = cp < 0x100 ? "\\x%02X" : cp < 0x10000 ? "\\u%04X" : "\\U%08X";
+            bytes = chars = snprintf(escape, sizeof escape, fmt, cp);
+            token = escape;
+        }
+        /* Use escaped line continuations, which discard the added line break
+         * and indentation. A space at the join has to be escaped as data. */
+        if (width > 0 && column > pad && column + chars + 1 > width) {
+            zap_yaml_puts(&out, "\\\n");
+            for (int64_t j = 0; j < pad; j++) zap_yaml_putc(&out, ' ');
+            column = pad;
+            if (cp == ' ') {
+                token = "\\x20";
+                bytes = chars = 4;
+            }
+        }
+        zap_yaml_write(&out, token, (size_t)bytes);
+        column += chars;
+    }
+    zap_yaml_putc(&out, '"');
+    if (out.failed) {
+        free(out.data);
+        zap_oom("yaml dump string");
+    }
+    void *text = zap_str_new(out.data, (int64_t)out.len);
+    free(out.data);
+    return text;
 }
 
 /* Prefix every non-empty line of `s` with `pad` — the indentation step for the

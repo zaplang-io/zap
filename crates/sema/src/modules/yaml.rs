@@ -1,17 +1,8 @@
-//! `yaml` module — sema facet (ticket #149, D-0063).
-//!
-//! A pragmatic YAML subset serde module, the third format on the shared derive
-//! substrate (after json/csv). YAML 1.2 is a JSON superset, so `yaml.load`
-//! reuses the compiler-known `JsonValue` DOM rather than a parallel type:
-//! `yaml.load(str|bytes) -> JsonValue` and `yaml.dump(JsonValue) -> str`. The
-//! tree build and serialization live in Zap prelude functions
-//! (`__yaml_loads`/`__yaml_dumps`, see `zapc_syntax::parser::PRELUDE_SRC`);
-//! `yaml._to_json` is the internal C transpiler (`zaprt.c`) that lowers the
-//! supported YAML surface to a JSON string for the existing json tokenizer.
-//! `@derive(Yaml)` (handled in the lowerer) adds `to_yaml`/`from_yaml`.
+//! YAML module type checking.
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::Arg;
+use zapc_sema_types::IoHandleKind;
+use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::span::Span;
 
 use super::ModuleCheck;
@@ -22,71 +13,110 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
     check,
 };
 
-/// Require a `str`/`bytes` argument (both share the `ZapStr` layout); infer it
-/// regardless so it is still type-checked.
-fn expect_strbytes(checker: &mut Checker, func: &str, arg: &Arg) {
-    let t = checker.infer(&arg.value);
-    if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
-        checker.error(
-            ErrorCode::ZAP4024,
-            format!(
-                "yaml.{func}() expects a str or bytes argument, found {}",
-                t.display()
-            ),
-            expr_span(&arg.value),
-        );
-    }
+fn json_value() -> Ty {
+    Ty::Named("JsonValue".to_string(), vec![])
+}
+
+fn invalid(checker: &mut Checker, method: &str, arg: &Arg, expected: &str, actual: &Ty) {
+    checker.error(
+        ErrorCode::ZAP4024,
+        format!(
+            "yaml.{method}() expects {expected}, found {}",
+            actual.display()
+        ),
+        expr_span(&arg.value),
+    );
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    // The underscore-prefixed entry points are the `_to_json` transpiler behind the prelude `__yaml_loads` (#2483). Outside a
-    // compiler-internal (prelude-origin) body fall through to `None`, so the
-    // registry reports "module 'yaml' has no function '…'".
     if method.starts_with('_') && !checker.in_internal_fn {
         return None;
     }
     match method {
-        // yaml.load(s: str|bytes) -> JsonValue (the shared dynamic DOM).
-        "load" => {
-            if args.len() != 1 {
+        "load" | "safe_load" | "load_all" | "safe_load_all" => {
+            if let [source] = args {
+                let ty = checker.infer(&source.value);
+                if !matches!(
+                    &ty,
+                    Ty::Str | Ty::Bytes | Ty::Unknown | Ty::IoHandle(IoHandleKind::Reader)
+                ) && !matches!(&ty, Ty::Named(name, _) if matches!(
+                    name.as_str(), "File" | "TempFile" | "LineReader" | "StringIO" | "BytesIO"
+                )) {
+                    invalid(
+                        checker,
+                        method,
+                        source,
+                        "YAML text, bytes or a readable stream",
+                        &ty,
+                    );
+                }
+            } else {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("yaml.load(s) takes 1 argument, found {}", args.len()),
+                    format!("yaml.{method}() requires a stream"),
                     span,
                 );
-            } else {
-                expect_strbytes(checker, "load", &args[0]);
             }
-            Some(Ty::Named("JsonValue".to_string(), vec![]))
+            if method.ends_with("_all") {
+                Some(Ty::List(Box::new(json_value())))
+            } else {
+                Some(json_value())
+            }
         }
-        // yaml.dump(v: JsonValue) -> str (block-style serialization).
-        "dump" => {
-            if args.len() != 1 {
+        "dump" | "safe_dump" | "dump_all" | "safe_dump_all" => {
+            let [data, ..] = args else {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("yaml.dump(v) takes 1 argument, found {}", args.len()),
+                    format!("yaml.{method}() requires data"),
                     span,
                 );
-            } else {
-                let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Named("JsonValue".to_string(), vec![])) {
+                return Some(Ty::Str);
+            };
+            let all = method.ends_with("_all");
+            if all || !matches!(data.value, Expr::None(_)) {
+                let expected = Ty::List(Box::new(json_value()));
+                let ty = checker.infer(&data.value);
+                if all {
+                    if !assignable(&ty, &expected) {
+                        invalid(checker, method, data, "list[JsonValue]", &ty);
+                    }
+                } else if let Some(kind) = super::json::unsupported_value(checker, &ty) {
                     checker.error(
                         ErrorCode::ZAP4024,
-                        format!("yaml.dump() expects a JsonValue, found {}", t.display()),
-                        expr_span(&args[0].value),
+                        format!("yaml.{method}() cannot encode {kind}"),
+                        expr_span(&data.value),
                     );
                 }
             }
-            Some(Ty::Str)
-        }
-        // Internal: transpile the YAML subset to a JSON string for the json
-        // tokenizer (driven by the prelude `__yaml_loads` builder).
-        "_to_json" => {
-            if args.len() == 1 {
-                expect_strbytes(checker, "_to_json", &args[0]);
+            let has_stream = args
+                .get(1)
+                .is_some_and(|a| !matches!(a.value, Expr::None(_)));
+            if has_stream {
+                let stream = &args[1];
+                let ty = checker.infer(&stream.value);
+                if !matches!(&ty, Ty::Unknown)
+                    && !matches!(&ty, Ty::Named(name, _) if matches!(
+                        name.as_str(), "File" | "TempFile" | "Writer" | "StringIO" | "BytesIO"
+                    ))
+                {
+                    invalid(checker, method, stream, "a writable stream", &ty);
+                }
             }
-            Some(Ty::Str)
+            for (i, arg) in args.iter().enumerate().skip(2) {
+                let expected = if i == 4 || i == 5 {
+                    Ty::Int64
+                } else {
+                    Ty::Bool
+                };
+                let ty = checker.infer(&arg.value);
+                if !assignable(&ty, &expected) {
+                    invalid(checker, method, arg, &expected.display(), &ty);
+                }
+            }
+            Some(if has_stream { Ty::Unit } else { Ty::Str })
         }
+        "_lex" => Some(Ty::Bytes),
+        "_quote" => Some(Ty::Str),
         _ => None,
     }
 }

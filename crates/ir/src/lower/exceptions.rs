@@ -120,6 +120,16 @@ impl<'a> FnLower<'a> {
             }
             _ => return Err(err(format!("{name}() takes one positional message"))),
         };
+        if name == "yaml.YAMLError" {
+            let zero = self.iconst(Ty::I64, 0);
+            let exc = self.new_value(Ty::Ptr);
+            self.emit(Inst::Call {
+                dest: Some(exc),
+                func: "zap_yaml_error_new".to_string(),
+                args: vec![message, zero, zero],
+            });
+            return Ok(exc);
+        }
         let id = self.iconst(Ty::I64, type_id);
         let exc = self.new_value(Ty::Ptr);
         self.emit(Inst::Call {
@@ -402,6 +412,21 @@ impl<'a> FnLower<'a> {
             });
             return Ok(Some((d, ty)));
         }
+        if class == "yaml.YAMLError" {
+            let (func, ty) = match name {
+                "problem" | "msg" => ("zap_yaml_error_problem", Ty::Ptr),
+                "lineno" => ("zap_yaml_error_line", Ty::I64),
+                "colno" => ("zap_yaml_error_column", Ty::I64),
+                _ => return Ok(None),
+            };
+            let dest = self.new_value(ty);
+            self.emit(Inst::Call {
+                dest: Some(dest),
+                func: func.to_string(),
+                args: vec![obj],
+            });
+            return Ok(Some((dest, ty)));
+        }
         if class == "json.JSONDecodeError" {
             let (getter, ty) = match name {
                 "msg" => ("zap_json_error_msg", Ty::Ptr),
@@ -596,6 +621,7 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "concurrent.BrokenThreadPool",
     "argparse.ArgumentError",
     "json.JSONDecodeError",
+    "yaml.YAMLError",
     "UnicodeEncodeError",
     "process.SubprocessError",
     "process.CalledProcessError",
@@ -628,6 +654,7 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "tls.SSLEOFError"
         | "tls.SSLWantReadError"
         | "tls.SSLWantWriteError" => "tls.SSLError",
+        "yaml.YAMLError" => "Exception",
         "BrokenPipeError"
         | "ConnectionAbortedError"
         | "ConnectionRefusedError"
