@@ -59,9 +59,32 @@ static void depth_limits(void) {
     free(source);
 }
 
+static void quote_round_trip(void) {
+    const char original[] = "a long  string with   multiple spaces, \\ and \" and \n"
+                            "\\x literal, \t text \xc3\xa9 \xf0\x9f\x98\x80";
+    const ZapStr *input = zap_str_new(original, sizeof original - 1);
+    for (int64_t unicode = 0; unicode <= 1; unicode++) {
+        for (int64_t width = 0; width <= 32; width++) {
+            const ZapStr *quoted = zap_yaml_quote((void *)input, unicode, width, 0, 2);
+            ZapYamlBuffer json = {0};
+            ZapYamlBuffer actual = {0};
+            zap_yaml_json_string(&json, (const unsigned char *)original, sizeof original - 1);
+            ZapYamlProblem error = zap_yaml_parse((const unsigned char *)quoted->data,
+                                                  (size_t)quoted->len, 0, &actual);
+            if (error.problem) fprintf(stderr, "width %lld: %s\n%s\n",
+                                       (long long)width, error.problem, quoted->data);
+            assert(!error.problem);
+            assert(json.len == actual.len && memcmp(json.data, actual.data, json.len) == 0);
+            free(json.data);
+            free(actual.data);
+        }
+    }
+}
+
 int main(void) {
     parsed("", "null");
     depth_limits();
+    quote_round_trip();
     puts("YAML event adapter contract passed");
     return 0;
 }

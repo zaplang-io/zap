@@ -283,6 +283,82 @@ def case_yaml_depth():
         spawn yaml_depth_in_context()
     print("depth limits passed")
 
+def case_yaml_dump():
+    list[str] strings = [
+        "a: b",
+        "#x",
+        "x #y",
+        " a ",
+        "- a",
+        "[a]",
+        "{a}",
+        "\"a\"",
+        "'a'",
+        "don't",
+        "a: 1\nadmin",
+        "true",
+        "123",
+        "null",
+        "*a",
+        "&a",
+        "!a",
+        "%a",
+        "@a",
+        "|",
+        ">",
+        "with\ttab",
+        "",
+        "hé😀",
+        "x" * 1200,
+    ]
+    for cp in [0, 31, 127, 128, 132, 133, 134, 159, 8232, 8233, 65279, 65534, 65535]:
+        strings.append(str(chr(cp)))
+    for s in strings:
+        JsonValue scalar = JsonValue.Str(s)
+        JsonValue mapping = JsonValue.Object({s: scalar})
+        JsonValue sequence = JsonValue.Array([scalar, mapping])
+        for v in [scalar, mapping, sequence]:
+            assert yaml.load(yaml.dump(v)) == v
+            assert yaml.load(yaml.dump(v, default_flow_style=True)) == v
+            assert yaml.load(yaml.dump(v, allow_unicode=True, indent=4)) == v
+    auto v = yaml.load("{z: é, a: [one, two], b: {}}")
+    assert yaml.dump(v, allow_unicode=True, indent=4, explicit_start=True, explicit_end=True) == "---\n\"a\":\n    - \"one\"\n    - \"two\"\n\"b\": {}\n\"z\": \"é\"\n...\n"
+    assert yaml.dump(v, default_flow_style=True) == "{\"a\": [\"one\", \"two\"], \"b\": {}, \"z\": \"\\xE9\"}\n"
+    assert yaml.load(yaml.dump(v, sort_keys=False)) == v
+    auto wrapped = JsonValue.Str(
+        "repeated word  with   spaces,  é 😀 and a second line\n",
+    )
+    assert "\\\n" in yaml.dump(wrapped, width=12)
+    assert yaml.load(yaml.dump(wrapped, width=12)) == wrapped
+    assert yaml.dump(JsonValue.Float(1e100)) == "1.0e+100\n"
+    assert yaml.dump(JsonValue.Float(1e-7)) == "1.0e-07\n" or yaml.load(yaml.dump(JsonValue.Float(1e-7))) == JsonValue.Float(1e-7)
+    assert yaml.dump(yaml.load(".nan")) == ".nan\n"
+    assert yaml.dump(yaml.load(".inf")) == ".inf\n"
+    assert yaml.dump(yaml.load("-.inf")) == "-.inf\n"
+    for n in [0, 10]:
+        bool bad_indent = False
+        try:
+            yaml.dump(JsonValue.Null, indent=n)
+        except yaml.YAMLError:
+            bad_indent = True
+        assert bad_indent
+    list[JsonValue] recursive = []
+    auto cycle = JsonValue.Array(recursive)
+    recursive.append(cycle)
+    try:
+        yaml.dump(cycle)
+        assert False
+    except yaml.YAMLError as e:
+        assert "circular reference" in e.problem
+    auto tree = yaml.load(yaml_nested(128, "compact"))
+    assert yaml.load(yaml.dump(tree)) == tree
+    try:
+        yaml.dump(JsonValue.Array([tree]))
+        assert False
+    except yaml.YAMLError as e:
+        assert "nesting exceeds" in e.problem
+    print("dump round-trips and limits passed")
+
 def main():
     print("== case: yaml_derive_optional ==")
     c0_main()
@@ -295,3 +371,4 @@ def main():
     print("== case: yaml_load_gc_1799 ==")
     c4_main()
     case_yaml_depth()
+    case_yaml_dump()
