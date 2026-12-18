@@ -339,6 +339,71 @@ def case_yaml_parser():
         pass
     print("parser, encoding and errors passed")
 
+def case_yaml_schema():
+    list[str] spellings = [
+        "007",
+        "0123",
+        "010",
+        "00",
+        "-007",
+        "+1",
+        "+15551234567",
+        "+1.5",
+        "01.5",
+        "1.",
+        ".5",
+        "-.5",
+        "+.5",
+        "1.e3",
+        "0x1A",
+        "0o17",
+        "1e5",
+        "0.1e1",
+        "Null",
+        "~",
+        "TRUE",
+        "False",
+        "on",
+        "Off",
+        "Yes",
+        "no",
+        "0b101",
+        "1_000",
+        "12:30",
+        "190:20:30",
+        "2024-01-02",
+        "2024-01-02T03:04:05Z",
+        "tRuE",
+        "0o8",
+        "1e",
+        "0X10",
+        "-0x1",
+    ]
+    list[JsonValue] expected = json.loads("[7,123,10,0,-7,1,15551234567,1.5,1.5,1.0,0.5,-0.5,0.5,1000.0,26,15,100000.0,1.0,null,null,true,false,\"on\",\"Off\",\"Yes\",\"no\",\"0b101\",\"1_000\",\"12:30\",\"190:20:30\",\"2024-01-02\",\"2024-01-02T03:04:05Z\",\"tRuE\",\"0o8\",\"1e\",\"0X10\",\"-0x1\"]").as_array()
+    for i in range(len(spellings)):
+        assert yaml.load(spellings[i]) == expected[i]
+        assert yaml.load("[" + spellings[i] + "]")[0] == expected[i]
+    assert yaml.load("{1: a, true: b, null: c}") == json.loads("{\"1\":\"a\",\"true\":\"b\",\"null\":\"c\"}")
+    assert yaml.load("0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF") == yaml.load("340282366920938463463374607431768211455")
+    for s in [".nan", ".NaN", ".NAN"]:
+        match yaml.load(s):
+            case JsonValue.Float(f):
+                assert math.isnan(f)
+            case _:
+                assert False
+    for s in [".inf", "+.Inf", ".INF", "1e400"]:
+        match yaml.load(s):
+            case JsonValue.Float(f):
+                assert math.isinf(f) and f > 0.0
+            case _:
+                assert False
+    match yaml.load("-.Inf"):
+        case JsonValue.Float(f):
+            assert math.isinf(f) and f < 0.0
+        case _:
+            assert False
+    print("core scalar schema passed")
+
 def case_yaml_dump():
     list[str] strings = [
         "a: b",
@@ -428,4 +493,5 @@ def main():
     c4_main()
     case_yaml_depth()
     case_yaml_parser()
+    case_yaml_schema()
     case_yaml_dump()

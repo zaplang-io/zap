@@ -76,6 +76,26 @@ static void encoding_and_marks(void) {
     free(output.data);
 }
 
+static void scalar_tokens(void) {
+    const char source[] = "[.NaN, -.INF, +.inf, +.5, -007, 0x1A, 0o17, 1.e3, 1e-2]";
+    void *cursor = zap_yaml_lex(zap_str_new(source, sizeof source - 1), 0);
+    const char *raw[] = {"NaN", "-Infinity", "Infinity", ".5", "-007", "0x1A", "0o17", "1.e3", "1e-2"};
+    const int kind[] = {5, 5, 5, 5, 4, 4, 4, 5, 5};
+    assert(zap_json_lex_next(cursor) == ZAP_JTOK_LBRACKET);
+    for (size_t i = 0; i < sizeof raw / sizeof raw[0]; i++) {
+        if (i) assert(zap_json_lex_next(cursor) == ZAP_JTOK_COMMA);
+        assert(zap_json_lex_next(cursor) == kind[i]);
+        const ZapStr *number = zap_json_lex_num(cursor);
+        assert(strcmp(number->data, raw[i]) == 0);
+        if (i == 0) assert(isnan(zap_json_lex_float(cursor)));
+        if (i == 1) assert(zap_json_lex_float(cursor) == -INFINITY);
+        if (i == 2) assert(zap_json_lex_float(cursor) == INFINITY);
+        if (i == 3) assert(zap_json_lex_float(cursor) == 0.5);
+        if (i == 7) assert(zap_json_lex_float(cursor) == 1000.0);
+    }
+    assert(zap_json_lex_next(cursor) == ZAP_JTOK_RBRACKET);
+}
+
 static void quote_round_trip(void) {
     const char original[] = "a long  string with   multiple spaces, \\ and \" and \n"
                             "\\x literal, \t text \xc3\xa9 \xf0\x9f\x98\x80";
@@ -107,6 +127,7 @@ int main(void) {
     parsed("x: |+\n  text # data\n\nq: >-\n  one\n  two\nz: 'line\n  break'\n",
            "{\"x\":\"text # data\\u000a\\u000a\",\"q\":\"one two\",\"z\":\"line break\"}");
     parsed("x: \"\\x41\\0\\a\\ \\N\\U0001F600\t\"\n", "{\"x\":\"A\\u0000\\u0007 \xc2\x85\xf0\x9f\x98\x80\\u0009\"}");
+    parsed("['true', yes, tRuE, 0b101, 1_000, 12:30, 2024-01-02]", "[\"true\",\"yes\",\"tRuE\",\"0b101\",\"1_000\",\"12:30\",\"2024-01-02\"]");
     parsed("? a\n: 1", "{\"a\":1}");
     parsed("'{a}'", "\"{a}\"");
     parsed("'<<': 1", "{\"<<\":1}");
@@ -131,6 +152,7 @@ int main(void) {
     rejects("!!python/object/apply:os.system [id]", 0, "tags");
     depth_limits();
     encoding_and_marks();
+    scalar_tokens();
     quote_round_trip();
     puts("YAML event adapter contract passed");
     return 0;
