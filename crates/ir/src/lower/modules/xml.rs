@@ -51,10 +51,6 @@ fn lower(
         let raw = lowerer.iconst(Ty::I64, i64::from(ty == Ty::Bytes));
         return Ok(Some(call_xml_element(lowerer, "__xml_parse", vec![s, raw])?));
     }
-    if method == "element" {
-        let (s, _) = lowerer.expr(&args[0].value)?;
-        return Ok(Some(call_xml_element(lowerer, "__xml_element", vec![s])?));
-    }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
         // xml.dumps(e) -> str: call the prelude serializer.

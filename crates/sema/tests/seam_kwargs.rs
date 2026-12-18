@@ -8001,3 +8001,18 @@ fn io_stringio_bytesio_keywords() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn xml_mutation_constructors_bind_keywords() {
+    assert_ok(&prog(
+        "    auto root = xml.element(attrib={\"id\": \"1\"}, name=\"r\")\n    auto node = xml.SubElement(name=\"child\", parent=root)\n    print(xml.iselement(value=node), len(root))",
+    ));
+    assert_code(
+        &prog("    xml.element(name=\"a\", attrs={\"id\": \"1\"})"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    xml.subelement(parent=\"not an element\", name=\"a\")"),
+        "ZAP4024",
+    );
+}

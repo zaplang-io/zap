@@ -98,26 +98,6 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Str)
         }
-        // xml.element(name: str) -> XmlElement (fresh empty element).
-        "element" => {
-            if args.len() != 1 {
-                checker.error(
-                    ErrorCode::ZAP4025,
-                    format!("xml.element(name) takes 1 argument, found {}", args.len()),
-                    span,
-                );
-            } else {
-                let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Str) {
-                    checker.error(
-                        ErrorCode::ZAP4024,
-                        format!("xml.element() expects a str name, found {}", t.display()),
-                        expr_span(&args[0].value),
-                    );
-                }
-            }
-            Some(Ty::Named("XmlElement".to_string(), vec![]))
-        }
         // Internal tokenizer-cursor primitive: xml._lex_new(s) -> bytes (handle).
         "_lex_new" => {
             if args.len() != 2 {

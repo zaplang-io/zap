@@ -1531,7 +1531,11 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // ---- xml (ticket #351): DOM parse / serialize / construct ----
     ("xml", "parse", &["s"]),
     ("xml", "dumps", &["e"]),
-    ("xml", "element", &["name"]),
+    ("xml", "element", &["name", "attrib"]),
+    ("xml", "Element", &["name", "attrib"]),
+    ("xml", "subelement", &["parent", "name", "attrib"]),
+    ("xml", "SubElement", &["parent", "name", "attrib"]),
+    ("xml", "iselement", &["value"]),
     // ---- concurrent (ticket #184): lock-free Counter; `start` optional ----
     ("concurrent", "Counter", &["start"]),
     ("threading", "Thread", &["target", "daemon", "name"]),

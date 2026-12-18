@@ -440,7 +440,50 @@ def xml_paths():
             continue
         raise AssertionError("unsupported XML path was accepted")
 
+def xml_mutation():
+    auto root = xml.element(attrib={"id": "1", "other": "x"}, name="r")
+    assert xml.iselement(root)
+    assert not xml.iselement("r")
+    assert ",".join(root.keys()) == "id,other"
+    assert len(root.items()) == 2
+    assert root.get("missing", default="fallback").unwrap() == "fallback"
+    root.del_attr("other")
+    root.set("id", "2")
+    auto a = xml.SubElement(name="child", parent=root)
+    auto b = xml.subelement(root, "child")
+    assert len(root) == 2 and root[-1] is b
+    root.remove(b)
+    assert root[0] is a
+    root.insert(0, b)
+    root.extend([xml.Element("last"), xml.Element("extra")])
+    root[-1] = xml.Element("new")
+    del root[2]
+    list[str] names = []
+    for child in root:
+        names.append(child.name)
+    assert ",".join(names) == "child,child,new"
+    auto shallow = root.copy()
+    auto deep = root.deepcopy()
+    shallow.set("id", "shallow")
+    assert root.get("id").unwrap() == "2"
+    a.set_text("changed")
+    assert shallow[1].text == "changed"
+    assert deep[1].text == ""
+    root.set_text("root").set_tail("after")
+    root.clear()
+    assert len(root) == 0 and len(root.attrs) == 0 and root.text == "" and root.tail == ""
+    assert len(shallow) == 3
+    try:
+        root.remove(a)
+    except ValueError:
+        try:
+            root.del_attr("missing")
+        except KeyError:
+            return
+    raise AssertionError("missing child or attribute did not raise")
+
 def main():
+    xml_mutation()
     xml_paths()
     xml_namespaces()
     xml_mixed()

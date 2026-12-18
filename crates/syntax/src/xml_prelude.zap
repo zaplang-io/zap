@@ -102,6 +102,117 @@ struct XmlElement:
         self.children.append(c)
         return self
 
+    def get(self, str key, Optional[str] default = None) -> Optional[str]:
+        auto value = self.get_attr(key)
+        if value.is_some():
+            return value
+        return default
+
+    def set(self, str key, str value):
+        self.set_attr(key, value)
+
+    def keys(self) -> list[str]:
+        list[str] names = []
+        for attr in self.attrs:
+            names.append(attr.name)
+        return names
+
+    def items(self) -> list[(str, str)]:
+        list[(str, str)] entries = []
+        for attr in self.attrs:
+            entries.append((attr.name, attr.value))
+        return entries
+
+    def del_attr(self, str name):
+        auto query = __xml_lookup_name(name, None, True)
+        for i in range(len(self.attrs)):
+            auto attr = self.attrs[i]
+            if __xml_matches(attr.name, attr.namespace, query):
+                self.attrs.pop(i)
+                return
+        raise KeyError(name)
+
+    def __len__(self) -> int64:
+        return len(self.children)
+
+    def __getitem__(self, int64 index) -> XmlElement:
+        return self.children[index]
+
+    def __setitem__(self, int64 index, XmlElement child):
+        self.children[index] = child
+
+    def __delitem__(self, int64 index):
+        self.children.pop(index)
+
+    def __iter__(self) -> XmlChildIterator:
+        return XmlChildIterator(children=self.children)
+
+    def append(self, XmlElement child):
+        self.children.append(child)
+
+    def insert(self, int64 index, XmlElement child):
+        self.children.insert(index, child)
+
+    def extend(self, list[XmlElement] children):
+        self.children.extend(children)
+
+    def remove(self, XmlElement child):
+        for index in range(len(self.children)):
+            if self.children[index] is child:
+                self.children.pop(index)
+                return
+        raise ValueError("XML element is not a child")
+
+    def clear(self):
+        self.attrs.clear()
+        self.children.clear()
+        self.text = ""
+        self.tail = ""
+
+    def makeelement(self, str name, Optional[dict[str, str]] attrib = None) -> XmlElement:
+        return __xml_element(name, attrib)
+
+    def copy(self) -> XmlElement:
+        auto cloned = __xml_copy_fields(self)
+        cloned.children = self.children.copy()
+        return cloned
+
+    def deepcopy(self) -> XmlElement:
+        auto root = __xml_copy_fields(self)
+        dict[int64, XmlElement] copies = {}
+        copies[id(self)] = root
+        list[XmlElement] pending = [self]
+        while len(pending) > 0:
+            auto source = pending.pop()
+            auto target = copies[id(source)]
+            for child in source.children:
+                auto identity = id(child)
+                if identity not in copies:
+                    copies[identity] = __xml_copy_fields(child)
+                    pending.append(child)
+                target.children.append(copies[identity])
+        return root
+
+struct XmlChildIterator:
+    list[XmlElement] children
+    int64 index = 0
+
+    def __iter__(self) -> XmlChildIterator:
+        return self
+
+    def __next__(self) -> (XmlElement, bool):
+        if self.index >= len(self.children):
+            return (__xml_raw_element(""), False)
+        auto child = self.children[self.index]
+        self.index += 1
+        return (child, True)
+
+def __xml_copy_fields(XmlElement source) -> XmlElement:
+    list[XmlAttr] attrs = []
+    for attr in source.attrs:
+        attrs.append(XmlAttr(name=attr.name, value=attr.value, namespace=attr.namespace))
+    return XmlElement(name=source.name, namespace=source.namespace, text=source.text, attrs=attrs, children=[], tail=source.tail, _resolved_namespace=source._resolved_namespace)
+
 def __xml_local(str name) -> str:
     auto colon = name.find(":")
     if colon < 0:
@@ -163,7 +274,7 @@ def __xml_bind_attribute(XmlElement node, str name) -> (str, str):
 def __xml_raw_element(str name) -> XmlElement:
     return XmlElement(name=name, namespace="", text="", attrs=[], children=[])
 
-def __xml_element(str name) -> XmlElement:
+def __xml_named_element(str name) -> XmlElement:
     if not name.startswith("{"):
         return __xml_raw_element(name)
     auto end = name.find("}")
@@ -181,6 +292,21 @@ def __xml_element(str name) -> XmlElement:
         node._resolved_namespace = True
         return node
     return __xml_raw_element("ns0:" + local).set_attr("xmlns:ns0", uri)
+
+def __xml_element(str name, Optional[dict[str, str]] attrib = None) -> XmlElement:
+    auto node = __xml_named_element(name)
+    if attrib.is_some():
+        for key, value in attrib.unwrap().items():
+            node.set_attr(key, value)
+    return node
+
+def __xml_subelement(XmlElement parent, str name, Optional[dict[str, str]] attrib = None) -> XmlElement:
+    auto child = __xml_element(name, attrib)
+    parent.children.append(child)
+    return child
+
+def __xml_iselement(Any value) -> bool:
+    return isinstance(value, XmlElement)
 
 # Resolve a qualified name against the active namespace bindings.
 def __xml_resolve_ns(bytes c, str nm, str cdef, dict[str, str] cpre) -> str:
