@@ -76,6 +76,26 @@ static void encoding_and_marks(void) {
     free(output.data);
 }
 
+static void syntax_marks(void) {
+    const char eof[] = "--- ok\n--- [";
+    ZapYamlBuffer output = {0};
+    ZapYamlProblem error = zap_yaml_parse((const unsigned char *)eof, sizeof eof - 1, 1, &output);
+    assert(error.problem && error.mark.line == 1 && error.mark.column == 5);
+    free(output.data);
+    const char syntax[] = "ok: 1\nb: [é, }";
+    jx_in_try = 1;
+    if (setjmp(jx_jmp) == 0) {
+        zap_yaml_lex(zap_str_new(syntax, sizeof syntax - 1), 0);
+        assert(!"expected a YAML exception");
+    }
+    jx_in_try = 0;
+    assert(caught->type_id == ZAP_EXC_YAML_ERROR);
+    assert(zap_yaml_error_line(caught) == 2);
+    assert(zap_yaml_error_column(caught) > 0);
+    const ZapStr *message = zap_yaml_error_problem(caught);
+    assert(message->len > 0);
+}
+
 static void scalar_tokens(void) {
     const char source[] = "[.NaN, -.INF, +.inf, +.5, -007, 0x1A, 0o17, 1.e3, 1e-2]";
     void *cursor = zap_yaml_lex(zap_str_new(source, sizeof source - 1), 0);
@@ -152,6 +172,7 @@ int main(void) {
     rejects("!!python/object/apply:os.system [id]", 0, "tags");
     depth_limits();
     encoding_and_marks();
+    syntax_marks();
     scalar_tokens();
     quote_round_trip();
     puts("YAML event adapter contract passed");
