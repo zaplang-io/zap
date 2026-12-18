@@ -819,10 +819,6 @@ one-based column. Messages and positions match CPython 3.13, including
   values. CPython decodes them to a lone surrogate.
 - Nesting beyond 128 containers raises `JSON nesting exceeds 128`.
 
-YAML syntax errors detected by the YAML parser still raise `Exception`.
-Validation of its generated JSON uses the JSON error type and reports
-positions in the generated document.
-
 ### `json` numbers (#1806, #1797)
 
 The default float parser converts the full mantissa and exponent, including
@@ -859,6 +855,20 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   exceeds `int64` range does not yet round-trip on decode (a `bigint`↔unsigned
   limitation tracked separately as #2283); the DOM `loads`→`dumps` round-trip of such a
   value is exact.
+
+### `yaml` and PyYAML (#2119)
+
+Zap resolves YAML 1.2 core scalars. `yes`, `on`, dates and base-60 values
+stay strings, `010` is decimal ten, and `0o10` is octal eight. Mapping
+keys are strings. Tags, anchors, aliases, merge keys, and collection keys
+raise positioned `yaml.YAMLError` under the 128-container policy.
+
+Both spellings of each safe loader and dumper share the same behavior.
+`load_all` gives an eager list, `dump_all` takes a list of DOM values, and
+stream output uses UTF-8 for bytes. Formatting is deterministic by default.
+Zap uses double-quoted strings and keys and its own block indentation and
+wrapping. See the [YAML parity decision](../decisions/stdlib/2119-yaml-parity.md)
+for the supported options, stream types and error fields.
 
 ### Collections (#1753)
 

@@ -1,3 +1,5 @@
+import yaml as y
+
 # Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 5 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
@@ -480,6 +482,48 @@ def case_yaml_dump():
         assert "nesting exceeds" in e.problem
     print("dump round-trips and limits passed")
 
+def case_yaml_streams():
+    auto docs = yaml.safe_load_all(stream="---\n...\n--- { a: 1 }\n---\n- 2\n")
+    assert len(docs) == 3
+    assert docs[0] == JsonValue.Null and docs[1] == json.loads("{\"a\":1}") and docs[2] == json.loads("[2]")
+    assert len(yaml.load_all("# empty\n")) == 0
+    assert yaml.dump_all([]) == ""
+    assert yaml.safe_load(stream="a: 1") == docs[1]
+    assert yaml.safe_load(s="a: 1") == docs[1]
+    assert yaml.safe_dump(v=docs[1]) == yaml.dump(docs[1])
+    auto native = {"count": 3, "port": 80}
+    assert yaml.load(y.safe_dump(data=native)) == json.loads("{\"count\":3,\"port\":80}")
+    assert yaml.load(yaml.dump({"answer": 42})) == json.loads("{\"answer\":42}")
+    assert yaml.load(yaml.dump(None)) == JsonValue.Null
+    auto text = io.StringIO("skip")
+    text.seek(4)
+    yaml.dump_all(stream=text, documents=docs, explicit_end=True)
+    text.seek(4)
+    assert yaml.load_all(text) == docs
+    auto binary = io.BytesIO()
+    yaml.safe_dump_all(docs, binary, explicit_start=True)
+    binary.seek(0)
+    assert yaml.safe_load_all(binary) == docs
+    with fs.temp_file(binary=True) as binary_file:
+        yaml.dump(docs[1], stream=binary_file)
+        binary_file.seek(0)
+        assert yaml.load(binary_file) == docs[1]
+    with fs.temp_file() as temp:
+        yaml.dump(docs[1], stream=temp)
+        temp.flush()
+        with open(temp.name, "r") as f:
+            assert yaml.safe_load(io.reader(f.fileno())) == docs[1]
+        with open(temp.name, "r") as f:
+            assert yaml.safe_load(io.lines(io.reader(f.fileno()))) == docs[1]
+    bool caught = False
+    try:
+        yaml.load_all("--- ok\n--- [")
+    except yaml.YAMLError as e:
+        assert e.lineno == 2 and e.colno == 6
+        caught = True
+    assert caught
+    print("multi-document and stream APIs passed")
+
 def main():
     print("== case: yaml_derive_optional ==")
     c0_main()
@@ -495,3 +539,4 @@ def main():
     case_yaml_parser()
     case_yaml_schema()
     case_yaml_dump()
+    case_yaml_streams()
