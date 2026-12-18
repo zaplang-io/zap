@@ -67,7 +67,7 @@ fn every_underscore_primitive_is_unreachable_from_user_code() {
 fn seam_rejected_in_ordinary_user_function() {
     let errs = sema_errors(
         "def parse(str s) -> int64:\n    \
-         auto c = xml._lex_new(s)\n    \
+         auto c = xml._lex_new(s, 0)\n    \
          return xml._lex_next(c)\n",
     );
     assert!(
@@ -82,7 +82,7 @@ fn seam_rejected_in_ordinary_user_function() {
 fn underscore_named_user_function_is_not_trusted() {
     let errs = sema_errors(
         "def _xml_build(str s) -> int64:\n    \
-         auto c = xml._lex_new(s)\n    \
+         auto c = xml._lex_new(s, 0)\n    \
          return xml._lex_next(c)\n",
     );
     assert!(

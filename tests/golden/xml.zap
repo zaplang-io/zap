@@ -372,7 +372,30 @@ def xml_mixed():
     built.add_child(xml.element("b").set_text("x").set_tail("c"))
     assert xml.dumps(built) == "<p>a<b>x</b>c</p>"
 
+def xml_namespaces():
+    for source in ["<r xmlns:p='urn:x'><p:k p:a='1'/></r>", "<r xmlns:q='urn:x'><q:k q:a='1'/></r>"]:
+        auto root = xml.parse(source)
+        auto child = root.find("{urn:x}k").unwrap()
+        assert child.get_attr("{urn:x}a").unwrap() == "1"
+        dict[str, str] ns = {"lookup": "urn:x"}
+        assert root.find("lookup:k", namespaces=ns).unwrap() is child
+        assert child.get_attr("lookup:a", namespaces=ns).unwrap() == "1"
+        auto moved = xml.element("new").add_child(child)
+        assert xml.parse(xml.dumps(moved)).find("{urn:x}k").is_some()
+    auto scopes = xml.parse("<r xmlns='urn:d' xmlns:p='urn:p'><k p:a='1' a='2'/><k xmlns='' xmlns:p='urn:q'><p:k xml:lang='en'/></k></r>")
+    assert scopes.find("{urn:d}k").unwrap().get_attr("{}a").unwrap() == "2"
+    auto lang = scopes.find("{}k").unwrap().find("{urn:q}k").unwrap()
+    assert lang.get_attr("{http://www.w3.org/XML/1998/namespace}lang").unwrap() == "en"
+    auto built = xml.element("{urn:build}node")
+    built.set_attr("{urn:attribute}value", "content")
+    auto result = xml.parse(xml.dumps(built))
+    assert result.namespace == "urn:build"
+    assert result.get_attr("{urn:attribute}value").unwrap() == "content"
+    for source in ["<r xmlns:p=''/>", "<r xmlns:xml='urn:wrong'/>", "<r xmlns:xmlns='urn:wrong'/>", "<r xmlns:p='urn:x' xmlns:q='urn:x' p:a='1' q:a='2'/>"]:
+        rejects_xml(source)
+
 def main():
+    xml_namespaces()
     xml_mixed()
     xml_depth()
     xml_encoding()

@@ -6,6 +6,7 @@
 struct XmlAttr:
     str name
     str value
+    str namespace = ""
 
 struct XmlElement:
     str name
@@ -14,34 +15,35 @@ struct XmlElement:
     list[XmlAttr] attrs
     list[XmlElement] children
     str tail = ""
+    bool _resolved_namespace = False
 
-    def find(self, str name) -> Optional[XmlElement]:
-        for c in self.children:
-            if c.name == name:
-                return Optional.Some(c)
+    def find(self, str name, Optional[dict[str, str]] namespaces = None) -> Optional[XmlElement]:
+        auto query = __xml_lookup_name(name, namespaces, False)
+        for child in self.children:
+            if __xml_matches(child.name, child.namespace, query):
+                return Optional.Some(child)
         return Optional.None
 
-    def find_all(self, str name) -> list[XmlElement]:
+    def find_all(self, str name, Optional[dict[str, str]] namespaces = None) -> list[XmlElement]:
+        auto query = __xml_lookup_name(name, namespaces, False)
         list[XmlElement] out = []
-        for c in self.children:
-            if c.name == name:
-                out.append(c)
+        for child in self.children:
+            if __xml_matches(child.name, child.namespace, query):
+                out.append(child)
         return out
 
-    def get_attr(self, str name) -> Optional[str]:
-        for a in self.attrs:
-            if a.name == name:
-                return Optional.Some(a.value)
+    def get_attr(self, str name, Optional[dict[str, str]] namespaces = None) -> Optional[str]:
+        auto query = __xml_lookup_name(name, namespaces, True)
+        for attr in self.attrs:
+            if __xml_matches(attr.name, attr.namespace, query):
+                return Optional.Some(attr.value)
         return Optional.None
 
     def get_text(self) -> str:
         return self.text
 
     def local_name(self) -> str:
-        auto i = self.name.find(":")
-        if i < 0:
-            return self.name
-        return self.name[i + 1:]
+        return __xml_local(self.name)
 
     def set_text(self, str t) -> XmlElement:
         self.text = t
@@ -52,22 +54,118 @@ struct XmlElement:
         return self
 
     def set_attr(self, str name, str value) -> XmlElement:
-        for a in self.attrs:
-            if a.name == name:
-                a.value = value
+        auto raw, uri = __xml_bind_attribute(self, name)
+        if raw == "xmlns" or raw.startswith("xmlns:"):
+            uri = "http://www.w3.org/2000/xmlns/"
+        if raw == "xmlns" and not self.name.contains(":"):
+            self.namespace = value
+            self._resolved_namespace = True
+        elif raw.startswith("xmlns:"):
+            auto prefix = raw[6:] + ":"
+            if self.name.startswith(prefix):
+                self.namespace = value
+                self._resolved_namespace = True
+            for attr in self.attrs:
+                if attr.name.startswith(prefix):
+                    attr.namespace = value
+        elif uri == "" and raw.contains(":"):
+            auto colon = raw.find(":")
+            auto prefix = raw[:colon]
+            if prefix == "xml":
+                uri = "http://www.w3.org/XML/1998/namespace"
+            else:
+                uri = self.get_attr("xmlns:" + prefix).unwrap_or("")
+        for attr in self.attrs:
+            if attr.name == raw:
+                attr.value = value
+                attr.namespace = uri
                 return self
-        self.attrs.append(XmlAttr(name=name, value=value))
+        self.attrs.append(XmlAttr(name=raw, value=value, namespace=uri))
         return self
 
     def add_child(self, XmlElement c) -> XmlElement:
         self.children.append(c)
         return self
 
-# xml.element(name): a fresh empty element — the builder entry point.
+def __xml_local(str name) -> str:
+    auto colon = name.find(":")
+    if colon < 0:
+        return name
+    return name[colon + 1:]
+
+def __xml_lookup_name(str query, Optional[dict[str, str]] namespaces, bool attribute) -> str:
+    if query.startswith("{"):
+        auto end = query.find("}")
+        if end < 1 or end == len(query) - 1:
+            raise ValueError("invalid XML expanded name")
+        return query
+    if namespaces.is_some():
+        auto bindings = namespaces.unwrap()
+        auto colon = query.find(":")
+        if colon >= 0:
+            auto prefix = query[:colon]
+            if prefix not in bindings:
+                raise ValueError("unbound query namespace prefix " + prefix)
+            return "{" + bindings[prefix] + "}" + query[colon + 1:]
+        if not attribute and "" in bindings and query != "*":
+            return "{" + bindings[""] + "}" + query
+    return query
+
+def __xml_matches(str raw, str uri, str query) -> bool:
+    if query.startswith("{"):
+        auto end = query.find("}")
+        auto ns = query[1:end]
+        auto local = query[end + 1:]
+        return (ns == "*" or ns == uri) and (local == "*" or local == __xml_local(raw))
+    return query == "*" or raw == query
+
+# Clark notation creates a local binding, so the element can be moved and
+# serialized independently of any global prefix registry.
+def __xml_bind_attribute(XmlElement node, str name) -> (str, str):
+    if not name.startswith("{"):
+        return (name, "")
+    auto end = name.find("}")
+    if end < 1 or end == len(name) - 1:
+        raise ValueError("invalid XML expanded attribute name")
+    auto uri = name[1:end]
+    auto local = name[end + 1:]
+    if uri == "":
+        return (local, "")
+    if uri == "http://www.w3.org/XML/1998/namespace":
+        return ("xml:" + local, uri)
+    if uri == "http://www.w3.org/2000/xmlns/":
+        raise ValueError("use an xmlns declaration for the XMLNS namespace")
+    for attr in node.attrs:
+        if attr.name.startswith("xmlns:") and attr.value == uri:
+            return (attr.name[6:] + ":" + local, uri)
+    int64 i = 0
+    while node.get_attr("xmlns:ns" + str(i)).is_some():
+        i += 1
+    auto prefix = "ns" + str(i)
+    node.set_attr("xmlns:" + prefix, uri)
+    return (prefix + ":" + local, uri)
+
+def __xml_raw_element(str name) -> XmlElement:
+    return XmlElement(name=name, namespace="", text="", attrs=[], children=[])
+
 def __xml_element(str name) -> XmlElement:
-    list[XmlAttr] a = []
-    list[XmlElement] c = []
-    return XmlElement(name=name, namespace="", text="", attrs=a, children=c)
+    if not name.startswith("{"):
+        return __xml_raw_element(name)
+    auto end = name.find("}")
+    if end < 1 or end == len(name) - 1:
+        raise ValueError("invalid XML expanded element name")
+    auto uri = name[1:end]
+    auto local = name[end + 1:]
+    if uri == "":
+        return __xml_raw_element(local).set_attr("xmlns", "")
+    if uri == "http://www.w3.org/2000/xmlns/":
+        raise ValueError("XMLNS cannot be an element namespace")
+    if uri == "http://www.w3.org/XML/1998/namespace":
+        auto node = __xml_raw_element("xml:" + local)
+        node.namespace = uri
+        node._resolved_namespace = True
+        return node
+    return __xml_raw_element("ns0:" + local).set_attr("xmlns:ns0", uri)
 
 # Resolve a qualified name against the active namespace bindings.
 def __xml_resolve_ns(bytes c, str nm, str cdef, dict[str, str] cpre) -> str:
@@ -104,18 +202,33 @@ struct XmlBuildFrame:
 
     def bind(self, bytes cursor):
         bool copied = False
+        auto xml_uri = "http://www.w3.org/XML/1998/namespace"
+        auto xmlns_uri = "http://www.w3.org/2000/xmlns/"
         for attr in self.node.attrs:
             if attr.name == "xmlns":
+                if attr.value == xml_uri or attr.value == xmlns_uri:
+                    xml._lex_fail(cursor, "invalid default XML namespace")
                 self.default_namespace = attr.value
+                attr.namespace = xmlns_uri
             elif attr.name.startswith("xmlns:"):
+                auto prefix = attr.name[6:]
+                if prefix == "xmlns" or attr.value == "" or attr.value == xmlns_uri or (prefix == "xml") != (attr.value == xml_uri):
+                    xml._lex_fail(cursor, "invalid reserved XML namespace binding")
+                attr.namespace = xmlns_uri
                 if not copied:
                     self.prefixes = self.prefixes.copy()
                     copied = True
-                self.prefixes[attr.name[6:]] = attr.value
+                self.prefixes[prefix] = attr.value
+        self.node._resolved_namespace = True
         self.node.namespace = __xml_resolve_ns(cursor, self.node.name, self.default_namespace, self.prefixes)
+        set[str] expanded = set[str]()
         for attr in self.node.attrs:
-            if not attr.name.startswith("xmlns:"):
-                __xml_resolve_ns(cursor, attr.name, "", self.prefixes)
+            if attr.namespace != xmlns_uri:
+                attr.namespace = __xml_resolve_ns(cursor, attr.name, "", self.prefixes)
+                auto key = "{" + attr.namespace + "}" + __xml_local(attr.name)
+                if key in expanded:
+                    xml._lex_fail(cursor, "duplicate expanded attribute name")
+                expanded.add(key)
 
 struct XmlBuildState:
     list[XmlBuildFrame] frames
@@ -131,7 +244,7 @@ struct XmlBuildState:
                 self.has_doctype = True
                 return
             if kind == 1 and self.root.is_none():
-                auto node = __xml_element(xml._lex_name(c))
+                auto node = __xml_raw_element(xml._lex_name(c))
                 dict[str, str] prefixes = {"xml": "http://www.w3.org/XML/1998/namespace"}
                 self.frames.append(XmlBuildFrame(node, prefixes, "", set[str](), []))
                 self.root = Optional.Some(node)
@@ -156,7 +269,7 @@ struct XmlBuildState:
             if count >= 256:
                 xml._lex_fail(c, "XML exceeds the maximum depth of 256 elements")
             frame.finish_text()
-            auto child = __xml_element(xml._lex_name(c))
+            auto child = __xml_raw_element(xml._lex_name(c))
             frame.node.children.append(child)
             self.frames.append(XmlBuildFrame(child, frame.prefixes, frame.default_namespace, set[str](), []))
         elif kind == 5 or kind == 7 or kind == 9:
@@ -181,23 +294,55 @@ def __xml_parse(str s, int64 raw) -> XmlElement:
 
 struct XmlDumpFrame:
     XmlElement node
+    dict[str, str] bindings
     int64 next_child = 0
 
-def __xml_put_open(XmlElement node, list[str] out) -> bool:
+def __xml_put_attr(str name, str value, list[str] out):
+    out.append(" ")
+    out.append(name)
+    out.append("=")
+    out.append(xml._esc_attr(value))
+
+def __xml_put_open(XmlElement node, list[str] out, dict[str, str] inherited) -> (bool, dict[str, str]):
     out.append("<")
     out.append(node.name)
+    auto bindings = inherited
+    bool copied = False
     for attr in node.attrs:
-        out.append(" ")
-        out.append(attr.name)
-        out.append("=")
-        out.append(xml._esc_attr(attr.value))
+        if attr.name == "xmlns" or attr.name.startswith("xmlns:"):
+            if not copied:
+                bindings = inherited.copy()
+                copied = True
+            auto prefix = "" if attr.name == "xmlns" else attr.name[6:]
+            bindings[prefix] = attr.value
+        __xml_put_attr(attr.name, attr.value, out)
+    if node._resolved_namespace:
+        auto colon = node.name.find(":")
+        auto prefix = "" if colon < 0 else node.name[:colon]
+        if bindings.get(prefix).unwrap_or("") != node.namespace:
+            if not copied:
+                bindings = inherited.copy()
+                copied = True
+            auto declaration = "xmlns" if prefix == "" else "xmlns:" + prefix
+            __xml_put_attr(declaration, node.namespace, out)
+            bindings[prefix] = node.namespace
+    for attr in node.attrs:
+        if attr.namespace != "" and attr.namespace != "http://www.w3.org/2000/xmlns/":
+            auto colon = attr.name.find(":")
+            auto prefix = attr.name[:colon]
+            if bindings.get(prefix).unwrap_or("") != attr.namespace:
+                if not copied:
+                    bindings = inherited.copy()
+                    copied = True
+                __xml_put_attr("xmlns:" + prefix, attr.namespace, out)
+                bindings[prefix] = attr.namespace
     if len(node.children) == 0 and node.text == "":
         out.append("/>")
-        return False
+        return (False, bindings)
     out.append(">")
     if node.text != "":
         out.append(xml._esc_text(node.text))
-    return True
+    return (True, bindings)
 
 def __xml_put_tail(XmlElement node, list[str] out):
     if node.tail != "":
@@ -206,8 +351,10 @@ def __xml_put_tail(XmlElement node, list[str] out):
 def __xml_dumps(XmlElement e) -> str:
     list[str] parts = []
     list[XmlDumpFrame] frames = []
-    if __xml_put_open(e, parts):
-        frames.append(XmlDumpFrame(node=e))
+    dict[str, str] base = {"xml": "http://www.w3.org/XML/1998/namespace"}
+    auto open, bindings = __xml_put_open(e, parts, base)
+    if open:
+        frames.append(XmlDumpFrame(node=e, bindings=bindings))
     else:
         __xml_put_tail(e, parts)
     while len(frames) > 0:
@@ -223,8 +370,9 @@ def __xml_dumps(XmlElement e) -> str:
                 raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
             auto child = frame.node.children[frame.next_child]
             frame.next_child += 1
-            if __xml_put_open(child, parts):
-                frames.append(XmlDumpFrame(node=child))
+            auto more, scope = __xml_put_open(child, parts, frame.bindings)
+            if more:
+                frames.append(XmlDumpFrame(node=child, bindings=scope))
             else:
                 __xml_put_tail(child, parts)
     return xml._join(parts)
