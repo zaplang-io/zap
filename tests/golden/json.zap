@@ -1211,7 +1211,7 @@ def check_json_native_values():
     assert json.dumps([absent, present]) == "[null,4]"
     assert json.dumps({"b": [1, 2], "a": [3]}, sort_keys=True) == "{\"a\":[3],\"b\":[1,2]}"
     auto mixed = (1, "é", (True, [3.5]))
-    assert json.dumps(v=mixed, ensure_ascii=True) == "[1,\"\\u00e9\",[true,[3.5]]]"
+    assert json.dumps(obj=mixed, ensure_ascii=True) == "[1,\"\\u00e9\",[true,[3.5]]]"
     list[(int64, str)] pairs = [(1, "a"), (2, "b")]
     assert json.dumps(pairs) == "[[1,\"a\"],[2,\"b\"]]"
     tuple[int64] homogeneous = tuple([1, 2])

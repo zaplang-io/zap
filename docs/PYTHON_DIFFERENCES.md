@@ -528,6 +528,41 @@ The rest of the codepoint-oriented `str` methods — `find`/`index`,
 `rfind`/`rindex`, `count`, `expandtabs`, char-set `strip`/`lstrip`/`rstrip` — are
 behaviorally faithful to CPython over the shared subset (epic #1638).
 
+### `str.encode`, `bytes(str, encoding)` and `str(bytes, encoding)` (#2519, #2523)
+
+`s.encode(encoding="utf-8", errors="strict")` returns `bytes`, and
+`bytes(source, encoding, errors="strict")` / `bytearray(...)` encode a `str`,
+with CPython's keywords. Before #2519 `str.encode()` returned a `list[int]`
+of the UTF-8 byte values and took no arguments; code that indexed it still
+works, because indexing `bytes` gives an integer. See the
+[encoding decision](../decisions/lang/2519-str-encode-bytes.md). Differences:
+
+- **Three codecs.** `utf-8`, `ascii` and `latin-1`, with CPython's alias
+  names and normalization (`UTF8`, `utf_8`, `us-ascii`, `iso8859-1`, `l1`,
+  ...). Any other name, including `utf-16` and `utf-32`, raises
+  `LookupError("unknown encoding: ...")`.
+- **Handlers.** `strict`, `replace`, `ignore`, `xmlcharrefreplace` and
+  `backslashreplace` behave as in CPython. `surrogateescape` and
+  `surrogatepass` behave like `strict`, since a Zap `str` holds no
+  surrogates. Other names raise `LookupError` when a character needs the
+  handler, as in CPython. Custom handlers (`codecs.register_error`) are not
+  supported.
+- **`UnicodeEncodeError` is a direct `ValueError`** (CPython inserts
+  `UnicodeError`), and carries only its message, which matches CPython's
+  (`'ascii' codec can't encode character '\xe9' in position 1: ordinal not
+  in range(128)`). It has no `encoding` / `object` / `start` / `end` /
+  `reason` attributes.
+- **`bytes(s)` without an encoding** is still UTF-8 (a Zap extension; CPython
+  raises `TypeError`). Spell `s.encode()` for portable code.
+- **Decoding** is `str(b, encoding, errors="strict")`; `bytes.decode` is not
+  provided. It uses the same codec names, raises `LookupError` for an unknown
+  encoding or handler and `UnicodeDecodeError` (a `ValueError`) with CPython's
+  message for a strict failure, and supports `replace`, `ignore` and
+  `backslashreplace`. `surrogateescape` / `surrogatepass` act as `strict`
+  (CPython would produce lone surrogates); `xmlcharrefreplace` raises
+  CPython's `TypeError`. See the
+  [decode decision](../decisions/lang/2523-str-decode-cpython-errors.md).
+
 ### `base64` module (#1923)
 
 `base64.decode` and `base64.urlsafe_decode` accept a final group of two or
@@ -720,13 +755,21 @@ that is not a string, as `1 in {"a": 1}` is in Python. An index may be
 ### JSON streams and input encoding (#1813)
 
 `json.load(fp, *, parse_float="float")` reads from the current position to
-EOF. `json.dump(v, fp, ...)` writes to a text stream and leaves its
+EOF. `json.dump(obj, fp, ...)` writes to a text stream and leaves its
 lifetime to the caller. Zap exposes prefix decoding as
 `json.raw_decode(s, idx=0, *, parse_float="float")`, returning the DOM and
 exclusive character offset without consuming trailing whitespace. A Zap
 string has no character index, so finding `idx` scans the bytes before
 it (eight at a time); the rest of each call touches only the decoded
 document.
+
+`json.load` also reads `io.StringIO` and `io.BytesIO`, and `json.dump`
+writes to `io.StringIO`, at the buffer's current position, as in Python.
+`json.dump` to an `io.BytesIO` is a compile-time error (ZAP4024) where
+Python raises `TypeError`; write `json.dumps(obj).encode()` to it instead.
+A dump encodes the whole document before writing, so a value that cannot
+be encoded leaves the stream unchanged; Python may have written a prefix.
+See the [in-memory stream decision](../decisions/stdlib/2509-json-in-memory-streams.md).
 
 String input rejects an initial BOM. Bytes and bytearray input accept an
 optional UTF-8 BOM. UTF-16 and UTF-32 data require explicit conversion
@@ -1486,7 +1529,7 @@ use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)
 - **`io.StringIO` / `io.BytesIO`** (#1809, decisions/stdlib/1809-stringio-bytesio.md)
   follow CPython 3.13, including positions in characters (StringIO) or bytes
   (BytesIO), every StringIO newline mode, zero fill past the end, and
-  non-extending `truncate`. `close` is spelled `close_` and `closed` is a method.
+  non-extending `truncate`. `closed` is a method; `close()` (also spelled `close_()`, #2525) closes.
   **Not provided:** `BytesIO.getbuffer()` (no `memoryview`), `readinto()`, and a
   `bytearray` initial value (pass `bytes(b)`).
 
@@ -1585,7 +1628,8 @@ CPython's `subprocess` with these differences:
 - **`Popen`.** `p.stdin` / `p.stdout` / `p.stderr` are pipe objects; using one
   that was not piped raises `ValueError` (CPython: the attribute is `None`).
   A text-mode `Popen` is the type `process.TextPopen`. Binary streams have
-  `read1` but no `peek` / `readinto`; `close` is spelled `close_()`. After
+  `read1` but no `peek` / `readinto`; `close()` and the older `close_()`
+  (#2525) close a stream or every pipe of the handle. After
   `communicate()` the pipes are closed; it returns empty output for a stream
   that was not piped (CPython: `None`). Streaming `Popen` is POSIX-only (Windows: #2535).
 - **Helpers.** `call`, `check_call`, `check_output`, `getoutput` and
@@ -1746,8 +1790,8 @@ values, metadata, same-file / special-file refusal and symlink-safe removal
 - **`open()` returns a `File` object**, not a raw fd (superseding #1388). It has
   `with`, `for line in f`, `read`/`readline`/`readlines`/`write`/`writelines`
   (text, `str`), `seek`/`tell`/`flush`/`close_`/`closed`/`fileno`/`isatty`/
-  `name`/`mode`. The low-level `io.open` still returns an `int64` fd. `close` is a
-  reserved word, so the method is **`close_`**.
+  `name`/`mode`. The low-level `io.open` still returns an `int64` fd. `close()`
+  is Python's spelling; the older `close_()` remains an alias (#2525).
 - **Text vs binary is a method split, not two types.** A `File` has a text
   surface (`read`/`write`, `str`) and a binary surface (`read_bytes`/
   `write_bytes`, `bytes`); `open`'s mode is a runtime string, so one static type
@@ -1862,9 +1906,9 @@ CPython:
   `fs.move` / `fs.rmtree` / `fs.which` / `fs.disk_usage`). CPython puts both
   groups in `shutil`; Zap splits them because `fs` is a native module that cannot
   call a bundled one, and the container logic is pure Zap (decisions/stdlib/2432).
-- **`close_`, not `close`.** `TarFile` / `ZipFile` finish with `tf.close_()`
-  because `close` is a Zap keyword (the stdlib Writer/TempFile convention). The
-  idiomatic form is the `with` block, which needs no explicit call.
+- **`close()`.** `TarFile` / `ZipFile` finish with `tf.close()` (the older
+  `close_()` remains an alias, #2525). The idiomatic form is the `with` block,
+  which needs no explicit call.
 - **In-memory archives.** Archives are built in memory and flushed on `close_`
   (so a very large archive is bounded by memory in v1); reads load the whole
   archive. Streaming is a future refinement.

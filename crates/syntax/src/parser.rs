@@ -1364,6 +1364,10 @@ struct LineReader:
     def readline(self, int64 size = -1) -> str:
         return io._reader_readline(self._h, size)
 
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
+
     def close_(self):
         io._reader_close(self._h)
 
@@ -1401,6 +1405,10 @@ struct Writer:
 
     def flush(self):
         io._writer_flush(self._h)
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         io._writer_close(self._h)
@@ -1506,6 +1514,10 @@ struct File:
 
     def flush(self):
         io._file_flush(self._h)
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         io._file_close(self._h)
@@ -1650,6 +1662,10 @@ struct StringIO:
     def flush(self):
         pass
 
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
+
     def close_(self):
         io._sio_close(self._h)
 
@@ -1751,6 +1767,10 @@ struct BytesIO:
 
     def flush(self):
         io._bio_check(self._h)
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         io._bio_close(self._h)
@@ -1876,6 +1896,10 @@ struct TempFile:
     def flush(self):
         io._file_flush(self._h)
 
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
+
     def close_(self):
         io._file_close(self._h)
         if self._delete:
@@ -1988,6 +2012,10 @@ struct SpooledTemporaryFile:
                 f.flush()
             case _:
                 pass
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         match self._file:
@@ -3680,6 +3708,15 @@ def __json_load_lines(LineReader fp, str parse_float) -> JsonValue:
 def __json_load_reader(io.Reader fp, str parse_float) -> JsonValue:
     return json.loads(io.readall(fp), parse_float=parse_float)
 
+# In-memory streams (#2509). Both read from the current position to the end,
+# like CPython: a StringIO decodes its text (an initial BOM is rejected, as for
+# a str), a BytesIO its bytes (UTF-8 with an optional BOM, as for bytes).
+def __json_load_sio(StringIO fp, str parse_float) -> JsonValue:
+    return json.loads(fp.read(), parse_float=parse_float)
+
+def __json_load_bio(BytesIO fp, str parse_float) -> JsonValue:
+    return json.loads(fp.read(), parse_float=parse_float)
+
 def __json_write_file(File fp, str text):
     fp.write(text)
 
@@ -3687,6 +3724,9 @@ def __json_write_temp(TempFile fp, str text):
     fp.write(text)
 
 def __json_write_buffer(Writer fp, str text):
+    fp.write(text)
+
+def __json_write_sio(StringIO fp, str text):
     fp.write(text)
 
 # Enter a container; False means it is already open on the path and the
@@ -12851,14 +12891,10 @@ impl Parser {
             }
             // Type/builtin keywords usable in value position (constructors,
             // conversions, built-in functions): list/dict/array/int64(...)/
-            // range/channel/close/... `close` is reserved (SPEC §16) but is an
-            // ordinary built-in function (design/0005-concurrency.md), so it
-            // reads as a callable name here.
+            // range/channel/... (`close` is no longer reserved, #2525: it lexes
+            // as an ordinary identifier naming the built-in function.)
             TokenKind::Keyword(k)
-                if k.is_type()
-                    || k == Keyword::Range
-                    || k == Keyword::Channel
-                    || k == Keyword::Close =>
+                if k.is_type() || k == Keyword::Range || k == Keyword::Channel =>
             {
                 self.bump();
                 Expr::Name(k.as_str().to_string(), span)

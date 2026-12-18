@@ -883,7 +883,7 @@ fn encoders_unknown_keyword_rejected() {
 fn json_yaml_keyword_and_unknown() {
     // Both writers accept the JsonValue returned by their parser.
     assert_ok(&prog(
-        "    auto jv = json.loads(s=\"42\")\n    auto s = json.dumps(v=jv)\n",
+        "    auto jv = json.loads(s=\"42\")\n    auto s = json.dumps(obj=jv)\n",
     ));
     assert_ok(&prog(
         "    auto jv = yaml.load(s=\"42\")\n    auto y = yaml.dump(v=jv)\n",
@@ -4394,6 +4394,50 @@ fn process_run_unknown_keyword_rejected() {
             messages(body)
         );
     }
+}
+
+#[test]
+fn process_run_duplicate_value_rejected() {
+    // `args` supplied both positionally and by keyword (#2524): a located
+    // ZAP4020 naming the call the user wrote.
+    assert!(
+        messages("    auto r = process.run([\"/bin/echo\"], args=[\"/bin/x\"])\n")
+            .iter()
+            .any(|m| m.contains("'process.run' got multiple values for parameter 'args'"))
+    );
+    assert_code(
+        &prog("    auto r = process.run([\"/bin/echo\"], args=[\"/bin/x\"])\n"),
+        "ZAP4020",
+    );
+}
+
+#[test]
+fn process_run_missing_args_rejected() {
+    // Only keyword options and no command (#2524).
+    assert!(messages("    auto r = process.run(timeout=1.0)\n")
+        .iter()
+        .any(|m| m.contains("missing required argument 'args' to 'process.run'")));
+    assert_code(
+        &prog("    auto r = process.run_shell(input=b\"x\")\n"),
+        "ZAP4020",
+    );
+}
+
+#[test]
+fn process_popen_close_and_close_underscore() {
+    // `close` is an ordinary name (#2525); `close_()` stays an alias, on the
+    // handle and on each stream.
+    assert_ok(&prog(
+        "    auto p = process.Popen([\"/bin/cat\"], stdin=process.PIPE)\n    p.stdin.close()\n    p.stdin.close_()\n    p.close()\n    p.close_()\n",
+    ));
+}
+
+#[test]
+fn process_run_too_many_positional_rejected() {
+    assert!(!sema_errors(&prog(
+        "    auto r = process.run([\"x\"], {}, \"\", 1.0, \"\", True, False, 9)\n"
+    ))
+    .is_empty());
 }
 
 #[test]
@@ -8223,7 +8267,7 @@ fn open_builtin_rejects_bad_arguments() {
 #[test]
 fn json_dump_format_options_are_keyword_only_and_type_checked() {
     for call in [
-        "json.dumps(ensure_ascii=True, v=JsonValue.Null)",
+        "json.dumps(ensure_ascii=True, obj=JsonValue.Null)",
         "json.dumps(JsonValue.Null, sort_keys=True, indent=\"\\t\")",
         "json.dumps(JsonValue.Null, separators=(\",\", \":\"), indent=2)",
         "json.dumps(JsonValue.Null, separators=None, indent=None)",
@@ -8250,7 +8294,7 @@ fn json_dump_format_options_are_keyword_only_and_type_checked() {
 
 #[test]
 fn json_stream_and_prefix_keywords() {
-    assert_ok(&prog("    auto fp = open(\"data.json\")\n    auto dom = json.load(parse_float=\"decimal\", fp=fp)\n    json.dump(fp=fp, sort_keys=True, v=dom)\n    auto (value, end) = json.raw_decode(idx=2, s=\"  1\")\n"));
+    assert_ok(&prog("    auto fp = open(\"data.json\")\n    auto dom = json.load(parse_float=\"decimal\", fp=fp)\n    json.dump(fp=fp, sort_keys=True, obj=dom)\n    auto (value, end) = json.raw_decode(idx=2, s=\"  1\")\n"));
     assert_ok(&prog(
         "    auto (value, end) = json.raw_decode(\"1.23\", parse_float=\"decimal\")\n",
     ));
@@ -8273,12 +8317,163 @@ fn json_stream_and_prefix_keywords() {
 }
 
 #[test]
+fn json_load_dump_accept_in_memory_streams() {
+    // #2509: json.load reads io.StringIO (text) and io.BytesIO (bytes);
+    // json.dump writes to io.StringIO. Positional and keyword forms bind alike.
+    for stream in ["io.StringIO(\"[1]\")", "io.BytesIO(b\"[1]\")"] {
+        for call in [
+            format!("json.load({stream})"),
+            format!("json.load(fp={stream})"),
+            format!("json.load({stream}, parse_float=\"decimal\")"),
+            format!("json.load(parse_float=\"float\", fp={stream})"),
+        ] {
+            assert_ok(&prog(&format!("    auto dom = {call}\n")));
+        }
+    }
+    // parse_float stays keyword-only with a buffer, as with every stream.
+    for stream in ["io.StringIO(\"1\")", "io.BytesIO(b\"1\")"] {
+        assert_code(
+            &prog(&format!("    json.load({stream}, \"decimal\")\n")),
+            "ZAP4025",
+        );
+    }
+    // A named variable (the usual shape), and the value type is JsonValue.
+    assert_ok(&prog(
+        "    auto buf = io.StringIO(\"{\\\"a\\\": 1}\")\n    JsonValue dom = json.load(buf)\n",
+    ));
+    assert_ok(&prog(
+        "    auto raw = io.BytesIO(b\"\\xef\\xbb\\xbf[1]\")\n    JsonValue dom = json.load(fp=raw)\n",
+    ));
+    // dump to a StringIO with every formatting keyword, in any order.
+    for call in [
+        "json.dump(JsonValue.Null, buf)",
+        "json.dump(JsonValue.Null, fp=buf)",
+        "json.dump(fp=buf, obj=JsonValue.Null)",
+        "json.dump({\"b\": [1, 2], \"a\": None}, buf, indent=2, sort_keys=True)",
+        "json.dump([1, 2], buf, separators=(\",\", \":\"), ensure_ascii=True)",
+        "json.dump(obj=(1, \"x\"), fp=buf, indent=\"\\t\")",
+        "json.dump(json.load(io.StringIO(\"[1]\")), buf)",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto buf = io.StringIO()\n    {call}\n"
+        )));
+    }
+    // The existing streams still type-check next to the new ones.
+    assert_ok(&prog(
+        "    auto dom = json.load(io.reader(0))\n    json.dump(dom, io.writer(1))\n",
+    ));
+}
+
+#[test]
+fn json_dump_rejects_bytesio_and_other_non_streams() {
+    // #2509: dump writes str; CPython raises TypeError from BytesIO.write, Zap
+    // rejects it at compile time with a hint toward json.dumps(obj).encode().
+    for call in [
+        "json.dump(JsonValue.Null, io.BytesIO())",
+        "json.dump(JsonValue.Null, fp=io.BytesIO())",
+        "json.dump(fp=io.BytesIO(b\"x\"), obj=[1], indent=2)",
+    ] {
+        let errs = sema_errors(&prog(&format!("    {call}\n")));
+        assert!(
+            errs.iter().any(|(code, msg)| code == "ZAP4024"
+                && msg.contains("BytesIO")
+                && msg.contains("text stream")
+                && msg.contains("json.dumps(obj).encode()")),
+            "expected the BytesIO dump diagnostic for `{call}`, got: {errs:?}"
+        );
+    }
+    // A BytesIO held in a variable is rejected the same way.
+    assert_code(
+        &prog("    auto raw = io.BytesIO()\n    json.dump([1], raw)\n"),
+        "ZAP4024",
+    );
+    // Writing the encoded text to a BytesIO is the supported spelling.
+    assert_ok(&prog(
+        "    auto raw = io.BytesIO()\n    raw.write(json.dumps([1]).encode())\n",
+    ));
+    // The general stream list now names StringIO; BytesIO stays load-only.
+    let errs = sema_errors(&prog("    json.dump([1], fp=1)\n"));
+    assert!(
+        errs.iter().any(|(code, msg)| code == "ZAP4024"
+            && msg.contains("StringIO")
+            && !msg.contains("BytesIO")),
+        "expected the dump stream list to name StringIO only, got: {errs:?}"
+    );
+    let errs = sema_errors(&prog("    json.load(fp=1)\n"));
+    assert!(
+        errs.iter().any(|(code, msg)| code == "ZAP4024"
+            && msg.contains("StringIO")
+            && msg.contains("BytesIO")),
+        "expected the load stream list to name both buffers, got: {errs:?}"
+    );
+    // Raw text / bytes are still not streams: use json.loads for those.
+    assert_code(&prog("    json.load(\"[1]\")\n"), "ZAP4024");
+    assert_code(&prog("    json.load(b\"[1]\")\n"), "ZAP4024");
+    // Unknown keywords and a bad parse_float type still fail with a buffer.
+    assert_code(
+        &prog("    json.load(io.StringIO(\"1\"), object_hook=1)\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    json.load(io.BytesIO(b\"1\"), parse_float=1)\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto buf = io.StringIO()\n    json.dump([1], buf, cls=1)\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto buf = io.StringIO()\n    json.dump(b\"x\", buf)\n"),
+        "ZAP4024",
+    );
+    // Arity: a stream is required.
+    assert_code(&prog("    json.dump([1])\n"), "ZAP4025");
+}
+
+#[test]
+fn json_dump_and_dumps_name_the_value_obj() {
+    // #2520: CPython's json.dump(obj, fp, ...) / json.dumps(obj, ...).
+    for call in [
+        "str t = json.dumps(obj=[1, 2])",
+        "str t = json.dumps([1, 2])",
+        "str t = json.dumps(indent=2, obj={\"a\": 1})",
+        "str t = json.dumps(sort_keys=True, ensure_ascii=True, obj=JsonValue.Null)",
+        "json.dump(obj=[1], fp=io.StringIO())",
+        "json.dump(fp=io.StringIO(), obj=[1], indent=2)",
+        "json.dump([1], fp=io.StringIO())",
+        "json.dump([1], io.StringIO(), sort_keys=True)",
+    ] {
+        assert_ok(&prog(&format!("    {call}\n")));
+    }
+    // The pre-#2520 spelling `v=` is gone, as `obj` is the only name.
+    for call in [
+        "str t = json.dumps(v=[1, 2])",
+        "json.dump(v=[1], fp=io.StringIO())",
+    ] {
+        let errs = sema_errors(&prog(&format!("    {call}\n")));
+        assert!(
+            errs.iter()
+                .any(|(code, msg)| code == "ZAP4023" && msg.contains("no parameter named 'v'")),
+            "expected `v=` to be rejected for `{call}`, got: {errs:?}"
+        );
+    }
+    // obj given twice.
+    assert_code(&prog("    str t = json.dumps([1], obj=[2])\n"), "ZAP4023");
+    assert_code(
+        &prog("    json.dump([1], io.StringIO(), obj=[2])\n"),
+        "ZAP4023",
+    );
+    // obj is required.
+    assert_code(&prog("    json.dump(fp=io.StringIO())\n"), "ZAP4025");
+}
+
+#[test]
 fn json_native_values_use_the_same_keywords_and_reject_unsupported_types() {
     for call in [
-        "json.dumps(v=None)",
-        "json.dumps(v=({\"a\": [1, 2]}, True), indent=0)",
-        "json.dumps(sort_keys=True, v={\"a\": [1, 2]})",
-        "json.dumps(v=[1, 2], ensure_ascii=False)",
+        "json.dumps(obj=None)",
+        "json.dumps(obj=({\"a\": [1, 2]}, True), indent=0)",
+        "json.dumps(sort_keys=True, obj={\"a\": [1, 2]})",
+        "json.dumps(obj=[1, 2], ensure_ascii=False)",
     ] {
         assert_ok(&prog(&format!("    str rendered = {call}\n")));
     }

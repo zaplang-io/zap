@@ -1213,12 +1213,20 @@ fn is_json_dump_callee(callee: &Expr, env: &Env) -> bool {
 }
 
 /// The index of the value argument of `json.dump` / `json.dumps`: the one named
-/// `v`, else the first positional argument.
+/// `obj` (#2520), else the first positional argument.
 fn json_value_arg(args: &[Arg]) -> Option<usize> {
     args.iter()
-        .position(|a| a.name.as_deref() == Some("v"))
+        .position(|a| a.name.as_deref() == Some(json_dump_value_param()))
         .or_else(|| args.iter().position(|a| a.name.is_none()))
         .filter(|&i| args[i].name.is_some() || i == 0)
+}
+
+/// The keyword that names the value of `json.dump` / `json.dumps`: the first
+/// parameter of their `seam_sigs` rows, CPython's `obj` (#2520).
+fn json_dump_value_param() -> &'static str {
+    zapc_syntax::seam_sigs::seam_method_params("json", "dumps")
+        .and_then(|params| params.first().copied())
+        .unwrap_or("obj")
 }
 
 /// Wrap encoded JSON text for the formatter (`__JsonText(text)`).
@@ -6208,7 +6216,12 @@ impl Mono<'_> {
             if let Some((i, _)) = nargs
                 .iter()
                 .enumerate()
-                .find(|(i, a)| a.name.as_deref() == Some("v") || (*i == 0 && a.name.is_none()))
+                // The value is the first declared seam parameter (`obj`,
+                // #2520), positional or by keyword.
+                .find(|(i, a)| {
+                    a.name.as_deref() == Some(json_dump_value_param())
+                        || (*i == 0 && a.name.is_none())
+                })
             {
                 let at = nargs[i].span;
                 let value = &mut nargs[i].value;

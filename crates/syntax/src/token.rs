@@ -177,7 +177,8 @@ pub enum Keyword {
     // NOTE (continued): `spawn` (statement-leading `spawn <call>`), `select`,
     // `scope`, `unsafe`, `python` (the `import python "mod"` interop slot) are
     // soft keywords too — see the note above; none has a `Keyword` variant.
-    Close,
+    // `close` is not reserved either (#2525): it is the built-in channel
+    // `close(ch)` function, an ordinary name, so a type can define `close()`.
     // Type/decl keywords
     Struct,
     Interface,
@@ -270,7 +271,6 @@ impl Keyword {
             "channel" => Channel,
             // soft keywords lexed as idents: `spawn`/`unsafe`/`python` (#1412),
             // `select`/`scope` (#1411/#1405).
-            "close" => Close,
             "struct" => Struct,
             "interface" => Interface,
             "enum" => Enum,
@@ -393,7 +393,6 @@ impl Keyword {
             Lambda => "lambda",
             Import => "import",
             Channel => "channel",
-            Close => "close",
             Struct => "struct",
             Interface => "interface",
             Enum => "enum",

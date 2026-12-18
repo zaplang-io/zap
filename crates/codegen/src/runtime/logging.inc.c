@@ -1333,6 +1333,7 @@ static const char *zap_log_builtin_exception_name(int64_t type) {
         [ZAP_EXC_BROKEN_THREAD_POOL] = "BrokenThreadPool",
         [ZAP_EXC_ARGUMENT_ERROR] = "ArgumentError",
         [ZAP_EXC_JSON_DECODE_ERROR] = "JSONDecodeError",
+        [ZAP_EXC_UNICODE_ENCODE_ERROR] = "UnicodeEncodeError",
         /* #2053: the process (subprocess) failure types. */
         [ZAP_EXC_SUBPROCESS_ERROR] = "SubprocessError",
         [ZAP_EXC_CALLED_PROCESS_ERROR] = "CalledProcessError",

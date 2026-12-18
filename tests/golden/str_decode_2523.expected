@@ -1,0 +1,64 @@
+utf-8 alias 'utf-8' 'héllo €'
+utf-8 alias 'UTF-8' 'héllo €'
+utf-8 alias 'utf8' 'héllo €'
+utf-8 alias 'utf_8' 'héllo €'
+utf-8 alias 'U8' 'héllo €'
+utf-8 alias 'utf' 'héllo €'
+utf-8 alias ' Utf-8 ' 'héllo €'
+utf-8 alias 'cp65001' 'héllo €'
+ascii alias 'ascii' 'ok'
+ascii alias 'US-ASCII' 'ok'
+ascii alias 'us' 'ok'
+ascii alias '646' 'ok'
+ascii alias 'ANSI_X3.4-1968' 'ok'
+latin-1 alias 'latin-1' 'éÿ'
+latin-1 alias 'latin1' 'éÿ'
+latin-1 alias 'LATIN_1' 'éÿ'
+latin-1 alias 'iso-8859-1' 'éÿ'
+latin-1 alias 'ISO8859-1' 'éÿ'
+latin-1 alias 'l1' 'éÿ'
+latin-1 alias 'latin' 'éÿ'
+latin-1 alias 'cp819' 'éÿ'
+latin-1 alias '8859' 'éÿ'
+unknown 'utf-9' LookupError: unknown encoding: utf-9
+unknown '' LookupError: unknown encoding: 
+unknown 'klingon' LookupError: unknown encoding: klingon
+unknown 'cp1252x' LookupError: unknown encoding: cp1252x
+invalid start UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 1: invalid start byte
+lone continuation UnicodeDecodeError: 'utf-8' codec can't decode byte 0x80 in position 0: invalid start byte
+overlong lead UnicodeDecodeError: 'utf-8' codec can't decode byte 0xc0 in position 0: invalid start byte
+bad continuation UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe2 in position 0: invalid continuation byte
+partial then bad UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 0-1: invalid continuation byte
+truncated UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 1-2: unexpected end of data
+truncated lead UnicodeDecodeError: 'utf-8' codec can't decode byte 0xf0 in position 0: unexpected end of data
+surrogate UnicodeDecodeError: 'utf-8' codec can't decode byte 0xed in position 0: invalid continuation byte
+above max UnicodeDecodeError: 'utf-8' codec can't decode byte 0xf4 in position 0: invalid continuation byte
+overlong 3 UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe0 in position 0: invalid continuation byte
+after multibyte UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 2: invalid start byte
+max ok len=1 ord=1114111
+empty ''
+utf-8 replace 'a��b���c�'
+utf-8 ignore 'abc'
+utf-8 backslashreplace 'a\\xff\\xe2\\x82b\\xed\\xa0\\x80c\\xf0\\x9f\\x98'
+valid bogus handler 'héllo €'
+invalid bogus handler LookupError: unknown error handler name 'bogus'
+valid xmlcharrefreplace 'héllo €'
+invalid xmlcharrefreplace TypeError: don't know how to handle UnicodeDecodeError in error callback
+surrogatepass strict UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+ascii strict UnicodeDecodeError: 'ascii' codec can't decode byte 0xc8 in position 1: ordinal not in range(128)
+ascii replace 'h��i�'
+ascii ignore 'hi'
+ascii backslashreplace 'h\\xc8\\xc9i\\xff'
+ascii bogus LookupError: unknown error handler name 'bogus'
+ascii first byte UnicodeDecodeError: 'ascii' codec can't decode byte 0x80 in position 0: ordinal not in range(128)
+latin-1 ord 0
+latin-1 ord 127
+latin-1 ord 128
+latin-1 ord 255
+decode error is a ValueError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+unknown encoding is a LookupError
+utf-8 round trip 'plain'
+latin-1 round trip 'plain'
+ascii round trip 'plain'
+latin-1 round trip 'ÿé'
+surrogateescape UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte

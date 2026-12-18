@@ -596,6 +596,7 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "concurrent.BrokenThreadPool",
     "argparse.ArgumentError",
     "json.JSONDecodeError",
+    "UnicodeEncodeError",
     "process.SubprocessError",
     "process.CalledProcessError",
     "process.TimeoutExpired",
@@ -638,6 +639,7 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "argparse.ArgumentError"
         | "json.JSONDecodeError"
         | "UnicodeDecodeError"
+        | "UnicodeEncodeError"
         | "UnsupportedOperation" => "ValueError",
         "BrokenBarrierError" | "concurrent.BrokenExecutor" | "process.SubprocessError" => {
             "RuntimeError"
@@ -713,6 +715,8 @@ mod tests {
             false
         };
         assert!(under("UnicodeDecodeError", "ValueError"));
+        assert!(under("UnicodeEncodeError", "ValueError"));
+        assert!(!under("UnicodeEncodeError", "UnicodeDecodeError"));
         assert!(under("argparse.ArgumentError", "ValueError"));
         assert!(!under("ValueError", "argparse.ArgumentError"));
         assert!(under("io.UnsupportedOperation", "ValueError"));

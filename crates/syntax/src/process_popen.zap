@@ -35,8 +35,12 @@ struct @PIPE@:
         pass
 
     # Close the stream (stdin: the child sees end-of-file). Idempotent.
-    def close_(self):
+    def close(self):
         process._popen_close_stream(self._h, self._which)
+
+    # The older spelling of `close()` (#2525).
+    def close_(self):
+        self.close()
 
     # True for a stream that was piped (CPython: the attribute is not None).
     def piped(self) -> bool:
@@ -135,9 +139,13 @@ struct @POPEN@:
         return process._popen_pid(self._h)
 
     # Release every pipe still open to the child (unread output is dropped);
-    # the child is neither waited for nor signalled. (`close` is a keyword.)
-    def close_(self):
+    # the child is neither waited for nor signalled.
+    def close(self):
         process._popen_close(self._h)
+
+    # The older spelling of `close()` (#2525).
+    def close_(self):
+        self.close()
 
     # `with process.Popen(...) as p:` closes the pipes and waits for the child
     # on exit (CPython).
@@ -154,13 +162,13 @@ struct @POPEN@:
     def done(self) -> bool:
         return process._popen_poll(self._h) != 0
 
-    # D-0237 spellings, kept: `p.stdin.write(data)`, `p.stdin.close_()`,
+    # D-0237 spellings, kept: `p.stdin.write(data)`, `p.stdin.close()`,
     # `p.stdout.read1(n)` / `p.stdout.read()` (and the stderr pair).
     def write(self, @T@ data) -> int64:
         return self.stdin.write(data)
 
     def close_stdin(self):
-        self.stdin.close_()
+        self.stdin.close()
 
     def read_stdout_all(self) -> @T@:
         return self.stdout.read()

@@ -111,7 +111,7 @@ default, capture on request).
    objects (`PopenPipe`; `TextPopenPipe` in text mode) with `read(size=-1)`
    (`read(0)` is empty at once; `size > 0` waits for that many bytes or
    characters or end-of-file), `read1` (bytes only), `readline(size=-1)`,
-   `readlines()`, line iteration, `write`, `flush`, `close_()`, `fileno()` and
+   `readlines()`, line iteration, `write`, `flush`, `close()` (alias `close_()`), `fileno()` and
    `piped()`. Using a stream that was not piped, or one that was closed, raises
    `ValueError` (CPython: the attribute is `None` / "I/O operation on closed
    file"). New methods: `communicate(input=None, timeout=None)` (feeds stdin and

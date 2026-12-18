@@ -1330,6 +1330,11 @@ enum {
     ZAP_EXC_BROKEN_THREAD_POOL = 56,
     ZAP_EXC_ARGUMENT_ERROR = 57,
     ZAP_EXC_JSON_DECODE_ERROR = 58,
+    /* #2519: raised by str.encode / bytes(str, encoding) when a character
+     * cannot be encoded under the strict errors policy. A subtype of
+     * `ValueError` (CPython: `UnicodeEncodeError` ⊂ `UnicodeError` ⊂
+     * `ValueError`; Zap flattens `UnicodeError`, as for UnicodeDecodeError). */
+    ZAP_EXC_UNICODE_ENCODE_ERROR = 59,
     /* #2053: the `process` (CPython `subprocess`) failure types.
      * `process.SubprocessError` sits under RuntimeError (CPython: Exception) so
      * an `except RuntimeError` written for the former check_run keeps working;
@@ -1501,6 +1506,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_INVALID_TAG: case ZAP_EXC_STATISTICS_ERROR:
     case ZAP_EXC_UNICODE_DECODE_ERROR: case ZAP_EXC_UNSUPPORTED_OPERATION:
     case ZAP_EXC_ARGUMENT_ERROR: case ZAP_EXC_JSON_DECODE_ERROR:
+    case ZAP_EXC_UNICODE_ENCODE_ERROR:
         return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: case ZAP_EXC_BROKEN_EXECUTOR:
     case ZAP_EXC_SUBPROCESS_ERROR:

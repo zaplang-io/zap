@@ -1225,6 +1225,8 @@ const BUILTINS: &[&str] = &[
     // #1791: `UnsupportedOperation` (⊂ ValueError) — a wrong-direction file op
     // (also spellable `io.UnsupportedOperation`). Nameable in `except`.
     "UnicodeDecodeError",
+    // #2519: `UnicodeEncodeError` (⊂ ValueError) — a strict encode fault.
+    "UnicodeEncodeError",
     "UnsupportedOperation",
     "io.UnsupportedOperation",
     // #2073: the `concurrent.futures` failure types.
@@ -1410,6 +1412,7 @@ fn is_exception_type(name: &str) -> bool {
             // #1796/#1791: text-decode fault + wrong-direction file op, both
             // ⊂ ValueError (`io.UnsupportedOperation` is also spellable).
             | "UnicodeDecodeError"
+            | "UnicodeEncodeError"
             | "UnsupportedOperation"
             | "io.UnsupportedOperation"
             // #2073: the `concurrent.futures` failure types.
@@ -1538,6 +1541,7 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "argparse.ArgumentError"
         | "json.JSONDecodeError"
         | "UnicodeDecodeError"
+        | "UnicodeEncodeError"
         | "UnsupportedOperation"
         | "io.UnsupportedOperation" => "ValueError",
         "BrokenBarrierError" | "concurrent.BrokenExecutor" | "process.SubprocessError" => {
@@ -17189,6 +17193,70 @@ impl Checker {
                     }
                     return Ty::Str;
                 }
+                "bytes" | "bytearray"
+                    if args.len() > 1 || args.iter().any(|a| a.name.is_some()) =>
+                {
+                    // bytes(source, encoding, errors="strict") /
+                    // bytearray(...) (#2519): CPython's encoding form. The
+                    // source must be a str, and errors needs an encoding
+                    // (CPython: "string argument without an encoding").
+                    let what = fname.as_str();
+                    if let Some(b) =
+                        self.bind_builtin_args(what, args, &["source", "encoding", "errors"], span)
+                    {
+                        match b[0] {
+                            Some(src) => {
+                                let st = self.infer(&src.value);
+                                if b[1].is_some() {
+                                    if !matches!(st, Ty::Str | Ty::Unknown) {
+                                        self.error(
+                                            ErrorCode::ZAP4024,
+                                            format!(
+                                                "{what}() with an encoding requires a str source, found {}",
+                                                st.display()
+                                            ),
+                                            expr_span(&src.value),
+                                        );
+                                    }
+                                } else if b[2].is_some() {
+                                    self.error(
+                                        ErrorCode::ZAP4025,
+                                        format!("{what}() errors requires an encoding"),
+                                        span,
+                                    );
+                                } else if !matches!(
+                                    st,
+                                    Ty::Str | Ty::Bytes | Ty::ByteArray | Ty::Unknown | Ty::Py
+                                ) && !(st.is_int() && !matches!(st, Ty::Bigint))
+                                    && !matches!(&st, Ty::List(e) if e.is_int() || matches!(**e, Ty::Unknown))
+                                {
+                                    self.error(
+                                        ErrorCode::ZAP4024,
+                                        format!(
+                                            "{what}() expects an int count, a str, bytes/bytearray, or a list of integers, found {}",
+                                            st.display()
+                                        ),
+                                        expr_span(&src.value),
+                                    );
+                                }
+                            }
+                            None => {
+                                self.error(
+                                    ErrorCode::ZAP4025,
+                                    format!("{what}() encoding requires a str source"),
+                                    span,
+                                );
+                            }
+                        }
+                        self.check_bound_str(b[1], &format!("{what}() encoding"));
+                        self.check_bound_str(b[2], &format!("{what}() errors"));
+                    }
+                    return if what == "bytes" {
+                        Ty::Bytes
+                    } else {
+                        Ty::ByteArray
+                    };
+                }
                 "bytes" => {
                     // bytes(): empty; bytes(int n): n zero bytes (#1386, negative
                     // -> ValueError at runtime); bytes(str): UTF-8 encode;
@@ -19272,6 +19340,37 @@ impl Checker {
                 // not bind (`Unknown`) keep the loose `sig.ret`. Keeping those loose
                 // preserves the method-chain operator typing this path drives
                 // `&`/`|`/`~` dispatch off the returned struct from.
+                // #2524: a required parameter left unbound or one bound twice is
+                // reported here, located, instead of by lowering. The binding
+                // runs over the parameters after `self`; a spread call keeps the
+                // loose arity (its arguments are not individually bindable).
+                if args.iter().all(|a| matches!(a.spread, ArgSpread::None)) {
+                    let explicit = FnSig {
+                        params: sig.params.iter().skip(1).cloned().collect(),
+                        ret: sig.ret.clone(),
+                    };
+                    // Bind the keyword spellings the loop above checked
+                    // (`Decimal.quantize(exp=)` names the `exemplar` parameter).
+                    let renamed: Vec<Arg> = args
+                        .iter()
+                        .filter(|a| a.name.is_some())
+                        .map(|a| {
+                            let mut a = a.clone();
+                            if name == "quantize" && self.is_decimal(&bt) {
+                                if let Some(n) = a.name.as_deref() {
+                                    a.name = Some(
+                                        zapc_syntax::seam_sigs::decimal_quantize_keyword(n)
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            a
+                        })
+                        .collect();
+                    let positional: Vec<&Arg> = args.iter().filter(|a| a.name.is_none()).collect();
+                    let keyword: Vec<&Arg> = renamed.iter().collect();
+                    self.check_call_binding(&explicit, &key, &positional, &keyword, false, *span);
+                }
                 let bound_ret = if matches!(&bt, Ty::Named(_, _)) {
                     self.refine_generic_lambda_tys(
                         &key,
@@ -20043,18 +20142,18 @@ impl Checker {
                 }
                 Ty::Str
             }
+            // str.encode(encoding="utf-8", errors="strict") -> bytes (#2519),
+            // CPython's signature. utf-8 / ascii / latin-1 (with CPython's
+            // aliases); an unknown encoding or handler is a runtime LookupError,
+            // an unencodable character under "strict" a UnicodeEncodeError.
             "encode" => {
-                if !args.is_empty() {
-                    self.error(
-                        ErrorCode::ZAP4025,
-                        "str.encode() takes no arguments".to_string(),
-                        span,
-                    );
-                    for a in args {
-                        self.infer(&a.value);
-                    }
+                if let Some(b) =
+                    self.bind_builtin_args("str.encode", args, &["encoding", "errors"], span)
+                {
+                    self.check_bound_str(b[0], "str.encode() encoding");
+                    self.check_bound_str(b[1], "str.encode() errors");
                 }
-                Ty::List(Box::new(Ty::Int64))
+                Ty::Bytes
             }
             _ => {
                 self.error(
@@ -21753,6 +21852,97 @@ impl Checker {
         ret
     }
 
+    /// Bind the arguments of a built-in call with Python keyword names
+    /// (`str.encode(encoding=, errors=)`, `bytes(source, encoding=, errors=)`,
+    /// #2519): positional arguments fill `params` in order, then keywords by
+    /// name. Returns one slot per parameter, or `None` after reporting an
+    /// unknown or repeated keyword, a positional argument after a keyword, or
+    /// too many arguments. Every argument is inferred either way. The lowering
+    /// twin is `zapc_ir`'s `bind_builtin_args`.
+    fn bind_builtin_args<'x>(
+        &mut self,
+        what: &str,
+        args: &'x [Arg],
+        params: &[&str],
+        span: Span,
+    ) -> Option<Vec<Option<&'x Arg>>> {
+        let mut slots: Vec<Option<&'x Arg>> = vec![None; params.len()];
+        let mut ok = true;
+        let mut seen_keyword = false;
+        let mut next_pos = 0;
+        for a in args {
+            match &a.name {
+                None if seen_keyword => {
+                    self.error(
+                        ErrorCode::ZAP4023,
+                        format!(
+                            "positional argument follows keyword argument in the call to '{what}'"
+                        ),
+                        a.span,
+                    );
+                    ok = false;
+                }
+                None => {
+                    if next_pos < params.len() {
+                        slots[next_pos] = Some(a);
+                    } else if ok {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            format!("{what}() takes at most {} arguments", params.len()),
+                            span,
+                        );
+                        ok = false;
+                    }
+                    next_pos += 1;
+                }
+                Some(name) => {
+                    seen_keyword = true;
+                    match params.iter().position(|p| p == name) {
+                        None => {
+                            self.error(
+                                ErrorCode::ZAP4023,
+                                format!("'{what}' has no parameter named '{name}'"),
+                                a.span,
+                            );
+                            ok = false;
+                        }
+                        Some(i) if slots[i].is_some() => {
+                            self.error(
+                                ErrorCode::ZAP4023,
+                                format!("'{what}' got multiple values for parameter '{name}'"),
+                                a.span,
+                            );
+                            ok = false;
+                        }
+                        Some(i) => slots[i] = Some(a),
+                    }
+                }
+            }
+        }
+        if ok {
+            Some(slots)
+        } else {
+            for a in args {
+                self.infer(&a.value);
+            }
+            None
+        }
+    }
+
+    /// Check that an optional bound argument is a `str` (`what` names it).
+    fn check_bound_str(&mut self, arg: Option<&Arg>, what: &str) {
+        if let Some(a) = arg {
+            let at = self.infer(&a.value);
+            if !assignable(&at, &Ty::Str) && !matches!(at, Ty::Unknown) {
+                self.error(
+                    ErrorCode::ZAP4024,
+                    format!("{what} must be a str, found {}", at.display()),
+                    expr_span(&a.value),
+                );
+            }
+        }
+    }
+
     /// Check that a `str` method got exactly `n` `str` arguments.
     fn check_str_args(&mut self, name: &str, args: &[Arg], n: usize, span: Span) {
         if args.len() != n {
@@ -21953,13 +22143,15 @@ impl Checker {
                 span,
             );
         }
-        if positional.len() + keyword.len() < required {
+        let too_few = positional.len() + keyword.len() < required;
+        if too_few {
             self.error(
                 ErrorCode::ZAP4020,
                 format!("too few arguments to '{fname}' (expected at least {required})"),
                 span,
             );
         }
+        self.check_call_binding(sig, fname, &positional, &keyword, too_few, span);
 
         // Inferred argument types mapped to their declared parameter, for the
         // generic type-parameter consistency pass (#1545). Positional args map by
@@ -22037,6 +22229,65 @@ impl Checker {
         self.refine_generic_lambda_tys(fname, args, &mut positional_tys, &mut keyword_tys);
         self.check_generic_arg_consistency(fname, &positional_tys, &keyword_tys)
             .unwrap_or_else(|| sig.ret.clone())
+    }
+
+    /// Bind a plain call's arguments to parameters the way the call will be
+    /// lowered (#2524): positionals left to right over the fixed parameters,
+    /// keywords by name. A parameter bound twice (positionally and by keyword,
+    /// or by the same keyword twice) and a required parameter left unbound are
+    /// located ZAP4020 errors here, instead of an unlocated lowering error that
+    /// only a full build reached. `too_few` means the arity check already
+    /// reported the call as short, so the per-parameter "missing" errors would
+    /// only repeat it. Unknown keywords and positional-only / keyword-only
+    /// misuse are reported by their own checks.
+    fn check_call_binding(
+        &mut self,
+        sig: &FnSig,
+        fname: &str,
+        positional: &[&Arg],
+        keyword: &[&Arg],
+        too_few: bool,
+        span: Span,
+    ) {
+        let mut bound = vec![false; sig.params.len()];
+        for (i, p) in sig.params.iter().enumerate().take(positional.len()) {
+            if p.variadic || p.kwargs {
+                break; // a variadic absorbs the rest of the positionals
+            }
+            bound[i] = true;
+        }
+        for a in keyword {
+            let Some(name) = a.name.as_deref() else {
+                continue;
+            };
+            let Some(idx) = sig
+                .params
+                .iter()
+                .position(|p| p.name == name && !p.variadic && !p.kwargs && !p.positional_only)
+            else {
+                continue; // unknown / positional-only / collected by `**`
+            };
+            if bound[idx] {
+                self.error(
+                    ErrorCode::ZAP4020,
+                    format!("'{fname}' got multiple values for parameter '{name}'"),
+                    a.span,
+                );
+            }
+            bound[idx] = true;
+        }
+        if too_few {
+            return;
+        }
+        for (i, p) in sig.params.iter().enumerate() {
+            if !bound[i] && !p.has_default && !p.variadic && !p.kwargs {
+                self.error(
+                    ErrorCode::ZAP4020,
+                    format!("missing required argument '{}' to '{fname}'", p.name),
+                    span,
+                );
+            }
+        }
     }
 
     /// Enforce generic type-parameter consistency across a call's arguments

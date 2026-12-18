@@ -458,22 +458,42 @@ impl<'a> FnLower<'a> {
                 });
                 Ok((d, Ty::Ptr))
             }
+            // str.encode(encoding="utf-8", errors="strict") -> bytes (#2519).
+            // The runtime raises LookupError / UnicodeEncodeError, so the call
+            // is a throwing invoke.
             "encode" => {
-                // UTF-8 byte values as a `list[int]` — the reachable byte view
-                // for SigV4 until the full `bytes` type lands.
-                if !args.is_empty() {
-                    return Err(err("str.encode() takes no arguments"));
-                }
-                let d = self.new_value(Ty::List(Elem::I64));
-                self.emit(Inst::Call {
-                    dest: Some(d),
-                    func: "zap_str_encode".to_string(),
-                    args: vec![recv],
-                });
-                Ok((d, Ty::List(Elem::I64)))
+                let bound = bind_builtin_args(args, &["encoding", "errors"]);
+                let d = self.lower_str_encode(recv, bound[0], bound[1])?;
+                Ok((d, Ty::Bytes))
             }
             _ => Err(err(format!("str has no method '{name}'"))),
         }
+    }
+
+    /// `zap_str_encode_to(s, encoding, errors)` with CPython's defaults
+    /// (`"utf-8"`, `"strict"`) for omitted arguments (#2519).
+    pub(super) fn lower_str_encode(
+        &mut self,
+        s: Value,
+        encoding: Option<&ast::Arg>,
+        errors: Option<&ast::Arg>,
+    ) -> Result<Value, LowerError> {
+        let lower_or = |this: &mut Self, a: Option<&ast::Arg>, default: &[u8]| {
+            if let Some(a) = a {
+                return this.expr(&a.value).map(|(v, _)| v);
+            }
+            let v = this.new_value(Ty::Ptr);
+            this.emit(Inst::StrConst {
+                dest: v,
+                bytes: default.to_vec(),
+            });
+            Ok(v)
+        };
+        let enc = lower_or(self, encoding, b"utf-8")?;
+        let errs = lower_or(self, errors, b"strict")?;
+        let d = self.new_value(Ty::Bytes);
+        self.throwing_call(Some(d), "zap_str_encode_to", vec![s, enc, errs]);
+        Ok(d)
     }
 
     /// The interned tuple id for a borrowed `strview` — `(backing: str,
