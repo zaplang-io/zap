@@ -170,6 +170,7 @@ int main(void) {
     rejects("[!!binary aGk=]", 0, "tags");
     rejects("!!set {a, b}", 0, "tags");
     rejects("!!python/object/apply:os.system [id]", 0, "tags");
+    rejects("--- ok\n--- [", 1, NULL);
     depth_limits();
     encoding_and_marks();
     syntax_marks();
