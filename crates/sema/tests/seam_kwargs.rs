@@ -8532,3 +8532,43 @@ fn io_stringio_bytesio_keywords() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn yaml_stream_and_format_keywords_bind_by_name() {
+    assert_ok(&prog(
+        "    auto doc = yaml.load(stream=\"a: 1\")\n\
+         \x20   auto via_old_name = yaml.load(s=b\"a: 1\")\n\
+         \x20   auto via_reader = yaml.safe_load(stream=io.reader(0))\n\
+         \x20   auto docs = yaml.safe_load_all(stream=io.StringIO(\"--- a\\n--- b\\n\"))\n\
+         \x20   auto text = yaml.dump(explicit_end=True, v=doc, width=16)\n\
+         \x20   auto flow = yaml.safe_dump(data={\"a\": 1}, default_flow_style=True)\n\
+         \x20   auto many = yaml.safe_dump_all(explicit_start=True, documents=docs)\n\
+         \x20   yaml.dump_all(stream=io.BytesIO(), documents=docs, indent=4, sort_keys=False)\n\
+         \x20   yaml.dump(doc, io.StringIO(), allow_unicode=True)\n",
+    ));
+}
+
+#[test]
+fn yaml_rejects_invalid_arguments_and_error_fields_are_typed() {
+    for (source, code) in [
+        ("yaml.load()", "ZAP4025"),
+        ("yaml.load(1)", "ZAP4024"),
+        ("yaml.safe_load(Loader=1, stream=\"x\")", "ZAP4023"),
+        ("yaml.load(\"x\", s=\"y\")", "ZAP4023"),
+        (
+            "yaml.dump(v=JsonValue.Null, data=JsonValue.Null)",
+            "ZAP4023",
+        ),
+        ("yaml.dump(JsonValue.Null, None, True)", "ZAP4025"),
+        ("yaml.dump(JsonValue.Null, indent=False)", "ZAP4024"),
+        ("yaml.dump(JsonValue.Null, allow_unicode=1)", "ZAP4024"),
+        ("yaml.dump(JsonValue.Null, stream=1)", "ZAP4024"),
+        ("yaml.dump_all([1])", "ZAP4024"),
+        ("yaml.dump(JsonValue.Null, encoding=\"utf-8\")", "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {source}\n")), code);
+    }
+    assert_ok(&prog(
+        "    try:\n        yaml.load(\"[\")\n    except yaml.YAMLError as e:\n        str p = e.problem\n        str m = e.msg\n        int64 l = e.lineno\n        int64 c = e.colno\n        raise yaml.YAMLError(p)\n",
+    ));
+}
