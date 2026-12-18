@@ -8016,3 +8016,18 @@ fn xml_mutation_constructors_bind_keywords() {
         "ZAP4024",
     );
 }
+
+#[test]
+fn xml_serialization_binds_exported_keywords() {
+    assert_ok(&prog(
+        "    auto node = xml.Comment(text=\"note\")\n    auto data = xml.dumps(method=\"xml\", short_empty_elements=False, e=node, xml_declaration=True)\n    auto raw = xml.tostring(encoding=\"utf-16\", element=node)\n    print(xml.escape(data=data), raw)",
+    ));
+    assert_code(
+        &prog("    xml.dumps(e=xml.element(\"a\"), short_empty=True)"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    xml.tostring(element=xml.element(\"a\"), encoding=42)"),
+        "ZAP4024",
+    );
+}

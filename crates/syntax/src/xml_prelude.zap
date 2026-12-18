@@ -16,6 +16,7 @@ struct XmlElement:
     list[XmlElement] children
     str tail = ""
     bool _resolved_namespace = False
+    str _kind = "element"
 
     def find(self, str name, Optional[dict[str, str]] namespaces = None) -> Optional[XmlElement]:
         for hit in self.iterfind(name, namespaces):
@@ -211,7 +212,7 @@ def __xml_copy_fields(XmlElement source) -> XmlElement:
     list[XmlAttr] attrs = []
     for attr in source.attrs:
         attrs.append(XmlAttr(name=attr.name, value=attr.value, namespace=attr.namespace))
-    return XmlElement(name=source.name, namespace=source.namespace, text=source.text, attrs=attrs, children=[], tail=source.tail, _resolved_namespace=source._resolved_namespace)
+    return XmlElement(name=source.name, namespace=source.namespace, text=source.text, attrs=attrs, children=[], tail=source.tail, _resolved_namespace=source._resolved_namespace, _kind=source._kind)
 
 def __xml_local(str name) -> str:
     auto colon = name.find(":")
@@ -444,7 +445,18 @@ def __xml_put_attr(str name, str value, list[str] out):
     out.append("=")
     out.append(xml._esc_attr(value))
 
-def __xml_put_open(XmlElement node, list[str] out, dict[str, str] inherited) -> (bool, dict[str, str]):
+def __xml_put_open(XmlElement node, list[str] out, dict[str, str] inherited, bool short_empty, bool html) -> (bool, dict[str, str]):
+    if node._kind == "comment":
+        if node.text.contains("--") or node.text.endswith("-"):
+            raise ValueError("invalid XML comment")
+        out.append("<!--" + node.text + "-->")
+        return (False, inherited)
+    if node._kind == "pi":
+        if not xml._valid_name(node.name) or node.name.lower() == "xml" or node.text.contains("?>"):
+            raise ValueError("invalid XML processing instruction")
+        auto target = node.name if node.text == "" else node.name + " " + node.text
+        out.append("<?" + target + "?>")
+        return (False, inherited)
     out.append("<")
     out.append(node.name)
     auto bindings = inherited
@@ -477,23 +489,37 @@ def __xml_put_open(XmlElement node, list[str] out, dict[str, str] inherited) -> 
                     copied = True
                 __xml_put_attr("xmlns:" + prefix, attr.namespace, out)
                 bindings[prefix] = attr.namespace
-    if len(node.children) == 0 and node.text == "":
+    auto tag = node.name.lower()
+    if node.namespace == "" and html and tag in {"area", "base", "basefont", "br", "col", "embed", "frame", "hr", "img", "input", "isindex", "link", "meta", "param", "source", "track", "wbr"}:
+        out.append(">")
+        return (False, bindings)
+    if not html and short_empty and len(node.children) == 0 and node.text == "":
         out.append("/>")
         return (False, bindings)
     out.append(">")
     if node.text != "":
-        out.append(xml._esc_text(node.text))
+        if html and node.namespace == "" and (tag == "script" or tag == "style"):
+            out.append(node.text)
+        else:
+            out.append(xml._esc_text(node.text))
     return (True, bindings)
 
 def __xml_put_tail(XmlElement node, list[str] out):
     if node.tail != "":
         out.append(xml._esc_text(node.tail))
 
-def __xml_dumps(XmlElement e) -> str:
+def __xml_dumps(XmlElement e, bool xml_declaration = False, bool short_empty_elements = True, str method = "xml") -> str:
+    if method == "text":
+        return __xml_all_text(e) + e.tail
+    if method != "xml" and method != "html":
+        raise ValueError("unknown XML serialization method " + method)
+    auto html = method == "html"
     list[str] parts = []
+    if xml_declaration and not html:
+        parts.append("<?xml version='1.0' encoding='utf-8'?>\n")
     list[XmlDumpFrame] frames = []
     dict[str, str] base = {"xml": "http://www.w3.org/XML/1998/namespace"}
-    auto open, bindings = __xml_put_open(e, parts, base)
+    auto open, bindings = __xml_put_open(e, parts, base, short_empty_elements, html)
     if open:
         frames.append(XmlDumpFrame(node=e, bindings=bindings))
     else:
@@ -511,7 +537,7 @@ def __xml_dumps(XmlElement e) -> str:
                 raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
             auto child = frame.node.children[frame.next_child]
             frame.next_child += 1
-            auto more, scope = __xml_put_open(child, parts, frame.bindings)
+            auto more, scope = __xml_put_open(child, parts, frame.bindings, short_empty_elements, html)
             if more:
                 frames.append(XmlDumpFrame(node=child, bindings=scope))
             else:
@@ -558,7 +584,7 @@ struct XmlTextIterator:
             auto frame = self._frames[-1]
             if not frame.entered:
                 frame.entered = True
-                if frame.node.text != "":
+                if frame.node._kind == "element" and frame.node.text != "":
                     return (frame.node.text, True)
             elif frame.next_child == len(frame.node.children):
                 self._frames.pop()
@@ -826,3 +852,126 @@ struct XmlPathIterator:
                 elif __xml_path_matches(child, step):
                     self._work.append(XmlPathWork(child, work.step + 1))
         return (__xml_raw_element(""), False)
+
+def __xml_escape(str data, Optional[dict[str, str]] entities = None) -> str:
+    auto escaped = data.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if entities.is_some():
+        for key, value in entities.unwrap().items():
+            escaped = escaped.replace(key, value)
+    return escaped
+
+def __xml_unescape(str data, Optional[dict[str, str]] entities = None) -> str:
+    auto text = data.replace("&lt;", "<").replace("&gt;", ">")
+    if entities.is_some():
+        for key, value in entities.unwrap().items():
+            text = text.replace(key, value)
+    return text.replace("&amp;", "&")
+
+def __xml_quoteattr(str data, Optional[dict[str, str]] entities = None) -> str:
+    auto text = __xml_escape(data, entities).replace("\n", "&#10;").replace("\t", "&#9;").replace("\r", "&#13;")
+    if not text.contains("\""):
+        return "\"" + text + "\""
+    if not text.contains("'"):
+        return "'" + text + "'"
+    return "\"" + text.replace("\"", "&quot;") + "\""
+
+def __xml_comment(str text = "") -> XmlElement:
+    if text.contains("--") or text.endswith("-"):
+        raise ValueError("invalid XML comment")
+    auto node = __xml_raw_element("")
+    node._kind = "comment"
+    node.text = text
+    return node
+
+def __xml_pi(str target, str text = "") -> XmlElement:
+    if not xml._valid_name(target) or target.lower() == "xml" or text.contains("?>"):
+        raise ValueError("invalid XML processing instruction")
+    auto node = __xml_raw_element(target)
+    node._kind = "pi"
+    node.text = text
+    return node
+
+def __xml_indent(XmlElement tree, str space = "  ", int64 level = 0):
+    if level < 0:
+        raise ValueError("XML indentation level must be nonnegative")
+    list[XmlWalkFrame] frames = [XmlWalkFrame(node=tree)]
+    while len(frames) > 0:
+        auto frame = frames[-1]
+        auto node = frame.node
+        if not frame.entered:
+            frame.entered = True
+            if len(node.children) > 0:
+                auto depth = level + len(frames) - 1
+                auto child_indent = "\n" + space * (depth + 1)
+                if node.text.strip() == "":
+                    node.text = child_indent
+                for i in range(len(node.children)):
+                    auto child = node.children[i]
+                    if child.tail.strip() == "":
+                        child.tail = "\n" + space * depth if i == len(node.children) - 1 else child_indent
+        elif frame.next_child == len(node.children):
+            frames.pop()
+        else:
+            if len(frames) >= 256:
+                raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+            auto child = node.children[frame.next_child]
+            frame.next_child += 1
+            frames.append(XmlWalkFrame(node=child))
+
+def __xml_serialization_encoding(str encoding) -> str:
+    auto name = encoding.lower()
+    if name == "utf8" or name == "utf-8":
+        return "utf-8"
+    if name == "ascii" or name == "us-ascii":
+        return "us-ascii"
+    if name == "latin1" or name == "latin-1" or name == "iso-8859-1":
+        return "iso-8859-1"
+    if name == "utf-16" or name == "utf-16le" or name == "utf-16be":
+        return name
+    raise ValueError("unsupported XML encoding " + encoding)
+
+def __xml_encoded(str text, str encoding) -> bytes:
+    if encoding == "utf-8":
+        return text.encode()
+    list[int64] data = []
+    if encoding.startswith("utf-16"):
+        if encoding == "utf-16":
+            data.append(255)
+            data.append(254)
+        for char_text in text:
+            auto cp = ord(char_text)
+            if cp >= 65536:
+                auto pair = cp - 65536
+                __xml_utf16_word(data, 55296 + (pair >> 10), encoding == "utf-16be")
+                cp = 56320 + (pair & 1023)
+            __xml_utf16_word(data, cp, encoding == "utf-16be")
+    else:
+        auto limit = 127 if encoding == "us-ascii" else 255
+        for char_text in text:
+            auto cp = ord(char_text)
+            if cp <= limit:
+                data.append(cp)
+            else:
+                for digit in "&#" + str(cp) + ";":
+                    data.append(ord(digit))
+    return bytes(data)
+
+def __xml_utf16_word(list[int64] data, int64 word, bool big_endian):
+    auto low = word & 255
+    auto high = word >> 8
+    data.append(high if big_endian else low)
+    data.append(low if big_endian else high)
+
+def __xml_tostring(XmlElement element, str encoding = "us-ascii", str method = "xml", Optional[bool] xml_declaration = None, bool short_empty_elements = True) -> bytes:
+    auto codec = __xml_serialization_encoding(encoding)
+    auto declaration = xml_declaration.unwrap_or(codec != "us-ascii" and codec != "utf-8")
+    auto content = __xml_dumps(element, False, short_empty_elements, method)
+    if declaration and method == "xml":
+        content = "<?xml version='1.0' encoding='" + codec + "'?>\n" + content
+    return __xml_encoded(content, codec)
+
+def __xml_tostringlist(XmlElement element, str encoding = "us-ascii", str method = "xml", Optional[bool] xml_declaration = None, bool short_empty_elements = True) -> list[bytes]:
+    return [__xml_tostring(element, encoding, method, xml_declaration, short_empty_elements)]
+
+def __xml_dump_stdout(XmlElement element):
+    print(__xml_dumps(element))

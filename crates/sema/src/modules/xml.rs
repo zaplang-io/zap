@@ -78,26 +78,6 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Named("XmlElement".to_string(), vec![]))
         }
-        // xml.dumps(e: XmlElement) -> str (deterministic serialization).
-        "dumps" => {
-            if args.len() != 1 {
-                checker.error(
-                    ErrorCode::ZAP4025,
-                    format!("xml.dumps(e) takes 1 argument, found {}", args.len()),
-                    span,
-                );
-            } else {
-                let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Named("XmlElement".to_string(), vec![])) {
-                    checker.error(
-                        ErrorCode::ZAP4024,
-                        format!("xml.dumps() expects an XmlElement, found {}", t.display()),
-                        expr_span(&args[0].value),
-                    );
-                }
-            }
-            Some(Ty::Str)
-        }
         // Internal tokenizer-cursor primitive: xml._lex_new(s) -> bytes (handle).
         "_lex_new" => {
             if args.len() != 2 {

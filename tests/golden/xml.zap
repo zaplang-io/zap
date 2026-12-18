@@ -482,7 +482,49 @@ def xml_mutation():
             return
     raise AssertionError("missing child or attribute did not raise")
 
+def xml_serialization():
+    auto tree = xml.element("root")
+    tree.append(xml.Comment("note"))
+    tree.append(xml.ProcessingInstruction(target="check", text="mode='test'"))
+    tree.append(xml.element("c").set_text("café 🌍"))
+    tree.append(xml.element("empty"))
+    assert xml.dumps(tree) == "<root><!--note--><?check mode='test'?><c>café 🌍</c><empty/></root>"
+    assert xml.dumps(tree, method="text") == "café 🌍"
+    assert xml.dumps(xml.element("br"), method="html") == "<br>"
+    assert xml.dumps(xml.element("root"), short_empty_elements=False) == "<root></root>"
+    assert xml.dumps(xml.element("root"), xml_declaration=True) == "<?xml version='1.0' encoding='utf-8'?>\n<root/>"
+    assert xml.tostring(tree).decode().contains("caf&#233; &#127757;")
+    for encoding in ["utf-8", "utf-16", "utf-16le", "utf-16be", "latin-1", "ascii"]:
+        auto output = xml.tostring(tree, encoding=encoding)
+        assert xml.parse(output).findtext("c").unwrap() == "café 🌍"
+    assert len(xml.tostringlist(tree)) == 1
+    auto pretty = xml.parse("<r><child><leaf/></child><empty/></r>")
+    xml.indent(tree=pretty, space=" ")
+    assert xml.dumps(pretty) == "<r>\n <child>\n  <leaf/>\n </child>\n <empty/>\n</r>"
+    assert xml.escape(data="<a>&>") == "&lt;a&gt;&amp;&gt;"
+    assert xml.unescape("&amp;lt;&lt;&gt;") == "&lt;<>"
+    assert xml.quoteattr("a\"b") == "'a\"b'"
+    assert xml.quoteattr("a'\"b\n") == "\"a'&quot;b&#10;\""
+    for comment in ["a--b", "ends-"]:
+        try:
+            xml.comment(comment)
+        except ValueError:
+            continue
+        raise AssertionError("invalid XML comment accepted")
+    for target in ["xml", "<pi", "a b"]:
+        try:
+            xml.PI(target)
+        except ValueError:
+            continue
+        raise AssertionError("invalid XML PI accepted")
+    try:
+        xml.PI("target", "?>")
+    except ValueError:
+        return
+    raise AssertionError("invalid XML PI data accepted")
+
 def main():
+    xml_serialization()
     xml_mutation()
     xml_paths()
     xml_namespaces()

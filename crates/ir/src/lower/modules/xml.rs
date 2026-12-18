@@ -53,8 +53,6 @@ fn lower(
     }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        // xml.dumps(e) -> str: call the prelude serializer.
-        "dumps" => call_ret(lowerer, "__xml_dumps", a, Ty::Ptr, false),
         // Tokenizer cursor primitives.
         // The lexer cursor handle is an opaque GC pointer sema types as `bytes`;
         // the IR agrees (`Ty::Bytes`) for sema/IR type consistency now that
