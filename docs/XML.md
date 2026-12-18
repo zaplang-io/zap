@@ -82,8 +82,9 @@ attribute records and child list, while `deepcopy` also copies descendants.
 `tostringlist` for a list of fragments, `dump(elem)` for stdout, and
 `write(element, file=...)` to write a path. A literal `encoding="unicode"`
 selects `str` (or `list[str]` for `tostringlist`), and other encodings
-select bytes. Use `dumps` when choosing the Unicode API independently of a
-runtime encoding value. The byte APIs default to US-ASCII with numeric
+select bytes. A computed `"unicode"` value raises `ValueError` that points to
+`dumps`, which selects the Unicode API independently of a runtime encoding
+value. The byte APIs default to US-ASCII with numeric
 references for characters outside the encoding. `write(encoding="unicode")`
 writes UTF-8 to the path.
 

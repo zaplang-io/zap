@@ -682,6 +682,13 @@ def xml_review_output():
     assert xml.dumps(br, method="html") == "<br>some &lt;text&gt;<b>nested</b>"
     dict[str, str] replace = {"\n": "<NL>", "\r": "<CR>", "\t": "<TAB>", "z": "Z"}
     assert xml.quoteattr(entities=replace, data="z\n\r\t") == "\"Z<NL><CR><TAB>\""
+    auto runtime_encoding = "Unicode"
+    bool computed_rejected = False
+    try:
+        xml.tostring(xml.element("a"), encoding=runtime_encoding)
+    except ValueError as error:
+        computed_rejected = str(error).contains("xml.dumps")
+    assert computed_rejected
 
 def xml_review_stream():
     assert xml.parse("<!DOCTYPE r [<!ENTITY\tx 'y'><!ELEMENT\nr EMPTY>]><r/>").name == "r"

@@ -1200,6 +1200,10 @@ def __xml_serialization_encoding(str encoding) -> str:
         return "iso-8859-1"
     if name == "utf-16" or name == "utf-16le" or name == "utf-16be":
         return name
+    if name == "unicode":
+        raise ValueError(
+            "encoding='unicode' must be a string literal to return str; use xml.dumps for text output",
+        )
     raise ValueError("unsupported XML encoding " + encoding)
 
 def __xml_encoded(str text, str encoding) -> bytes:
