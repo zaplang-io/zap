@@ -125,6 +125,79 @@ void *zap_xml_lex_new(void *s) {
     return lx;
 }
 
+/* Consume the external identifier and the optional internal subset without
+ * interpreting any DTD declarations. In particular, entity declarations
+ * never acquire bindings. Quotes, comments and PIs have their own delimiters. */
+static int64_t zap_xml_doctype_end(const char *d, int64_t n, int64_t i) {
+    if (i == n || !zap_xml_is_ws(d[i])) return -1;
+    i = zap_xml_skip_ws(d, n, i);
+    int64_t end = zap_xml_name_end(d, n, i);
+    if (end == i) return -1;
+    i = zap_xml_skip_ws(d, n, end);
+    int literals = 0;
+    if (zap_xml_match(d, n, i, "SYSTEM")) literals = 1;
+    else if (zap_xml_match(d, n, i, "PUBLIC")) literals = 2;
+    if (literals) {
+        i += 6;
+        for (int k = 0; k < literals; k++) {
+            int64_t start = zap_xml_skip_ws(d, n, i);
+            if (start == i || start == n || (d[start] != '"' && d[start] != '\''))
+                return -1;
+            char quote = d[start];
+            i = start + 1;
+            while (i < n && d[i] != quote) i++;
+            if (i == n) return -1;
+            i++;
+        }
+        i = zap_xml_skip_ws(d, n, i);
+    }
+    if (i < n && d[i] == '[') {
+        i++;
+        while (i < n && d[i] != ']') {
+            if (zap_xml_is_ws(d[i])) {
+                i++;
+            } else if (zap_xml_match(d, n, i, "<!--")) {
+                i += 4;
+                while (i < n && !zap_xml_match(d, n, i, "--")) i++;
+                if (!zap_xml_match(d, n, i, "-->")) return -1;
+                i += 3;
+            } else if (zap_xml_match(d, n, i, "<?")) {
+                i += 2;
+                while (i < n && !zap_xml_match(d, n, i, "?>")) i++;
+                if (i == n) return -1;
+                i += 2;
+            } else if (d[i] == '%') {
+                int64_t name = i + 1;
+                i = zap_xml_name_end(d, n, name);
+                if (i == name || i == n || d[i++] != ';') return -1;
+            } else if (zap_xml_match(d, n, i, "<!ENTITY ") ||
+                       zap_xml_match(d, n, i, "<!NOTATION ") ||
+                       zap_xml_match(d, n, i, "<!ELEMENT ") ||
+                       zap_xml_match(d, n, i, "<!ATTLIST ")) {
+                i += 2;
+                char quote = 0;
+                while (i < n && (quote || d[i] != '>')) {
+                    char ch = d[i++];
+                    if (quote) {
+                        if (ch == quote) quote = 0;
+                    } else if (ch == '\'' || ch == '"') {
+                        quote = ch;
+                    } else if (ch == '<' || ch == ']') {
+                        return -1;
+                    }
+                }
+                if (i == n) return -1;
+                i++;
+            } else {
+                return -1;
+            }
+        }
+        if (i == n) return -1;
+        i = zap_xml_skip_ws(d, n, i + 1);
+    }
+    return i < n && d[i] == '>' ? i + 1 : -1;
+}
+
 /* Advance to and classify the next token; returns (and stores) its kind. `d` is
  * re-derived from the traced source on entry and is never cached across a call. */
 int64_t zap_xml_lex_next(void *h) {
@@ -220,10 +293,9 @@ int64_t zap_xml_lex_next(void *h) {
             return lx->kind = ZAP_XTOK_CDATA;
         }
         if (zap_xml_match(d, n, i, "<!DOCTYPE")) {
-            int64_t j = i + 9;
-            while (j < n && d[j] != '>') j++;
-            if (j == n) return zap_xml_bad(lx, i, "unterminated DOCTYPE");
-            lx->pos = j + 1;
+            int64_t end = zap_xml_doctype_end(d, n, i + 9);
+            if (end < 0) return zap_xml_bad(lx, i, "invalid or unterminated DOCTYPE");
+            lx->pos = end;
             return lx->kind = ZAP_XTOK_DOCTYPE;
         }
         int close = zap_xml_match(d, n, i, "</");

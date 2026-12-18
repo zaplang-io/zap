@@ -291,7 +291,20 @@ def strict_xml():
         return
     raise AssertionError("ParseError must be a ValueError")
 
+def xml_doctype():
+    assert xml.parse("<!DOCTYPE r [<!ENTITY e '>]<ignored/>'>]><r/>").name == "r"
+    assert xml.parse("<!DOCTYPE r [<!-- >]<ignored/> --><?test >]?>]><r/>").name == "r"
+    assert xml.parse("<!DOCTYPE r SYSTEM 'file:///does-not-exist'><r/>").name == "r"
+    assert xml.parse("<!DOCTYPE r PUBLIC 'example' 'https://invalid.example/dtd'><r/>").name == "r"
+    rejects_xml("<!DOCTYPE r [<!ENTITY e 'abc'>")
+    rejects_xml("<!DOCTYPE r [<!ENTITY e 'abc'>]><r>&e;</r>")
+    rejects_xml("<!DOCTYPE r [<!ENTITY e SYSTEM 'file:///does-not-exist'>]><r>&e;</r>")
+    rejects_xml("<!DOCTYPE r [<!ENTITY a 'abc'><!ENTITY b '&a;&a;'>]><r>&b;</r>")
+    rejects_xml("<!DOCTYPE r><!DOCTYPE r><r/>")
+    rejects_xml("<r><!DOCTYPE r></r>")
+
 def main():
+    xml_doctype()
     strict_xml()
     print("== case: xml_aws_shapes ==")
     c0_main()
