@@ -46,3 +46,4 @@ parser, encoding and errors passed
 core scalar schema passed
 dump round-trips and limits passed
 multi-document and stream APIs passed
+derived YAML round-trips passed

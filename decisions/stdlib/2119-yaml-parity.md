@@ -1,3 +1,12 @@
+---
+title: YAML syntax, schema and safe APIs
+status: Accepted
+issue: 2119
+pr: 2539
+date: 2026-12-18
+domain: stdlib
+---
+
 # YAML syntax, schema and safe APIs
 
 Accepted for [#2119](https://github.com/zaplang-io/zap/issues/2119).

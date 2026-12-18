@@ -791,6 +791,8 @@ struct JsonFieldOpts {
     /// `Some` on a `DateTime` field with `@json(timestamp=...)`; `None` means the
     /// default form (epoch) applies. Ignored on non-`DateTime` fields.
     timestamp: Option<TsFormat>,
+    /// Use YAML scalar spellings while sharing the flow collection writer.
+    yaml: bool,
 }
 
 /// Parse a struct field's `@json(...)` decorators into [`JsonFieldOpts`]. Sema
@@ -6135,14 +6137,30 @@ fn gen_json_encode_field(
         }
         Some(DeriveFieldKind::Float(w)) => {
             let f = b.coerce(fv, w, Ty::F64);
-            call1(b, "zap_f64_to_str", f)
+            call1(
+                b,
+                if opts.yaml {
+                    "__yaml_float"
+                } else {
+                    "zap_f64_to_str"
+                },
+                f,
+            )
         }
         Some(DeriveFieldKind::Int(w)) => {
             let i = b.coerce(fv, w, Ty::I64);
             call1(b, "zap_i64_to_str", i)
         }
         // A `str` field — escape + quote.
-        Some(DeriveFieldKind::Str) => call1(b, "zap_json_escape", fv),
+        Some(DeriveFieldKind::Str) => call1(
+            b,
+            if opts.yaml {
+                "__yaml_derive_quote"
+            } else {
+                "zap_json_escape"
+            },
+            fv,
+        ),
         // A nested struct field — recurse through its own derived encoder.
         Some(DeriveFieldKind::Nested(fsid)) => {
             let fname = ctx.names[fsid as usize].clone();
@@ -6283,12 +6301,15 @@ fn gen_json_encode_field(
                 func: format!("zap_dict_get_str_{}", velem.val_suffix()),
                 args: vec![fv, k],
             });
-            let kq = b.new_value(Ty::Ptr);
-            b.emit(Inst::Call {
-                dest: Some(kq),
-                func: "zap_json_escape".to_string(),
-                args: vec![k],
-            });
+            let kq = call1(
+                b,
+                if opts.yaml {
+                    "__yaml_derive_key"
+                } else {
+                    "zap_json_escape"
+                },
+                k,
+            );
             let colon = b.strconst(":");
             let kc = gen_concat(b, kq, colon);
             let vstr = gen_json_encode_field(b, v, value_ty, opts, ctx)?;
@@ -6870,13 +6891,8 @@ fn gen_yaml_to_method(
             derive_field_kind(*fty),
             Some(DeriveFieldKind::List(_)) | Some(DeriveFieldKind::Dict(_, _))
         ) {
-            // A `list` / `dict` field (#1532) → `fname: <flow>\n`. YAML 1.2 is a
-            // JSON superset, so the compact JSON array/object the `@derive(Json)`
-            // encoder produces (`[e0,e1]` / `{"k":v}`) is valid YAML flow and
-            // round-trips through `__yaml_loads` (which shares the JSON DOM). This
-            // reuses `gen_json_encode_field`'s element recursion and its element
-            // allowlist. A block sequence/mapping layout is a cosmetic follow-up.
-            //
+            // Share the compact flow writer with @derive(Json), using YAML
+            // spellings for keys, strings and floating-point leaf values.
             // One extra restriction vs `@derive(Json)`: a nested-STRUCT element /
             // value is rejected here. The flow encode of a struct element routes
             // through the element type's `{T}__to_json`, which `@derive(Yaml)`
@@ -6888,7 +6904,10 @@ fn gen_yaml_to_method(
             yaml_collection_elem_ok(*fty)?;
             let label = b.strconst(&format!("{fname}: "));
             acc = gen_concat(&mut b, acc, label);
-            let fopts = field_json_opts(ctx, sid, idx);
+            let fopts = JsonFieldOpts {
+                yaml: true,
+                ..field_json_opts(ctx, sid, idx)
+            };
             let vstr = gen_json_encode_field(&mut b, fv, *fty, &fopts, ctx)?;
             acc = gen_concat(&mut b, acc, vstr);
             let nl = b.strconst("\n");
@@ -6908,7 +6927,7 @@ fn gen_yaml_to_method(
 }
 
 /// Encode one scalar `@derive(Yaml)` field value to its inline YAML text
-/// (reusing the json formatters; JSON scalars are valid YAML). Nested structs
+/// using YAML float and string formatting. Nested structs
 /// are handled by the caller; other field types are rejected.
 fn gen_yaml_encode_scalar(b: &mut FnLower, fv: Value, fty: Ty) -> Result<Value, LowerError> {
     let call1 = |b: &mut FnLower, func: &str, arg: Value| -> Value {
@@ -6927,13 +6946,13 @@ fn gen_yaml_encode_scalar(b: &mut FnLower, fv: Value, fty: Ty) -> Result<Value, 
         }
         Some(DeriveFieldKind::Float(w)) => {
             let f = b.coerce(fv, w, Ty::F64);
-            call1(b, "zap_f64_to_str", f)
+            call1(b, "__yaml_float", f)
         }
         Some(DeriveFieldKind::Int(w)) => {
             let i = b.coerce(fv, w, Ty::I64);
             call1(b, "zap_i64_to_str", i)
         }
-        Some(DeriveFieldKind::Str) => call1(b, "zap_json_escape", fv),
+        Some(DeriveFieldKind::Str) => call1(b, "__yaml_derive_quote", fv),
         Some(DeriveFieldKind::Nested(_))
         | Some(DeriveFieldKind::List(_))
         | Some(DeriveFieldKind::Dict(_, _))
@@ -6950,8 +6969,7 @@ fn gen_yaml_encode_scalar(b: &mut FnLower, fv: Value, fty: Ty) -> Result<Value, 
 
 /// `@derive(Yaml)` decode direction (D-0063, I#149): a `Struct__from_yaml(s:
 /// str) -> Struct` associated function. YAML 1.2 is a JSON superset, so this
-/// parses `s` to the shared `JsonValue` DOM (`__yaml_loads`, which transpiles
-/// the YAML subset to JSON and reuses `__json_loads`), then hands off to the
+/// parses `s` to the shared `JsonValue` DOM with `__yaml_loads`, then hands off to the
 /// same recursive `Struct__from_json_value` decode core as `@derive(Json)`.
 fn gen_yaml_from_method(
     sid: u32,

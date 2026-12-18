@@ -524,6 +524,30 @@ def case_yaml_streams():
     assert caught
     print("multi-document and stream APIs passed")
 
+@derive(Yaml)
+struct YamlSpecialValues:
+    float64 reading
+    Optional[float64] other
+    str label
+    list[str] names
+    dict[str, float64] keyed
+
+def case_yaml_derived_scalars():
+    str unusual = "left" + str(chr(133)) + str(chr(0)) + str(chr(65534)) + "😀"
+    auto src = YamlSpecialValues(
+        math.inf,
+        Optional.Some(-math.inf),
+        unusual,
+        [unusual],
+        {unusual: math.nan},
+    )
+    auto decoded = YamlSpecialValues.from_yaml(src.to_yaml())
+    assert decoded.reading == math.inf
+    assert decoded.other.unwrap() == -math.inf
+    assert decoded.label == unusual and decoded.names[0] == unusual
+    assert math.isnan(decoded.keyed[unusual])
+    print("derived YAML round-trips passed")
+
 def main():
     print("== case: yaml_derive_optional ==")
     c0_main()
@@ -540,3 +564,4 @@ def main():
     case_yaml_schema()
     case_yaml_dump()
     case_yaml_streams()
+    case_yaml_derived_scalars()

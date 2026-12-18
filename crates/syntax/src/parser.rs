@@ -4052,6 +4052,13 @@ def __yaml_float(float64 f) -> str:
         exponent = \"+\" + exponent
     return mantissa + \"e\" + exponent
 
+def __yaml_derive_quote(str s) -> str:
+    return yaml._quote(s, 1, 0, 0, 0)
+
+def __yaml_derive_key(str s) -> str:
+    str quoted = __yaml_derive_quote(s)
+    return \"? \" + quoted + \" \" if len(quoted) > 1020 else quoted
+
 def __yaml_node(JsonValue v, int64 depth, int64 column, list[str] out, list[int64] path, __YamlFormat fmt):
     int64 pad = depth * fmt.indent
     match v:
