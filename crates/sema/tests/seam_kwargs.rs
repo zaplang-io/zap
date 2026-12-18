@@ -1763,6 +1763,7 @@ fn time_ticker_keyword_and_positional() {
 #[test]
 fn process_run_keyword() {
     assert_ok(&prog("    auto r = process.run(cmd=[\"echo\"])\n"));
+    assert_ok(&prog("    auto r = process.run_shell(cmd=\"echo\")\n"));
 }
 
 #[test]
@@ -4105,91 +4106,217 @@ fn uuid_generators_and_constructors_keywords() {
 }
 
 // ---------------------------------------------------------------------------
-// `process.run` / `check_run` / `run_shell` option keywords (#976, D-0237).
-// `cmd` is positional; `env`/`cwd`/`timeout`/`input`/`capture_output`/
-// `merge_stderr` are keyword-bound, with interior holes filled from the
-// SEAM_METHOD_DEFAULTS rows. `run_shell` takes a `str` command.
+// `process.run` / `check_run` / `run_shell` (#976, D-0237; #2045, #2052). The
+// three are prelude functions reached through the seam callee-rewrite, so their
+// own signatures bind keywords and type-check every argument: `cmd`
+// (`list[str]`, a `str` for `run_shell`) is positional-or-keyword; `env`
+// (`dict[str, str]`), `cwd` (`str`), `timeout` (`Optional[float64]`, an int
+// widens), `input` (`Optional[str]`), `capture_output` / `merge_stderr`
+// (`bool`). They return the prelude `CompletedProcess`.
 // ---------------------------------------------------------------------------
+
+/// Every sema error message for `body`, for asserting on the wording.
+fn messages(body: &str) -> Vec<String> {
+    sema_errors(&prog(body))
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect()
+}
 
 #[test]
 fn process_run_bare_positional_unchanged() {
+    assert_ok(&prog("    auto r = process.run([\"/bin/echo\", \"hi\"])\n"));
     assert_ok(&prog(
-        "    auto c, o, e = process.run([\"/bin/echo\", \"hi\"])\n",
+        "    process.CompletedProcess r = process.run([\"/bin/echo\"])\n    int64 c = r.returncode\n    str o = r.stdout\n    str e = r.stderr\n    list[str] a = r.args\n",
     ));
 }
 
 #[test]
-fn process_run_timeout_only_fills_interior_holes() {
-    // `env`/`cwd` sit before `timeout`; the binder must default them (no hole
-    // error) when only `timeout` is supplied.
+fn process_run_unpacks_in_field_order() {
     assert_ok(&prog(
-        "    auto c, o, e = process.run([\"/bin/sleep\", \"1\"], timeout=0.5)\n",
+        "    auto a, c, o, e = process.run([\"/bin/echo\"])\n    list[str] args = a\n    int64 code = c\n    str out = o\n    str err = e\n",
+    ));
+    // The former three-element unpacking no longer matches the four fields.
+    assert_code(
+        &prog("    auto c, o, e = process.run([\"/bin/echo\"])\n"),
+        "ZAP5094",
+    );
+}
+
+#[test]
+fn process_run_timeout_only() {
+    assert_ok(&prog(
+        "    auto r = process.run([\"/bin/sleep\", \"1\"], timeout=0.5)\n",
+    ));
+}
+
+#[test]
+fn process_run_int_timeout_widens() {
+    // #2045: `timeout=5` (an int literal) and an int64 variable are accepted.
+    assert_ok(&prog(
+        "    auto r = process.run([\"/bin/true\"], timeout=5)\n",
+    ));
+    assert_ok(&prog(
+        "    int64 t = 3\n    auto r = process.check_run([\"/bin/true\"], timeout=t)\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = process.run_shell(\"true\", timeout=-1)\n",
+    ));
+}
+
+#[test]
+fn process_run_none_and_optional_timeout_and_input() {
+    assert_ok(&prog(
+        "    auto r = process.run([\"/bin/true\"], timeout=None, input=None)\n",
+    ));
+    assert_ok(&prog(
+        "    Optional[float64] t = None\n    Optional[str] i = None\n    auto r = process.run([\"/bin/true\"], timeout=t, input=i)\n",
     ));
 }
 
 #[test]
 fn process_run_input_keyword() {
     assert_ok(&prog(
-        "    auto c, o, e = process.run([\"/bin/cat\"], input=\"hello\")\n",
+        "    auto r = process.run([\"/bin/cat\"], input=\"hello\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = process.run([\"/bin/cat\"], input=\"\")\n",
     ));
 }
 
 #[test]
 fn process_run_env_keyword() {
     assert_ok(&prog(
-        "    auto m = {\"K\": \"V\"}\n    auto c, o, e = process.run([\"/bin/env\"], env=m)\n",
+        "    auto m = {\"K\": \"V\"}\n    auto r = process.run([\"/bin/env\"], env=m)\n",
     ));
+    assert_ok(&prog("    auto r = process.run([\"/bin/env\"], env={})\n"));
 }
 
 #[test]
 fn process_run_cwd_keyword() {
     assert_ok(&prog(
-        "    auto c, o, e = process.run([\"/bin/pwd\"], cwd=\"/tmp\")\n",
+        "    auto r = process.run([\"/bin/pwd\"], cwd=\"/tmp\")\n",
     ));
 }
 
 #[test]
 fn process_run_capture_and_merge_keywords() {
     assert_ok(&prog(
-        "    auto c, o, e = process.run([\"/bin/echo\", \"x\"], capture_output=True, merge_stderr=True)\n",
+        "    auto r = process.run([\"/bin/echo\", \"x\"], capture_output=True, merge_stderr=True)\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = process.run([\"/bin/echo\", \"x\"], capture_output=False, merge_stderr=True)\n",
     ));
 }
 
 #[test]
 fn process_run_all_options_reordered() {
     assert_ok(&prog(
-        "    auto m = {\"K\": \"V\"}\n    auto c, o, e = process.run(merge_stderr=False, cmd=[\"/bin/env\"], env=m, cwd=\"/tmp\", timeout=1.0, input=\"\", capture_output=True)\n",
+        "    auto m = {\"K\": \"V\"}\n    auto r = process.run(merge_stderr=False, cmd=[\"/bin/env\"], env=m, cwd=\"/tmp\", timeout=1.0, input=\"\", capture_output=True)\n",
+    ));
+}
+
+#[test]
+fn process_run_all_options_positional() {
+    assert_ok(&prog(
+        "    auto r = process.run([\"/bin/env\"], {\"K\": \"V\"}, \"/\", 1.0, \"in\", True, False)\n",
     ));
 }
 
 #[test]
 fn process_run_unknown_keyword_rejected() {
     assert_code(
-        &prog("    auto c, o, e = process.run([\"/bin/echo\"], bogus=1)\n"),
+        &prog("    auto r = process.run([\"/bin/echo\"], bogus=1)\n"),
         "ZAP4023",
+    );
+    // The diagnostic names the call the user wrote, not the prelude function.
+    assert!(
+        messages("    auto r = process.run([\"/bin/echo\"], bogus=1)\n")
+            .iter()
+            .any(|m| m.contains("'process.run' has no parameter named 'bogus'")),
     );
 }
 
 #[test]
-fn process_run_duplicate_value_rejected() {
-    // `cmd` supplied both positionally and by keyword → multiple values.
+fn process_run_too_many_positional_rejected() {
+    assert!(!sema_errors(&prog(
+        "    auto r = process.run([\"x\"], {}, \"\", 1.0, \"\", True, False, 9)\n"
+    ))
+    .is_empty());
+}
+
+#[test]
+fn process_run_wrong_cmd_types_rejected() {
+    // #2045: a `str` command for run / check_run, a list for run_shell, an int.
+    assert_code(&prog("    auto r = process.run(\"ls -l\")\n"), "ZAP4021");
+    assert_code(&prog("    auto r = process.check_run(\"ls\")\n"), "ZAP4021");
+    assert_code(&prog("    auto r = process.run(42)\n"), "ZAP4021");
     assert_code(
-        &prog("    auto c, o, e = process.run([\"/bin/echo\"], cmd=[\"/bin/x\"])\n"),
-        "ZAP4023",
+        &prog("    auto r = process.run_shell([\"ls\"])\n"),
+        "ZAP4021",
+    );
+    assert_code(&prog("    auto r = process.run(cmd=\"ls\")\n"), "ZAP4022");
+    assert_code(
+        &prog("    list[int64] c = [1]\n    auto r = process.run(c)\n"),
+        "ZAP4021",
+    );
+    assert!(messages("    auto r = process.run(\"ls -l\")\n")
+        .iter()
+        .any(|m| m.contains("argument 1 to 'process.run' has type str, expected list[str]")));
+}
+
+#[test]
+fn process_run_wrong_option_types_rejected() {
+    // #2045: each option is checked, by keyword and by position.
+    for body in [
+        "    auto r = process.run([\"x\"], cwd=7)\n",
+        "    auto r = process.run([\"x\"], capture_output=\"yes\")\n",
+        "    auto r = process.run([\"x\"], merge_stderr=1)\n",
+        "    auto r = process.run([\"x\"], input=5)\n",
+        "    auto r = process.run([\"x\"], input=b\"bytes\")\n",
+        "    auto r = process.run([\"x\"], timeout=\"1\")\n",
+        "    dict[str, int64] m = {\"A\": 1}\n    auto r = process.run([\"x\"], env=m)\n",
+        "    auto r = process.check_run([\"x\"], cwd=7)\n",
+        "    auto r = process.run_shell(\"x\", env=[\"A\"])\n",
+    ] {
+        assert_code(&prog(body), "ZAP4022");
+    }
+    assert_code(&prog("    auto r = process.run([\"x\"], 7)\n"), "ZAP4021");
+    assert_code(
+        &prog("    auto r = process.run([\"x\"], {}, \"/\", \"slow\")\n"),
+        "ZAP4021",
+    );
+}
+
+#[test]
+fn process_run_optional_where_plain_required_rejected() {
+    // #2045: Optional[...] cannot stand in for a plain parameter type.
+    assert_code(
+        &prog("    Optional[str] d = None\n    auto r = process.run([\"x\"], cwd=d)\n"),
+        "ZAP4022",
+    );
+    assert_code(
+        &prog("    Optional[bool] b = None\n    auto r = process.run([\"x\"], capture_output=b)\n"),
+        "ZAP4022",
+    );
+    assert_code(
+        &prog("    Optional[list[str]] c = None\n    auto r = process.run(c)\n"),
+        "ZAP4021",
     );
 }
 
 #[test]
 fn process_check_run_keywords() {
     assert_ok(&prog(
-        "    auto c, o, e = process.check_run([\"/bin/false\"], timeout=1.0)\n",
+        "    auto r = process.check_run([\"/bin/false\"], timeout=1.0)\n",
     ));
 }
 
 #[test]
 fn process_check_run_unknown_keyword_rejected() {
+    // CPython's `check=True` is spelled `check_run` here (D-0237).
     assert_code(
-        &prog("    auto c, o, e = process.check_run([\"/bin/echo\"], check=True)\n"),
+        &prog("    auto r = process.check_run([\"/bin/echo\"], check=True)\n"),
         "ZAP4023",
     );
 }
@@ -4197,15 +4324,47 @@ fn process_check_run_unknown_keyword_rejected() {
 #[test]
 fn process_run_shell_str_command_and_options() {
     assert_ok(&prog(
-        "    auto c, o, e = process.run_shell(\"echo hi\", merge_stderr=True)\n",
+        "    auto r = process.run_shell(\"echo hi\", merge_stderr=True)\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = process.run_shell(cmd=\"echo hi\", input=\"x\", timeout=2)\n",
     ));
 }
 
 #[test]
 fn process_run_shell_unknown_keyword_rejected() {
+    // CPython's `shell=True` is spelled `run_shell` here (D-0237).
     assert_code(
-        &prog("    auto c, o, e = process.run_shell(\"echo\", shell=True)\n"),
+        &prog("    auto r = process.run_shell(\"echo\", shell=True)\n"),
         "ZAP4023",
+    );
+}
+
+#[test]
+fn process_completed_process_constructor() {
+    assert_ok(&prog(
+        "    auto r = process.CompletedProcess([\"x\"], 3)\n    r.check_returncode()\n",
+    ));
+    assert_ok(&prog(
+        "    process.CompletedProcess r = process.CompletedProcess(args=[], returncode=0, stdout=\"o\", stderr=\"e\")\n",
+    ));
+    assert_code(
+        &prog("    auto r = process.CompletedProcess([\"x\"], \"3\")\n"),
+        "ZAP4021",
+    );
+}
+
+#[test]
+fn process_run_internal_primitives_are_private() {
+    // The `_run` / `_run_shell` primitives behind the prelude are not callable
+    // from user code (#1971 / #2483 discipline).
+    assert_code(
+        &prog("    auto t = process._run([\"x\"], {}, \"\", 0.0, False, \"\", False, True, False, False)\n"),
+        "ZAP3003",
+    );
+    assert_code(
+        &prog("    auto t = process._run_shell(\"x\", {}, \"\", 0.0, False, \"\", False, True, False, False)\n"),
+        "ZAP3003",
     );
 }
 
@@ -4215,11 +4374,27 @@ fn process_popen_ctor_and_methods_typecheck() {
     // internal `_popen_*` primitives. This exercises the whole streaming surface
     // through sema (ctor sugar + struct methods + keyword options).
     assert_ok(&prog(
-        "    auto p = process.Popen([\"/bin/cat\"])\n    auto n = p.write(\"hi\")\n    p.close_stdin()\n    auto out = p.read_stdout_all()\n    auto rc = p.wait()\n",
+        "    auto p = process.Popen([\"/bin/cat\"], stdin=True, stdout=True)\n    auto n = p.write(\"hi\")\n    p.close_stdin()\n    auto out = p.read_stdout_all()\n    auto rc = p.wait()\n",
     ));
     assert_ok(&prog(
-        "    auto p = process.Popen([\"/bin/cat\"], merge_stderr=True, stderr=False)\n    auto d = p.done()\n    auto code = p.poll()\n    p.terminate()\n    p.kill()\n    auto pid = p.pid()\n",
+        "    auto p = process.Popen([\"/bin/cat\"], merge_stderr=True, stderr=False)\n    auto d = p.done()\n    auto code = p.poll()\n    p.terminate()\n    p.kill()\n    auto pid = p.pid()\n    p.close_()\n",
     ));
+    // #2052: poll() and returncode() are Optional[int64].
+    assert_ok(&prog(
+        "    auto p = process.Popen([\"/bin/true\"])\n    Optional[int64] a = p.poll()\n    Optional[int64] b = p.returncode()\n    int64 w = p.wait()\n",
+    ));
+    assert_code(
+        &prog("    auto p = process.Popen([\"/bin/true\"])\n    int64 a = p.poll()\n"),
+        "ZAP4001",
+    );
+    // #2049: the stream options are bools, all keyword-bindable.
+    assert_ok(&prog(
+        "    auto p = process.Popen(cmd=[\"/bin/true\"], env={}, cwd=\"/\", merge_stderr=False, stdin=False, stdout=False, stderr=False)\n",
+    ));
+    assert_code(
+        &prog("    auto p = process.Popen([\"/bin/true\"], stdout=1)\n"),
+        "ZAP4022",
+    );
 }
 
 // ---------------------------------------------------------------------------

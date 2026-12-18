@@ -1,0 +1,80 @@
+int-timeout
+ok
+0
+kw
+in
+0
+out
+err
+3
+/bin/sh
+check ok
+3
+1
+exit 3
+True
+-15
+143
+-9
+True
+u
+0
+u
+0
+4
+0
+True
+oe
+0
+0
+after-eof
+data
+300000
+timeout
+timeout
+timeout
+check timeout
+shell timeout
+True
+now late
+one two three
+first second
+abc
+0
+0 1 2
+b'hi'
+0
+0
+True
+b''
+0
+16
+broken pipe
+broken pipe again
+-15
+-10
+0
+-3
+-12
+0
+b''
+b''
+0
+b'hi\n'
+b''
+0
+b'e'
+b'oe'
+b''
+0
+True
+0
+stdin closed
+timed out
+1
+True
+True
+True
+wait timed out
+False
+-9

@@ -123,6 +123,12 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
 - **Standard library XML parity** (#2106) — strict XML 1.0 parsing, mixed
   content, namespaces, ElementPath, deterministic serialization, and pull
   parsing. See the [XML decision](decisions/stdlib/2106-xml-parity.md).
+- **`process` runtime correctness** (epic #2058, PR 1: #2045 #2046 #2047
+  #2048 #2049 #2051 #2052) — typed run family returning `CompletedProcess`,
+  `-N` signal status, children with clean descriptors and signals, pipe
+  capture to end-of-file, parked and cancellable child waits, and inherited
+  `Popen` streams by default
+  ([#2058](decisions/stdlib/2058-process-runtime-correctness.md)).
 - **Standard library JSON parity** (#1795) — strict encoding, positioned
   decode errors, formatting, native values, DOM operations, and stream and
   prefix APIs. See the [JSON contract](design/0010-json.md#2-dynamic-dom--jsonvalue).

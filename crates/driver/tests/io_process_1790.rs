@@ -240,8 +240,8 @@ import process
 def main():
     # A shell that sends itself SIGPIPE dies from it only if the disposition
     # it inherited is the default one (an inherited ignore cannot be undone).
-    auto code, out, err = process.run(["/bin/sh", "-c", "kill -PIPE $$; echo survived"])
-    print("process.run survived=" + str("survived" in out))
+    auto r = process.run(["/bin/sh", "-c", "kill -PIPE $$; echo survived"])
+    print("process.run survived=" + str("survived" in r.stdout))
     int64 status = os.system("kill -PIPE $$; echo survived > system.txt")
     print("os.system wrote=" + str("system.txt" in os.listdir(".")))
     int64 pid = os.posix_spawn("/bin/sh", ["sh", "-c", "kill -PIPE $$; echo survived > spawn.txt"], dict[str, str]())

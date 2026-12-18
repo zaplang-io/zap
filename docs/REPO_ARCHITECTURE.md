@@ -295,7 +295,11 @@ scratch buffer.
 `yaml`, `zlib`. (`deque` and `oset` were re-skinned from seam modules into
 built-in generic collection *types* — `deque[T]` / `oset[T]`, alongside
 `list`/`set`/`heap` — in #983/D-0208, so they are no longer module facets;
-`bisect` stays a module.) Its lowering uses typed runtime calls for unkeyed
+`bisect` stays a module.) A module function may instead be a prelude
+function reached through the seam callee-rewrite (`zapc_syntax::seam`): the
+`process` run family (`process.run` → `__process_run`, #2045) is typed by its
+prelude signature and drives positional `_run` / `_run_shell` primitives in the
+facet. Its lowering uses typed runtime calls for unkeyed
 scalar and ordered value-struct lists. Keyed and indexed sequence searches
 emit the probe loop as ZIR so they can call user methods and closures.
 

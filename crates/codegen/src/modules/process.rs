@@ -1,11 +1,11 @@
 //! `process` module — runtime-symbol declarations (ticket #97, D-0056;
 //! subprocess ergonomics #976, D-0237).
 //!
-//! Blocking capture: `zap_process_run` / `zap_process_check_run` /
-//! `zap_process_run_shell` all share the signature
-//! `(argv|cmd: ptr, env: ptr, cwd: ptr, timeout_s: f64, input: ptr,
-//! capture_output: i64, merge_stderr: i64) -> ZapProc*`; three getters unpack
-//! the handle into the `(int64, str, str)` tuple. See `os_fs.inc.c`.
+//! Blocking capture: `zap_process_exec(cmd: ptr, is_shell: i64, env: ptr,
+//! cwd: ptr, timeout_s: f64, has_timeout: i64, input: ptr, has_input: i64,
+//! capture_output: i64, merge_stderr: i64, check: i64) -> ZapProc*` backs the
+//! prelude run family; three getters unpack the handle into the
+//! `(int64, str, str)` tuple. See `os_fs.inc.c`.
 //!
 //! Streaming: `zap_popen_*` over the opaque `ZapPopen` handle (returned as
 //! `bytes`). The reads/writes park on the netpoller (POSIX).
@@ -19,42 +19,20 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let f = cg.ctx.f64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
 
-    // run / check_run / run_shell: (cmd, env, cwd, timeout_s, input,
-    // capture_output, merge_stderr) -> ZapProc*.
+    // _run / _run_shell: (cmd, is_shell, env, cwd, timeout_s, has_timeout,
+    // input, has_input, capture_output, merge_stderr, check) -> ZapProc*.
     cg.declare_rt(
-        "zap_process_run",
+        "zap_process_exec",
         &[
             p.into(),
+            i.into(),
             p.into(),
             p.into(),
             f.into(),
+            i.into(),
             p.into(),
             i.into(),
             i.into(),
-        ],
-        Some(p.into()),
-    );
-    cg.declare_rt(
-        "zap_process_check_run",
-        &[
-            p.into(),
-            p.into(),
-            p.into(),
-            f.into(),
-            p.into(),
-            i.into(),
-            i.into(),
-        ],
-        Some(p.into()),
-    );
-    cg.declare_rt(
-        "zap_process_run_shell",
-        &[
-            p.into(),
-            p.into(),
-            p.into(),
-            f.into(),
-            p.into(),
             i.into(),
             i.into(),
         ],
@@ -80,6 +58,8 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     cg.declare_rt("zap_popen_read_all", &[i.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_popen_poll", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_popen_exited", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_popen_close", &[i.into()], None);
     cg.declare_rt("zap_popen_wait", &[i.into()], Some(i.into()));
     cg.declare_rt("zap_popen_returncode", &[i.into()], Some(i.into()));
     cg.declare_rt("zap_popen_pid", &[i.into()], Some(i.into()));
