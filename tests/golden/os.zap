@@ -229,7 +229,7 @@ def c6_main():
     except ValueError:
         print("process-argv:valueerror")
     try:
-        auto _p = process.run(["zap-executable-unused"], cwd=bad_dir, input="data")
+        auto _p = process.run(["zap-executable-unused"], cwd=bad_dir, input=b"data")
     except ValueError:
         print("process-cwd:valueerror")
     try:
@@ -353,10 +353,10 @@ def c11_main():
     if sys.platform() == "win32":
         child = ["cmd.exe", "/D", "/C", "set", key]
     os.setenv(key, "child-value")
-    auto set_run = process.run(child)
+    auto set_run = process.run(child, capture_output=True, text=True)
     print(set_run.returncode == 0 and "child-value" in set_run.stdout)
     os.unsetenv(key)
-    auto unset_run = process.run(child)
+    auto unset_run = process.run(child, capture_output=True, text=True)
     print(unset_run.returncode != 0 and len(unset_run.stdout) == 0)
 
     try:

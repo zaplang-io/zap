@@ -293,7 +293,10 @@ built-in generic collection *types* — `deque[T]` / `oset[T]`, alongside
 function reached through the seam callee-rewrite (`zapc_syntax::seam`): the
 `process` run family (`process.run` → `__process_run`, #2045) is typed by its
 prelude signature and drives positional `_run` / `_run_shell` primitives in the
-facet. Its lowering uses typed runtime calls for unkeyed
+facet. Its prelude lives in `crates/syntax/src/process_prelude.zap` and
+`process_popen.zap`; `parser::process_prelude_src` instantiates the bytes / text
+and argv / shell variants, and `seam::process_call_variant` routes a call to
+one from its literal `text=` / `shell=` arguments (#2054 #2056). Its lowering uses typed runtime calls for unkeyed
 scalar and ordered value-struct lists. Keyed and indexed sequence searches
 emit the probe loop as ZIR so they can call user methods and closures.
 

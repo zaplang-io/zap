@@ -691,16 +691,17 @@ def c8_main():
     print(c.y)
 
 # === case: process_popen ===
-# Golden fixture: streaming process.Popen (#976, D-0237; #2049 #2052). Streams
-# are piped on request (stdin=/stdout=/stderr=True; inherited otherwise).
+# Golden fixture: streaming process.Popen (#976, D-0237; #2049 #2052 #2056).
+# Streams are piped on request (stdin=/stdout=/stderr=process.PIPE; inherited
+# otherwise).
 # Incremental stdin write + read-to-EOF, a payload larger than a pipe buffer (no
 # deadlock), a separate stderr stream, poll()/wait()/returncode() as
 # Optional[int64], and terminate() (a signal death is -N). POSIX (streaming is
 # not yet available on Windows); outputs are deterministic.
 def c9_main():
     # Echo round-trip: write to stdin, signal EOF, read all of stdout.
-    auto p = process.Popen(["/bin/cat"], stdin=True, stdout=True)
-    auto n = p.write("hello")
+    auto p = process.Popen(["/bin/cat"], stdin=process.PIPE, stdout=process.PIPE)
+    auto n = p.write(b"hello")
     print(n)  # 5
     p.close_stdin()
     auto out = p.read_stdout_all()
@@ -709,13 +710,16 @@ def c9_main():
 
     # 100_000 bytes of stdout — far past one pipe buffer. The netpoller-parked
     # reader drains it without deadlocking the writer.
-    auto big = process.Popen(["/bin/sh", "-c", "yes x | head -c 100000"], stdout=True)
+    auto big = process.Popen(
+        ["/bin/sh", "-c", "yes x | head -c 100000"],
+        stdout=process.PIPE,
+    )
     auto blob = big.read_stdout_all()
     print(len(blob))  # 100000
     print(big.wait())  # 0
 
     # Separate stderr stream (printf -> no trailing newline).
-    auto es = process.Popen(["/bin/sh", "-c", "printf E 1>&2"], stderr=True)
+    auto es = process.Popen(["/bin/sh", "-c", "printf E 1>&2"], stderr=process.PIPE)
     auto errout = es.read_stderr_all()
     print(errout)  # b'E'
     print(es.wait())  # 0
@@ -737,9 +741,14 @@ def c9_main():
 # === case: process_run ===
 # Golden fixture: process.run spawns a subprocess and returns a
 # CompletedProcess (ticket #97, #2052): args, returncode, stdout, stderr — also
-# unpackable in that field order.
+# unpackable in that field order. `capture_output=True` collects the output and
+# `text=True` decodes it (#2054).
 def c10_main():
-    auto r = process.run(["/bin/echo", "hello", "world"])
+    auto r = process.run(
+        ["/bin/echo", "hello", "world"],
+        capture_output=True,
+        text=True,
+    )
     print(r.returncode)
     print(r.stdout)
     print(len(r.args))
@@ -749,37 +758,55 @@ def c10_main():
     print(len(err))
 
 # === case: process_run_options ===
-# Golden fixture: process.run options (#976, D-0237) — env override/augment,
-# cwd, input=, capture toggles, and stderr->stdout merge. POSIX paths (CI is
-# Linux); `printf` (no trailing newline) keeps every captured string single-line.
+# Golden fixture: process.run options (#976, D-0237; #2054 #2055) — a replacing
+# env, cwd, input=, capture toggles, and stderr->stdout merge. POSIX paths (CI
+# is Linux); `printf` (no trailing newline) keeps every captured string
+# single-line. `text=True` makes the output `str`.
 def c11_main():
     # input= feeds stdin; cat echoes it back on stdout.
-    auto a1, c1, o1, e1 = process.run(["/bin/cat"], input="hello")
+    auto a1, c1, o1, e1 = process.run(
+        ["/bin/cat"],
+        input="hello",
+        capture_output=True,
+        text=True,
+    )
     print(c1)  # 0
     print(o1)  # hello
     print(len(e1))  # 0
 
-    # env override/augment: the child sees ZAPX; the shell echoes just that var.
+    # env replaces the environment: the child sees ZAPX; the shell echoes it.
     auto env = {"ZAPX": "forty-two"}
-    auto a2, c2, o2, e2 = process.run_shell("printf %s $ZAPX", env=env)
+    auto a2, c2, o2, e2 = process.run_shell(
+        "printf %s $ZAPX",
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     print(o2)  # forty-two
     print(c2)  # 0
 
     # cwd: run the shell's pwd in "/".
-    auto a3, c3, o3, e3 = process.run_shell("printf %s \"$(pwd)\"", cwd="/")
+    auto a3, c3, o3, e3 = process.run_shell(
+        "printf %s \"$(pwd)\"",
+        cwd="/",
+        capture_output=True,
+        text=True,
+    )
     print(o3)  # /
 
     # merge_stderr folds the child's stderr into stdout (err stays empty).
     auto a4, c4, o4, e4 = process.run_shell(
         "printf out; printf err 1>&2",
         merge_stderr=True,
+        capture_output=True,
+        text=True,
     )
     print(o4)  # outerr
     print(len(e4))  # 0
 
-    # capture_output=False: nothing is captured (both strings empty); /bin/true
-    # produces no output, so nothing leaks to the inherited stdout.
-    auto a5, c5, o5, e5 = process.run(["/bin/true"], capture_output=False)
+    # capture_output=False (the default): nothing is captured (both empty);
+    # /bin/true produces no output, so nothing leaks to the inherited stdout.
+    auto a5, c5, o5, e5 = process.run(["/bin/true"])
     print(c5)  # 0
     print(len(o5))  # 0
     print(len(e5))  # 0

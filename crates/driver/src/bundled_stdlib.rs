@@ -28,6 +28,8 @@ pub fn bundled_source(name: &str) -> Option<&'static str> {
         "tarfile" => Some(include_str!("../stdlib_zap/tarfile.zap")),
         "zipfile" => Some(include_str!("../stdlib_zap/zipfile.zap")),
         "shutil" => Some(include_str!("../stdlib_zap/shutil.zap")),
+        // #2057: POSIX shell quoting for `process.run_shell` (CPython `shlex`).
+        "shlex" => Some(include_str!("../stdlib_zap/shlex.zap")),
         _ => None,
     }
 }
@@ -98,6 +100,18 @@ mod tests {
         assert!(src.contains("def open(str name, str mode"));
         // `close` is a Zap keyword, so the method is `close_` (not `close`).
         assert!(src.contains("def close_(self):"));
+    }
+
+    #[test]
+    fn shlex_is_a_nonempty_bundled_module() {
+        // `shlex` (zaplang-io/zap#2057): CPython's quote / split / join.
+        assert!(is_bundled("shlex"));
+        let src = bundled_source("shlex").expect("shlex source embedded");
+        assert!(src.contains("def quote(str s) -> str:"));
+        assert!(src.contains("def join(list[str] split_command) -> str:"));
+        assert!(src
+            .contains("def split(str s, bool comments = False, bool posix = True) -> list[str]:"));
+        assert!(!is_bundled("subprocess"), "subprocess is spelled `process`");
     }
 
     #[test]

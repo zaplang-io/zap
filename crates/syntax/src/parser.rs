@@ -5492,176 +5492,6 @@ def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int
     return HttpClient(_pool=pool, _max_redirects=max_redirects, _follow=follow, _timeout=timeout, _max_response_bytes=max_response_bytes)
 
 
-# The result of `process.run` / `check_run` / `run_shell` (#2052) — CPython's
-# `subprocess.CompletedProcess`. `args` is the command as given (`[cmd]` for
-# `run_shell`'s single shell string); `returncode` is the exit status, or `-N`
-# when signal N killed the child (POSIX); `stdout` / `stderr` hold the captured
-# output (\"\" when not captured; `stderr` is \"\" when merged into stdout).
-# Build one directly with `process.CompletedProcess(args, returncode, ...)`.
-struct CompletedProcess:
-    list[str] args
-    int64 returncode
-    str stdout
-    str stderr
-
-    # Raise RuntimeError when `returncode` is non-zero (CPython raises
-    # CalledProcessError); return normally otherwise.
-    def check_returncode(self):
-        if self.returncode != 0:
-            raise RuntimeError(\"Command \" + str(self.args) + \" returned non-zero exit status \" + str(self.returncode) + \".\")
-
-
-def __process_completed(list[str] args, int64 returncode, str stdout=\"\", str stderr=\"\") -> CompletedProcess:
-    return CompletedProcess(args=args, returncode=returncode, stdout=stdout, stderr=stderr)
-
-
-# `process.run` (#97, #976, D-0237; typed prelude surface #2045). Spawns `cmd`
-# (argv, no shell), waits and returns a `CompletedProcess`. `env` overrides /
-# augments the inherited environment; `cwd` (non-empty) is the working
-# directory; `timeout` (seconds, int or float; None = wait forever) SIGKILLs the
-# child and raises TimeoutError once it passes — zero or negative has already
-# passed; `input` (None = inherit stdin) is the child's whole stdin, \"\" giving
-# it immediate EOF; `capture_output` collects stdout / stderr (else they go to
-# this program's streams); `merge_stderr` sends stderr wherever stdout goes.
-# The wait parks the calling coroutine, and a cancelled scope kills the child.
-def __process_run(list[str] cmd, dict[str, str] env={}, str cwd=\"\", Optional[float64] timeout=None, Optional[str] input=None, bool capture_output=True, bool merge_stderr=False) -> CompletedProcess:
-    float64 secs = 0.0
-    if timeout.is_some():
-        secs = timeout.unwrap()
-    str data = \"\"
-    if input.is_some():
-        data = input.unwrap()
-    auto code, out, err = process._run(cmd, env, cwd, secs, timeout.is_some(), data, input.is_some(), capture_output, merge_stderr, False)
-    return CompletedProcess(args=cmd, returncode=code, stdout=out, stderr=err)
-
-
-# `process.check_run`: `run` that raises RuntimeError on a non-zero exit
-# (CPython's `run(..., check=True)`); the message carries the command, the
-# status and a tail of the captured error output.
-def __process_check_run(list[str] cmd, dict[str, str] env={}, str cwd=\"\", Optional[float64] timeout=None, Optional[str] input=None, bool capture_output=True, bool merge_stderr=False) -> CompletedProcess:
-    float64 secs = 0.0
-    if timeout.is_some():
-        secs = timeout.unwrap()
-    str data = \"\"
-    if input.is_some():
-        data = input.unwrap()
-    auto code, out, err = process._run(cmd, env, cwd, secs, timeout.is_some(), data, input.is_some(), capture_output, merge_stderr, True)
-    return CompletedProcess(args=cmd, returncode=code, stdout=out, stderr=err)
-
-
-# `process.run_shell`: `run` for one command string through the system shell
-# (`/bin/sh -c`, `cmd.exe /C`) — CPython's `shell=True`, an explicit form here.
-def __process_run_shell(str cmd, dict[str, str] env={}, str cwd=\"\", Optional[float64] timeout=None, Optional[str] input=None, bool capture_output=True, bool merge_stderr=False) -> CompletedProcess:
-    float64 secs = 0.0
-    if timeout.is_some():
-        secs = timeout.unwrap()
-    str data = \"\"
-    if input.is_some():
-        data = input.unwrap()
-    auto code, out, err = process._run_shell(cmd, env, cwd, secs, timeout.is_some(), data, input.is_some(), capture_output, merge_stderr, False)
-    return CompletedProcess(args=[cmd], returncode=code, stdout=out, stderr=err)
-
-
-# The streaming subprocess handle (#976, D-0237; #2049 #2051 #2052).
-# `process.Popen(...)` desugars (D-0202 seam ctor sugar) to the `__process_popen`
-# factory, which spawns the child and returns this struct wrapping the opaque
-# runtime handle `_h` (a stable non-GC `int64` address, the `http.Client` pool
-# pattern). Each std stream is inherited unless `stdin=` / `stdout=` /
-# `stderr=True` pipes it (CPython's default of None). Methods drive the
-# low-level `process._popen_*` primitives (internal, positional-only seam calls,
-# like `http._pool_*`). Pipe reads and writes and `wait()` park the calling
-# coroutine (POSIX); streaming is not yet available on Windows (the primitive
-# raises there — see D-0237).
-struct Popen:
-    process.PopenHandle _h
-
-    # Write every byte of `data` to the child's stdin, parking while the pipe is
-    # full; returns the number of bytes written (== len(data)). Raises
-    # BrokenPipeError once the child stopped reading, OSError when stdin was not
-    # piped or is closed.
-    def write(self, str data) -> int64:
-        return process._popen_write(self._h, data)
-
-    # Close the child's stdin, signalling end-of-input (the child sees EOF).
-    def close_stdin(self):
-        process._popen_close_stdin(self._h)
-
-    # Read up to `n` bytes from the child's stdout, parking until data arrives;
-    # returns b\"\" at end-of-output (or when stdout was not piped).
-    def read_stdout(self, int64 n = 65536) -> bytes:
-        return process._popen_read(self._h, 1, n)
-
-    # Read up to `n` bytes from the child's stderr (b\"\" at EOF, or always b\"\"
-    # when stderr was not piped or was merged into stdout).
-    def read_stderr(self, int64 n = 65536) -> bytes:
-        return process._popen_read(self._h, 2, n)
-
-    # Read the child's stdout to end-of-output and return it whole.
-    def read_stdout_all(self) -> bytes:
-        return process._popen_read_all(self._h, 1)
-
-    # Read the child's stderr to end-of-output and return it whole.
-    def read_stderr_all(self) -> bytes:
-        return process._popen_read_all(self._h, 2)
-
-    # Non-blocking status check: the exit status once the child has exited
-    # (reaping it), else None. A death by signal N is -N.
-    def poll(self) -> Optional[int64]:
-        if process._popen_poll(self._h) != 0:
-            return process._popen_returncode(self._h)
-        return None
-
-    # True once the child has exited (a non-blocking reap under the hood).
-    def done(self) -> bool:
-        return process._popen_poll(self._h) != 0
-
-    # Park until the child exits and return its exit status (-N for a death by
-    # signal N). Output still unread stays readable afterwards. A cancelled
-    # scope raises Cancelled and leaves the child running.
-    def wait(self) -> int64:
-        return process._popen_wait(self._h)
-
-    # The exit status recorded by an earlier poll() / done() / wait(), else
-    # None (CPython's `returncode` attribute; it never reaps by itself).
-    def returncode(self) -> Optional[int64]:
-        if process._popen_exited(self._h) != 0:
-            return process._popen_returncode(self._h)
-        return None
-
-    # The child's process id.
-    def pid(self) -> int64:
-        return process._popen_pid(self._h)
-
-    # Release every pipe still open to the child (unread output is dropped); the
-    # child is neither waited for nor signalled. `close_()` is the older
-    # spelling and remains an alias (#2525).
-    def close(self):
-        self.close_()
-
-    def close_(self):
-        process._popen_close(self._h)
-
-    # Request graceful termination (SIGTERM on POSIX; TerminateProcess on Windows).
-    def terminate(self):
-        process._popen_signal(self._h, 15)
-
-    # Force kill (SIGKILL on POSIX; TerminateProcess on Windows).
-    def kill(self):
-        process._popen_signal(self._h, 9)
-
-
-def __process_popen(list[str] cmd, dict[str, str] env={}, str cwd=\"\", bool merge_stderr=False, bool stdin=False, bool stdout=False, bool stderr=False) -> Popen:
-    auto flags = 0
-    if merge_stderr:
-        flags = flags + 1
-    if stdin:
-        flags = flags + 2
-    if stdout:
-        flags = flags + 4
-    if stderr:
-        flags = flags + 8
-    return Popen(_h=process._popen_spawn(cmd, env, cwd, flags))
-
 # argparse ArgumentParser object (I#997, D-0238) — a real parser VALUE, replacing
 # the process-global singleton (#101, still present as the flat `argparse.*`
 # back-compat shim). Pure Zap over `list`/`dict`/`str`/`int()` — NO runtime C —
@@ -8597,8 +8427,180 @@ pub fn prelude_type_names() -> &'static std::collections::HashSet<String> {
 /// prelude injection makes available.
 pub const STATS_PRELUDE_SRC: &str = include_str!("stats_prelude.zap");
 
+/// The `process` module's pure-Zap surface (epic #2058): `process_prelude.zap`
+/// plus the instantiated templates — the run-family wrappers for each
+/// (bytes | text) x (argv | shell) combination and the bytes `Popen` / text
+/// `TextPopen` handles from `process_popen.zap`. The seam callee rewrite
+/// (`seam::process_call_variant`) picks a variant from literal `text=` /
+/// `shell=` arguments, so every variant declares the full CPython keyword
+/// surface and the result type is static. Computed once.
+pub fn process_prelude_src() -> &'static str {
+    static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SRC.get_or_init(build_process_prelude)
+}
+
+/// One run-family wrapper. `kind` selects the surface (`run` returns the
+/// `CompletedProcess`, `output` its stdout, `call` its return code).
+fn process_wrapper(name: &str, kind: &str, shell: bool, text: bool, check: bool) -> String {
+    let t = if text { "str" } else { "bytes" };
+    let arg = if shell { "str args" } else { "list[str] args" };
+    let (argv, cmd) = if shell {
+        ("__process_noargs()", "args")
+    } else {
+        ("args", "\"\"")
+    };
+    let input_decl = if kind == "call" {
+        String::new()
+    } else {
+        format!("Optional[{t}] input=None, ")
+    };
+    let input_expr = match (kind, text) {
+        ("call", _) => "None",
+        (_, true) => "__process_encode(input, encoding)",
+        _ => "input",
+    };
+    let stdout_decl = if kind == "output" {
+        ""
+    } else {
+        "Optional[int64] stdout=None, "
+    };
+    let stdout_expr = if kind == "output" { "-1" } else { "stdout" };
+    let capture_decl = if kind == "run" {
+        "bool capture_output=False, "
+    } else {
+        ""
+    };
+    let capture_expr = if kind == "run" {
+        "capture_output"
+    } else {
+        "False"
+    };
+    let check_lit = if check { "True" } else { "False" };
+    let text_lit = if text { "True" } else { "False" };
+    let shell_lit = if shell { "True" } else { "False" };
+    let text_decl = if kind == "call" {
+        String::new()
+    } else {
+        format!(
+            ", bool text={text_lit}, Optional[str] encoding=None, Optional[str] errors=None, bool universal_newlines=False"
+        )
+    };
+    let ret_ty = match kind {
+        "run" => format!("CompletedProcess[{t}]"),
+        "output" => t.to_string(),
+        _ => "int64".to_string(),
+    };
+    let ret = match (kind, text) {
+        ("run", true) => "__process_text_result(r, encoding, errors)".to_string(),
+        ("run", false) => "r".to_string(),
+        ("output", true) => "__process_decode(r.stdout, encoding, errors)".to_string(),
+        ("output", false) => "r.stdout".to_string(),
+        _ => "r.returncode".to_string(),
+    };
+    format!(
+        "def {name}({arg}, *, {input_decl}Optional[int64] stdin=None, {stdout_decl}Optional[int64] stderr=None, {capture_decl}Optional[float64] timeout=None, bool check={check_lit}, Optional[dict[str, str]] env=None, str cwd=\"\", Optional[str] executable=None, list[int64] pass_fds=[], bool start_new_session=False, Optional[int64] process_group=None, bool merge_stderr=False, bool shell={shell_lit}{text_decl}) -> {ret_ty}:\n    auto r = __process_exec({argv}, {cmd}, {shell_lit}, {input_expr}, stdin, {stdout_expr}, stderr, {capture_expr}, timeout, check, env, cwd, executable, pass_fds, start_new_session, process_group, merge_stderr)\n    return {ret}\n\n\n"
+    )
+}
+
+/// One `Popen` factory: spawn and wrap the handle in `Popen` / `TextPopen`.
+fn process_popen_factory(name: &str, shell: bool, text: bool) -> String {
+    let ty = if text { "TextPopen" } else { "Popen" };
+    let pipe = if text { "TextPopenPipe" } else { "PopenPipe" };
+    let arg = if shell { "str args" } else { "list[str] args" };
+    let (argv, shown) = if shell {
+        ("[\"/bin/sh\", \"-c\", args]", "[args]")
+    } else {
+        ("args", "args")
+    };
+    let text_lit = if text { "True" } else { "False" };
+    let shell_lit = if shell { "True" } else { "False" };
+    let enc_check = if text {
+        "    if not __process_stream_encoding_ok(enc):\n        raise ValueError(\"process.Popen: text streams support UTF-8 and ASCII; use bytes for encoding '\" + enc + \"'\")\n"
+    } else {
+        ""
+    };
+    format!(
+        "def {name}({arg}, *, Optional[int64] stdin=None, Optional[int64] stdout=None, Optional[int64] stderr=None, Optional[dict[str, str]] env=None, str cwd=\"\", Optional[str] executable=None, list[int64] pass_fds=[], bool start_new_session=False, Optional[int64] process_group=None, bool merge_stderr=False, bool shell={shell_lit}, bool text={text_lit}, Optional[str] encoding=None, Optional[str] errors=None, bool universal_newlines=False) -> {ty}:\n    auto enc = __process_encoding(encoding)\n    auto errs = __process_errors(errors)\n{enc_check}    auto se = __process_spec(stderr)\n    if merge_stderr:\n        if stderr.is_some():\n            raise ValueError(\"merge_stderr and stderr arguments may not both be used.\")\n        se = -2\n    dict[str, str] envd = {{}}\n    if env.is_some():\n        envd = env.unwrap()\n    str exe = \"\"\n    if executable.is_some():\n        exe = executable.unwrap()\n        if len(exe) == 0:\n            raise ValueError(\"executable must not be empty\")\n    int64 sflags = 0\n    if start_new_session:\n        sflags = 1\n    int64 pgid = -1\n    if process_group.is_some():\n        pgid = process_group.unwrap()\n        if pgid < 0:\n            raise ValueError(\"process_group must be a non-negative process group id\")\n    if start_new_session and pgid >= 0:\n        raise ValueError(\"start_new_session and process_group may not both be used.\")\n    list[str] argv = {argv}\n    auto h = process._popen_spawn(argv, envd, env.is_some(), cwd, __process_spec(stdin), __process_spec(stdout), se, exe, pass_fds, sflags, pgid, {text_lit})\n    return {ty}(_h=h, args={shown}, stdin={pipe}(_h=h, _which=0, _errors=errs), stdout={pipe}(_h=h, _which=1, _errors=errs), stderr={pipe}(_h=h, _which=2, _errors=errs), _encoding=enc, _errors=errs)\n\n\n"
+    )
+}
+
+fn build_process_prelude() -> String {
+    let base = include_str!("process_prelude.zap");
+    let popen = include_str!("process_popen.zap");
+    let read1 = "    # At most `size` bytes (65536 when negative) with at most one read from\n    # the pipe (CPython's read1).\n    def read1(self, int64 size = -1) -> bytes:\n        return process._popen_read1(self._h, self._which, size)\n";
+    let bytes_extra = "\n    def read_stdout(self, int64 n = 65536) -> bytes:\n        return self.stdout.read1(n)\n\n    def read_stderr(self, int64 n = 65536) -> bytes:\n        return self.stderr.read1(n)\n";
+    let mut templates = String::new();
+    for text in [false, true] {
+        let inst = popen
+            .replace("@PIPE@", if text { "TextPopenPipe" } else { "PopenPipe" })
+            .replace("@POPEN@", if text { "TextPopen" } else { "Popen" })
+            .replace("@T@", if text { "str" } else { "bytes" })
+            .replace("@EMPTY@", if text { "\"\"" } else { "b\"\"" })
+            .replace("@UNIT@", if text { "characters" } else { "bytes" })
+            .replace("@DECTAIL@", if text { ", self._errors" } else { "" })
+            .replace("@DEC@", if text { "__process_stream_decode" } else { "" })
+            .replace(
+                "@DECALLTAIL@",
+                if text {
+                    ", self._encoding, self._errors"
+                } else {
+                    ""
+                },
+            )
+            .replace("@DECALL@", if text { "__process_decode" } else { "" })
+            .replace("@ENC@", if text { "bytes" } else { "" })
+            .replace("@READ1@", if text { "" } else { read1 })
+            .replace("@POPEN_EXTRA@", if text { "" } else { bytes_extra })
+            .replace(
+                "@TEXTDOC@",
+                if text {
+                    " in text mode (`text=True`): the streams read and write `str`, with universal newlines"
+                } else {
+                    ""
+                },
+            );
+        templates.push_str(&inst);
+    }
+    let mut src = base.replace("@POPEN_TEMPLATE@", &templates);
+    src.push_str("\n\n# An empty argv for the shell variants.\ndef __process_noargs() -> list[str]:\n    list[str] none = []\n    return none\n\n\n");
+    for (stem, kind, check) in [
+        ("run", "run", false),
+        ("check_run", "run", true),
+        ("check_output", "output", true),
+        ("call", "call", false),
+        ("check_call", "call", true),
+    ] {
+        for shell in [false, true] {
+            for text in [false, true] {
+                if kind == "call" && text {
+                    continue;
+                }
+                let name = format!(
+                    "__process_{stem}{}{}",
+                    if shell { "_shell" } else { "" },
+                    if text { "_text" } else { "" }
+                );
+                src.push_str(&process_wrapper(&name, kind, shell, text, check));
+            }
+        }
+    }
+    for shell in [false, true] {
+        for text in [false, true] {
+            let name = format!(
+                "__process_popen{}{}",
+                if shell { "_shell" } else { "" },
+                if text { "_text" } else { "" }
+            );
+            src.push_str(&process_popen_factory(&name, shell, text));
+        }
+    }
+    src
+}
+
 fn prelude_items_with_opts(gzip: bool, stats: bool) -> Vec<crate::ast::Item> {
     let mut source = PRELUDE_SRC.to_string();
+    source.push('\n');
+    source.push_str(process_prelude_src());
     if gzip {
         source.push('\n');
         source.push_str(include_str!("gzip_file.zap"));
@@ -8981,6 +8983,7 @@ fn references_prelude(module: &Module) -> (bool, bool, bool) {
         // the unused struct/factory emit no code.
         "\"process\"",
         "\"Popen\"",
+        "\"TextPopen\"",
         // The `argparse.ArgumentParser(...)` object (#997, D-0238): the parser
         // value types (`ArgumentParser`, `Namespace`, `SubParsers`,
         // `ArgumentGroup`, `MutuallyExclusiveGroup`, the internal `Argument`) and
