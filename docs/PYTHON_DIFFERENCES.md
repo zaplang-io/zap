@@ -1484,7 +1484,7 @@ use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)
 - **`io.StringIO` / `io.BytesIO`** (#1809, decisions/stdlib/1809-stringio-bytesio.md)
   follow CPython 3.13, including positions in characters (StringIO) or bytes
   (BytesIO), every StringIO newline mode, zero fill past the end, and
-  non-extending `truncate`. `close` is spelled `close_` and `closed` is a method.
+  non-extending `truncate`. `closed` is a method; `close()` (also spelled `close_()`, #2525) closes.
   **Not provided:** `BytesIO.getbuffer()` (no `memoryview`), `readinto()`, and a
   `bytearray` initial value (pass `bytes(b)`).
 
@@ -1665,8 +1665,8 @@ values, metadata, same-file / special-file refusal and symlink-safe removal
 - **`open()` returns a `File` object**, not a raw fd (superseding #1388). It has
   `with`, `for line in f`, `read`/`readline`/`readlines`/`write`/`writelines`
   (text, `str`), `seek`/`tell`/`flush`/`close_`/`closed`/`fileno`/`isatty`/
-  `name`/`mode`. The low-level `io.open` still returns an `int64` fd. `close` is a
-  reserved word, so the method is **`close_`**.
+  `name`/`mode`. The low-level `io.open` still returns an `int64` fd. `close()`
+  is Python's spelling; the older `close_()` remains an alias (#2525).
 - **Text vs binary is a method split, not two types.** A `File` has a text
   surface (`read`/`write`, `str`) and a binary surface (`read_bytes`/
   `write_bytes`, `bytes`); `open`'s mode is a runtime string, so one static type
@@ -1781,9 +1781,9 @@ CPython:
   `fs.move` / `fs.rmtree` / `fs.which` / `fs.disk_usage`). CPython puts both
   groups in `shutil`; Zap splits them because `fs` is a native module that cannot
   call a bundled one, and the container logic is pure Zap (decisions/stdlib/2432).
-- **`close_`, not `close`.** `TarFile` / `ZipFile` finish with `tf.close_()`
-  because `close` is a Zap keyword (the stdlib Writer/TempFile convention). The
-  idiomatic form is the `with` block, which needs no explicit call.
+- **`close()`.** `TarFile` / `ZipFile` finish with `tf.close()` (the older
+  `close_()` remains an alias, #2525). The idiomatic form is the `with` block,
+  which needs no explicit call.
 - **In-memory archives.** Archives are built in memory and flushed on `close_`
   (so a very large archive is bounded by memory in v1); reads load the whole
   archive. Streaming is a future refinement.

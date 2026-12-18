@@ -214,9 +214,11 @@ struct TarFile:
     # --- lifecycle ---------------------------------------------------------
 
     # Finish the archive. On write, append the two zero terminator blocks, gzip
-    # when requested, and write the file. Idempotent. Named `close_` (not
-    # `close`) because `close` is a Zap keyword — the stdlib Writer/TempFile
-    # convention (documented in PYTHON_DIFFERENCES).
+    # when requested, and write the file. Idempotent. `close_()` is the older
+    # spelling from when `close` was reserved; it remains an alias (#2525).
+    def close(self):
+        self.close_()
+
     def close_(self):
         if self._closed:
             return
