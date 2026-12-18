@@ -101,6 +101,7 @@ static void quote_round_trip(void) {
 int main(void) {
     parsed("", "null");
     parsed("\xef\xbb\xbf---\r'a': 1\r\nb: 2\r...", "{\"a\":1,\"b\":2}");
+    parsed("--- {a: [web, 'prod', True, ~,], b: {}}\n...", "{\"a\":[\"web\",\"prod\",true,null],\"b\":{}}");
     parsed("-   a: 1\n    b: 2\n- - 3\n  - 4\n- -", "[{\"a\":1,\"b\":2},[3,4],[null]]");
     parsed("don't: it's # comment\nq: 'it''s'\n", "{\"don't\":\"it's\",\"q\":\"it's\"}");
     parsed("x: |+\n  text # data\n\nq: >-\n  one\n  two\nz: 'line\n  break'\n",
