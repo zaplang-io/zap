@@ -231,6 +231,10 @@ struct GzipFile:
             self._send(gzip._codec_write(self._codec, b"", 2))
             self._stream.flush()
 
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
+
     def close_(self):
         if self._closed:
             return
@@ -334,6 +338,10 @@ struct GzipTextFile:
 
     def flush(self):
         self._binary.flush()
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         self._binary.close_()

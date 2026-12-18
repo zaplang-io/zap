@@ -126,6 +126,10 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   capture to end-of-file, parked and cancellable child waits, and inherited
   `Popen` streams by default
   ([#2058](decisions/stdlib/2058-process-runtime-correctness.md)).
+- **Call binding and `close`** (#2524, #2525; found under epic #2058) — sema
+  reports a missing required argument or a duplicate keyword at the call, and
+  `close` is no longer reserved, so types define Python's `close()`
+  ([#2525](decisions/lang/2525-close-is-not-reserved.md)).
 - **Standard library JSON parity** (#1795) — strict encoding, positioned
   decode errors, formatting, native values, DOM operations, and stream and
   prefix APIs. See the [JSON contract](design/0010-json.md#2-dynamic-dom--jsonvalue).

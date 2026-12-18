@@ -19169,6 +19169,37 @@ impl Checker {
                 // not bind (`Unknown`) keep the loose `sig.ret`. Keeping those loose
                 // preserves the method-chain operator typing this path drives
                 // `&`/`|`/`~` dispatch off the returned struct from.
+                // #2524: a required parameter left unbound or one bound twice is
+                // reported here, located, instead of by lowering. The binding
+                // runs over the parameters after `self`; a spread call keeps the
+                // loose arity (its arguments are not individually bindable).
+                if args.iter().all(|a| matches!(a.spread, ArgSpread::None)) {
+                    let explicit = FnSig {
+                        params: sig.params.iter().skip(1).cloned().collect(),
+                        ret: sig.ret.clone(),
+                    };
+                    // Bind the keyword spellings the loop above checked
+                    // (`Decimal.quantize(exp=)` names the `exemplar` parameter).
+                    let renamed: Vec<Arg> = args
+                        .iter()
+                        .filter(|a| a.name.is_some())
+                        .map(|a| {
+                            let mut a = a.clone();
+                            if name == "quantize" && self.is_decimal(&bt) {
+                                if let Some(n) = a.name.as_deref() {
+                                    a.name = Some(
+                                        zapc_syntax::seam_sigs::decimal_quantize_keyword(n)
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            a
+                        })
+                        .collect();
+                    let positional: Vec<&Arg> = args.iter().filter(|a| a.name.is_none()).collect();
+                    let keyword: Vec<&Arg> = renamed.iter().collect();
+                    self.check_call_binding(&explicit, &key, &positional, &keyword, false, *span);
+                }
                 let bound_ret = if matches!(&bt, Ty::Named(_, _)) {
                     self.refine_generic_lambda_tys(
                         &key,
@@ -21941,13 +21972,15 @@ impl Checker {
                 span,
             );
         }
-        if positional.len() + keyword.len() < required {
+        let too_few = positional.len() + keyword.len() < required;
+        if too_few {
             self.error(
                 ErrorCode::ZAP4020,
                 format!("too few arguments to '{fname}' (expected at least {required})"),
                 span,
             );
         }
+        self.check_call_binding(sig, fname, &positional, &keyword, too_few, span);
 
         // Inferred argument types mapped to their declared parameter, for the
         // generic type-parameter consistency pass (#1545). Positional args map by
@@ -22025,6 +22058,65 @@ impl Checker {
         self.refine_generic_lambda_tys(fname, args, &mut positional_tys, &mut keyword_tys);
         self.check_generic_arg_consistency(fname, &positional_tys, &keyword_tys)
             .unwrap_or_else(|| sig.ret.clone())
+    }
+
+    /// Bind a plain call's arguments to parameters the way the call will be
+    /// lowered (#2524): positionals left to right over the fixed parameters,
+    /// keywords by name. A parameter bound twice (positionally and by keyword,
+    /// or by the same keyword twice) and a required parameter left unbound are
+    /// located ZAP4020 errors here, instead of an unlocated lowering error that
+    /// only a full build reached. `too_few` means the arity check already
+    /// reported the call as short, so the per-parameter "missing" errors would
+    /// only repeat it. Unknown keywords and positional-only / keyword-only
+    /// misuse are reported by their own checks.
+    fn check_call_binding(
+        &mut self,
+        sig: &FnSig,
+        fname: &str,
+        positional: &[&Arg],
+        keyword: &[&Arg],
+        too_few: bool,
+        span: Span,
+    ) {
+        let mut bound = vec![false; sig.params.len()];
+        for (i, p) in sig.params.iter().enumerate().take(positional.len()) {
+            if p.variadic || p.kwargs {
+                break; // a variadic absorbs the rest of the positionals
+            }
+            bound[i] = true;
+        }
+        for a in keyword {
+            let Some(name) = a.name.as_deref() else {
+                continue;
+            };
+            let Some(idx) = sig
+                .params
+                .iter()
+                .position(|p| p.name == name && !p.variadic && !p.kwargs && !p.positional_only)
+            else {
+                continue; // unknown / positional-only / collected by `**`
+            };
+            if bound[idx] {
+                self.error(
+                    ErrorCode::ZAP4020,
+                    format!("'{fname}' got multiple values for parameter '{name}'"),
+                    a.span,
+                );
+            }
+            bound[idx] = true;
+        }
+        if too_few {
+            return;
+        }
+        for (i, p) in sig.params.iter().enumerate() {
+            if !bound[i] && !p.has_default && !p.variadic && !p.kwargs {
+                self.error(
+                    ErrorCode::ZAP4020,
+                    format!("missing required argument '{}' to '{fname}'", p.name),
+                    span,
+                );
+            }
+        }
     }
 
     /// Enforce generic type-parameter consistency across a call's arguments

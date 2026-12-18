@@ -596,6 +596,11 @@ target_elem   ::= [ "*" ] target                (* at most one "*" per tuple (se
    is strictly widening — every program that parsed before still parses — so it
    is backward-compatible.
 
+   `close` (#2525) is not reserved at all: it is the built-in channel function
+   `close(ch)`, an ordinary IDENT naming a built-in like `len`, so a type can
+   declare `def close(self)` and a program can use `close` as a name, field or
+   parameter (Python's `file.close()` / `sock.close()` spelling).
+
    The disambiguating marker is a trailing ":" + indented block, except for
    `spawn` and `python` which have no ":" marker (noted below):
      scope  — statement-leading `scope` + optional "(" arg_list ")" + ":"-block.
@@ -938,9 +943,9 @@ member_name   ::= IDENT | KEYWORD ;
                      nominal type-name keywords `set` / `list` / `dict` / `str` /
                      `bytes` / `int64` / … (#1237, so `cv.set(...)` matching Python
                      `contextvars` parses), and reserved statement keywords such as
-                     `close`, so the Python `os.close(fd)` spelling parses even
-                     though `close` is a keyword (#1782). `KEYWORD` is any single
-                     reserved word; the member name is its spelling. *)
+                     `with` or `import` (#1782 added this for `os.close(fd)`,
+                     before `close` stopped being reserved, #2525). `KEYWORD` is
+                     any single reserved word; the member name is its spelling. *)
 call_expr     ::= postfix "(" [ arg_list ] ")" ;
                   (* argparse (#1907) uses ordinary calls and attribute access.
                      ArgumentParser accepts prog, description and usage.

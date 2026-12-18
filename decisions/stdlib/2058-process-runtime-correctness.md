@@ -121,5 +121,6 @@ tuple whose signal-death status could not be told from an exit code.
   differences (Windows temp-file capture, `close_`, `args` as `list[str]`).
 - Missing-required / duplicate-keyword calls to the run family are reported
   by lowering (unlocated) rather than sema — a general sema gap, #2524.
-- `close_()` instead of `close()` until `close` can be a method name (#2525).
+- `close_()` instead of `close()` until `close` can be a method name; #2525
+  then added `Popen.close()`, keeping `close_()` as an alias.
 - The `aws-core` `credential_process` provider migrates in zaplang-io/aws#32.
