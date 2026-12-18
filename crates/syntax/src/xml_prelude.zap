@@ -13,6 +13,7 @@ struct XmlElement:
     str text
     list[XmlAttr] attrs
     list[XmlElement] children
+    str tail = ""
 
     def find(self, str name) -> Optional[XmlElement]:
         for c in self.children:
@@ -44,6 +45,10 @@ struct XmlElement:
 
     def set_text(self, str t) -> XmlElement:
         self.text = t
+        return self
+
+    def set_tail(self, str text) -> XmlElement:
+        self.tail = text
         return self
 
     def set_attr(self, str name, str value) -> XmlElement:
@@ -86,7 +91,16 @@ struct XmlBuildFrame:
     str default_namespace
     set[str] seen
     list[str] text
-    bool opening = True
+
+    def finish_text(self):
+        if len(self.text) == 0:
+            return
+        auto text = xml._join(self.text)
+        if len(self.node.children) == 0:
+            self.node.text = text
+        else:
+            self.node.children[-1].tail = text
+        self.text.clear()
 
     def bind(self, bytes cursor):
         bool copied = False
@@ -102,7 +116,6 @@ struct XmlBuildFrame:
         for attr in self.node.attrs:
             if not attr.name.startswith("xmlns:"):
                 __xml_resolve_ns(cursor, attr.name, "", self.prefixes)
-        self.opening = False
 
 struct XmlBuildState:
     list[XmlBuildFrame] frames
@@ -142,6 +155,7 @@ struct XmlBuildState:
         elif kind == 1:
             if count >= 256:
                 xml._lex_fail(c, "XML exceeds the maximum depth of 256 elements")
+            frame.finish_text()
             auto child = __xml_element(xml._lex_name(c))
             frame.node.children.append(child)
             self.frames.append(XmlBuildFrame(child, frame.prefixes, frame.default_namespace, set[str](), []))
@@ -150,7 +164,7 @@ struct XmlBuildState:
         elif kind == 6:
             if xml._lex_name(c) != frame.node.name:
                 xml._lex_fail(c, "mismatched closing tag")
-            frame.node.text = xml._join(frame.text)
+            frame.finish_text()
             self.frames.pop()
         else:
             xml._lex_fail(c, "expected element content or a closing tag")
@@ -185,17 +199,24 @@ def __xml_put_open(XmlElement node, list[str] out) -> bool:
         out.append(xml._esc_text(node.text))
     return True
 
+def __xml_put_tail(XmlElement node, list[str] out):
+    if node.tail != "":
+        out.append(xml._esc_text(node.tail))
+
 def __xml_dumps(XmlElement e) -> str:
     list[str] parts = []
     list[XmlDumpFrame] frames = []
     if __xml_put_open(e, parts):
         frames.append(XmlDumpFrame(node=e))
+    else:
+        __xml_put_tail(e, parts)
     while len(frames) > 0:
         auto frame = frames[-1]
         if frame.next_child == len(frame.node.children):
             parts.append("</")
             parts.append(frame.node.name)
             parts.append(">")
+            __xml_put_tail(frame.node, parts)
             frames.pop()
         else:
             if len(frames) >= 256:
@@ -204,4 +225,6 @@ def __xml_dumps(XmlElement e) -> str:
             frame.next_child += 1
             if __xml_put_open(child, parts):
                 frames.append(XmlDumpFrame(node=child))
+            else:
+                __xml_put_tail(child, parts)
     return xml._join(parts)

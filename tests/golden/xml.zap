@@ -355,7 +355,25 @@ def xml_depth():
         return
     raise AssertionError("cyclic XML serialized")
 
+def xml_mixed():
+    auto source = "<p>before<b>inner<i/>next</b>between<c/>after</p>"
+    auto tree = xml.parse(source)
+    assert tree.text == "before"
+    assert tree.children[0].text == "inner"
+    assert tree.children[0].tail == "between"
+    assert tree.children[0].children[0].tail == "next"
+    assert tree.children[1].tail == "after"
+    assert xml.dumps(tree) == source
+    auto indented = "<a>\n  <b/>\n</a>"
+    assert xml.dumps(xml.parse(indented)) == indented
+    auto decorated = xml.parse("<p>a<b/>c<![CDATA[&]]>&lt;<!--skip-->é</p>")
+    assert decorated.children[0].tail == "c&<é"
+    auto built = xml.element("p").set_text("a")
+    built.add_child(xml.element("b").set_text("x").set_tail("c"))
+    assert xml.dumps(built) == "<p>a<b>x</b>c</p>"
+
 def main():
+    xml_mixed()
     xml_depth()
     xml_encoding()
     xml_doctype()
