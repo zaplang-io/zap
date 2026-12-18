@@ -361,17 +361,42 @@ const GATED: &[(&str, &str, &str)] = &[
     ("gzip", "_codec_close", "b\"h\""),
     ("gzip", "_codec_feed", "b\"h\", b\"x\""),
     ("gzip", "_codec_rewind", "b\"h\""),
-    // process (10)
-    ("process", "_popen_spawn", "[\"true\"], {}, \"\", 0"),
-    ("process", "_popen_write", "1, \"x\""),
-    ("process", "_popen_close_stdin", "1"),
+    // process (19)
+    (
+        "process",
+        "_popen_spawn",
+        "[\"true\"], {}, False, \"\", -4, -4, -4, \"\", [], 0, -1, False",
+    ),
+    ("process", "_popen_write", "1, b\"x\""),
+    ("process", "_popen_close_stream", "1, 0"),
+    ("process", "_popen_close", "1"),
     ("process", "_popen_read", "1, 1, 10"),
-    ("process", "_popen_read_all", "1, 1"),
+    ("process", "_popen_read1", "1, 1, 10"),
+    ("process", "_popen_readline", "1, 1, -1"),
+    ("process", "_popen_fileno", "1, 1"),
+    ("process", "_popen_piped", "1, 1"),
+    (
+        "process",
+        "_popen_communicate",
+        "1, b\"\", False, 0.0, False",
+    ),
+    ("process", "_popen_take", "1, 1"),
     ("process", "_popen_poll", "1"),
-    ("process", "_popen_wait", "1"),
+    ("process", "_popen_exited", "1"),
+    ("process", "_popen_wait", "1, 0.0, False"),
     ("process", "_popen_returncode", "1"),
     ("process", "_popen_pid", "1"),
     ("process", "_popen_signal", "1, 9"),
+    (
+        "process",
+        "_run",
+        "[\"x\"], {}, False, \"\", 0.0, False, b\"\", False, -4, -4, -4, \"\", [], 0, -1",
+    ),
+    (
+        "process",
+        "_run_shell",
+        "\"x\", {}, False, \"\", 0.0, False, b\"\", False, -4, -4, -4, \"\", [], 0, -1",
+    ),
     // http (9)
     ("http", "_pool_new", "8"),
     ("http", "_pool_new_insecure", "8"),
@@ -825,12 +850,20 @@ fn gzip_file_objects_type_check() {
 fn process_popen_type_checks() {
     assert_ok(
         "import process\ndef main():\n    \
-         auto p = process.Popen([\"cat\"])\n    \
-         auto n = p.write(\"x\")\n    \
+         auto p = process.Popen([\"cat\"], stdin=process.PIPE, stdout=process.PIPE)\n    \
+         auto n = p.write(b\"x\")\n    \
          p.close_stdin()\n    \
          bytes out = p.read_stdout_all()\n    \
          int64 rc = p.wait()\n    \
          int64 pid = p.pid()\n",
+    );
+    // #2054: a text-mode Popen (`TextPopen`) writes and reads `str`.
+    assert_ok(
+        "import process\ndef main():\n    \
+         auto p = process.Popen([\"cat\"], stdin=process.PIPE, stdout=process.PIPE, text=True)\n    \
+         auto n = p.write(\"x\")\n    \
+         p.close_stdin()\n    \
+         str out = p.read_stdout_all()\n",
     );
 }
 

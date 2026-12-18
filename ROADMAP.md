@@ -126,6 +126,13 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   capture to end-of-file, parked and cancellable child waits, and inherited
   `Popen` streams by default
   ([#2058](decisions/stdlib/2058-process-runtime-correctness.md)).
+- **`process` API surface** (epic #2058, PR 2: #2050 #2053 #2054 #2055 #2056
+  #2057) — bytes-or-text results, `CalledProcessError` / `TimeoutExpired`,
+  a replacing `env`, `PIPE` / `STDOUT` / `DEVNULL` and descriptor streams,
+  pipelines and process groups, `Popen.communicate` / `wait(timeout)` /
+  `send_signal` / `with` / line reads, the `call` / `check_output` /
+  `getoutput` helpers and the bundled `shlex` module
+  ([#2058](decisions/stdlib/2058-process-api-surface.md)).
 - **Standard library JSON parity** (#1795) — strict encoding, positioned
   decode errors, formatting, native values, DOM operations, and stream and
   prefix APIs. See the [JSON contract](design/0010-json.md#2-dynamic-dom--jsonvalue).

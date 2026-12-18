@@ -1343,14 +1343,15 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   machinery reaps its own children. `os._exit` and `os.abort` terminate without
   flushing buffered output, as in CPython.
 - System, spawn and exec (#1789). `os.system(cmd)` returns the raw platform wait
-  status; `process.run_shell(cmd, capture_output=False)` is the equivalent that
-  inherits the parent's stdout/stderr. `os.posix_spawn(path, argv, env)` launches
+  status; `process.call(cmd, shell=True)` is the equivalent that returns the
+  decoded exit status. `os.posix_spawn(path, argv, env)` launches
   without forking (the sanctioned `os.fork` replacement) and returns the child
   pid; `os.execv(path, argv)`, `os.execvp(file, argv)` and
   `os.execve(path, argv, env)` replace the process image and raise `OSError` on
   failure. For `os.posix_spawn` and `os.execve`, an **empty `env` dict inherits**
-  the parent environment (the Zap `process` convention) rather than giving the
-  child an empty environment — a deliberate divergence from CPython. `os.fork`
+  the parent environment rather than giving the child an empty environment — a
+  deliberate divergence from CPython (`process` instead follows CPython: a
+  given `env`, even `{}`, replaces the environment, #2055). `os.fork`
   (unsafe under the M:N scheduler and moving GC), `os.popen`, the `os.spawn*`
   family and the `os.execl*` / `os.execvpe` convenience forms are omitted; each
   reports a diagnostic naming its Zap replacement (`os.posix_spawn`,
@@ -1369,7 +1370,8 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   host error table.
 - `MemoryError` denotes allocation failures and `ValueError` denotes input
   validation failures. An unsupported platform operation raises `OSError`.
-  Nonzero results from `process.check_run` raise `RuntimeError`. `IOError`
+  Nonzero results from `process.check_run` raise `process.CalledProcessError`,
+  a `RuntimeError` (#2053). `IOError`
   maps to `OSError` through Python interop.
 
 ### Command-line parsing (`argparse`, #1907)
@@ -1514,28 +1516,63 @@ use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)
   writes. An `io.writer(1)` keeps its own buffer: its bytes appear when it is
   flushed or closed (or at exit), not merged into `print`'s buffer.
 
-### `process` (`subprocess`) runtime behaviour (epic #2058; decisions/stdlib/2058-process-runtime-correctness.md)
+### `process` (`subprocess`) (epic #2058; decisions/stdlib/2058-process-runtime-correctness.md, decisions/stdlib/2058-process-api-surface.md)
+
+The module is `process` (`import subprocess` is not an alias). It follows
+CPython's `subprocess` with these differences:
 
 - **Result.** `process.run` / `check_run` / `run_shell` return a
-  `CompletedProcess` with CPython's `args`, `returncode`, `stdout`, `stderr` and
-  `check_returncode()`. `args` is a `list[str]` (`[cmd]` for `run_shell`, where
-  CPython keeps the string). `stdout` / `stderr` are `str` and are `""` when not
-  captured (CPython: `None`); `check_returncode()` raises `RuntimeError`
-  (CPython: `CalledProcessError`). Unlike CPython's result, it also unpacks in
-  field order: `auto args, code, out, err = process.run(...)`.
+  `CompletedProcess[T]` with CPython's `args`, `returncode`, `stdout`,
+  `stderr` and `check_returncode()`. `T` is `bytes`, or `str` in text mode.
+  `args` is a `list[str]` (`[cmd]` for a shell command, where CPython keeps the
+  string). A stream that was not captured is empty (CPython: `None`). Unlike
+  CPython's result, it also unpacks in field order:
+  `auto args, code, out, err = process.run(...)`.
+  `process.CompletedProcess(args, returncode, stdout, stderr)` needs all four
+  arguments.
+- **Text mode is chosen at compile time.** `text=True`,
+  `universal_newlines=True`, `encoding=` or `errors=` select `str` output (and
+  `str` input), so `text=`, `universal_newlines=` and `shell=` must be the
+  literals `True` / `False`. Encodings: UTF-8 (the default), ASCII and Latin-1
+  for the run family; UTF-8 and ASCII for `Popen` streams and text `input`.
+  An invalid strict decode raises `ValueError` (CPython: its subclass
+  `UnicodeDecodeError`).
+- **Errors.** `process.SubprocessError` is a `RuntimeError` (CPython:
+  `Exception`), and `process.TimeoutExpired` is also a `TimeoutError` (and so
+  an `OSError`), so code catching those keeps working. `output` / `stdout` /
+  `stderr` on the exceptions are always `bytes` (empty when nothing was
+  captured; CPython: `None`, or `str` in text mode) and `cmd` is a `list[str]`.
+  A `CalledProcessError` message ends with the last 2 KiB of captured stderr
+  (else stdout). A spawn failure is a `FileNotFoundError` / `OSError` whose
+  message names the program or the missing `cwd` (CPython raises from the
+  child with `filename` set the same way).
 - **Signal deaths** are `-N`, as in CPython. `Popen.poll()` /
   `Popen.returncode()` are methods returning `Optional[int64]` (CPython:
-  `poll()` and the `returncode` attribute); `pid()` is a method.
-- **Options.** `check_run` is `run(..., check=True)` and `run_shell` is
-  `run(..., shell=True)`. `timeout` is `None` (wait forever) or seconds as an
-  int or float; zero or negative raises `TimeoutError` at once. `input=None`
-  inherits stdin and `input=""` gives EOF. `merge_stderr=True` is
-  `stderr=STDOUT`; `env` augments the inherited environment (D-0237).
-- **Descriptors and signals.** Children receive only fds 0, 1 and 2
-  (`close_fds=True`) and start with an empty signal mask and default
-  dispositions (`restore_signals=True`); `pass_fds` is not offered. On glibc
-  older than 2.34 a descriptor the program opened without close-on-exec can
-  still reach a child.
+  `poll()` and the `returncode` attribute); `pid()` is a method;
+  `send_signal` takes a `Signal` (`signal.SIGINT`).
+- **Options.** The options are keyword-only, as in CPython. `check_run` and
+  `run_shell` remain as spellings of `run(..., check=True)` and
+  `run(cmd, shell=True)`; `merge_stderr=True` is `stderr=STDOUT`. `timeout` is
+  `None` or seconds (int or float); zero or negative raises at once.
+  `input=None` inherits stdin and `input=b""` gives EOF. `env` replaces the
+  environment and its `PATH` finds the program (POSIX); without `PATH`,
+  `/bin:/usr/bin`.
+- **Streams.** `stdin` / `stdout` / `stderr` take `process.PIPE`,
+  `process.STDOUT` (stderr), `process.DEVNULL`, a file descriptor, or `None`.
+  File objects are passed with `.fileno()`, and a pipeline is written
+  `stdin=p1.stdout.fileno()`. A descriptor given to a child is made blocking
+  (its open file description is shared).
+- **Spawn options.** Provided: `executable`, `pass_fds`, `start_new_session`,
+  `process_group` (not both of the last two). A `run` timeout kills the child's
+  whole process group when it leads one (`start_new_session=True` or
+  `process_group=0`); CPython kills only the child. Not provided (unknown
+  keyword): `user`, `group`, `extra_groups`, `umask` (`posix_spawn` cannot set
+  them; run the command through a wrapper instead), `preexec_fn` (unsafe with
+  coroutines), `close_fds=False` (children always get only fds 0-2 plus
+  `pass_fds`), `restore_signals=False` (children always start with default
+  signal handling), `startupinfo`, `creationflags`, `bufsize`, `pipesize`.
+- **Descriptors and signals.** On glibc older than 2.34 a descriptor the
+  program opened without close-on-exec can still reach a child.
 - **Capture.** On POSIX output is read to end-of-file through pipes, as in
   CPython, so a background grandchild that keeps stdout open makes `run` wait
   for it. Windows captures into temp files, so there the capture ends when the
@@ -1545,12 +1582,18 @@ use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)
   A cancelled scope makes `run` kill and reap the child before raising
   `Cancelled`; a cancelled `Popen.wait()` raises and leaves the child running.
   On macOS and on the native main thread the wait polls in short blocking naps.
-- **`Popen` streams.** Each stream is inherited unless `stdin=True` /
-  `stdout=True` / `stderr=True` pipes it (CPython: `stdin=PIPE`, ...). Reading
-  a stream that was not piped returns `b""` (CPython: `proc.stdout` is
-  `None`). `wait()` leaves unread output readable. `close_()` releases the
-  pipes (`close` is a keyword; CPython releases them with `with`). Streaming
-  `Popen` is POSIX-only (D-0237).
+- **`Popen`.** `p.stdin` / `p.stdout` / `p.stderr` are pipe objects; using one
+  that was not piped raises `ValueError` (CPython: the attribute is `None`).
+  A text-mode `Popen` is the type `process.TextPopen`. Binary streams have
+  `read1` but no `peek` / `readinto`; `close` is spelled `close_()`. After
+  `communicate()` the pipes are closed; it returns empty output for a stream
+  that was not piped (CPython: `None`). Streaming `Popen` is POSIX-only (Windows: #2535).
+- **Helpers.** `call`, `check_call`, `check_output`, `getoutput` and
+  `getstatusoutput` are provided; `list2cmdline` is not (Windows quoting is
+  internal to the run family).
+
+`shlex` provides `quote`, `split` and `join` in POSIX mode. `posix=False` and
+the `shlex.shlex` lexer class are not provided.
 
 ### Recursion and stack limits (#1896)
 

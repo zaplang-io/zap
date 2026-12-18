@@ -25548,6 +25548,14 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "concurrent.BrokenThreadPool" => 56,
         "argparse.ArgumentError" => 57,
         "json.JSONDecodeError" => 58,
+        // #2053: the `process` (CPython `subprocess`) failure types.
+        // `process.SubprocessError` ⊂ RuntimeError; `CalledProcessError` /
+        // `TimeoutExpired` ⊂ it (`TimeoutExpired` also ⊂ TimeoutError). Ids 59
+        // / 60 belong to UnicodeEncodeError / xml.ParseError. Must match the
+        // zaprt.c enum + zap_exception_parent.
+        "process.SubprocessError" => 61,
+        "process.CalledProcessError" => 62,
+        "process.TimeoutExpired" => 63,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

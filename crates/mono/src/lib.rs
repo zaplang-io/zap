@@ -6088,7 +6088,7 @@ impl Mono<'_> {
         // paths below (explicit type args, or inference from `expected`) key on
         // the constructor the monomorphizer already knows. The sema facet applies
         // the twin rewrite on the type-check path.
-        let desugared = zapc_syntax::seam::desugar_seam_ctor_callee(callee);
+        let desugared = zapc_syntax::seam::desugar_seam_call_callee(callee, args);
         let callee = desugared.as_ref().unwrap_or(callee);
         // `reflect.construct(T)` (#1454, E4): a zero-initialized value of `T`, the
         // base of the field-set builder a codec decoder uses before populating

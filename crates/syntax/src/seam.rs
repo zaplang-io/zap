@@ -30,7 +30,7 @@
 //! `ConcurrentStack` siblings are a documented follow-up, D-0202) — is a single
 //! row here.
 
-use crate::ast::Expr;
+use crate::ast::{Arg, Expr};
 
 /// The seam-exposed prelude generic collections that admit module-qualified
 /// construction `module.Type[T](...)`, each mapped to the bare prelude free
@@ -60,18 +60,32 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
     ("http", "Client", "__http_client", "HttpClient"),
     // The streaming subprocess handle `process.Popen(...)` (#976, D-0237) — a
     // non-generic prelude struct built by the prelude factory `__process_popen`,
-    // which spawns the child with pipes and returns this struct wrapping the
-    // opaque runtime handle. Same callee-rewrite sugar as `http.Client`:
-    // `process.Popen(...)` → `__process_popen(...)`, args carried through.
+    // which spawns the child and returns this struct wrapping the opaque
+    // runtime handle. Same callee-rewrite sugar as `http.Client`:
+    // `process.Popen(...)` → `__process_popen(...)`, args carried through. A
+    // literal `text=True` / `shell=True` selects the `TextPopen` / shell factory
+    // ([`process_call_variant`], #2054 #2056).
     ("process", "Popen", "__process_popen", "Popen"),
-    // The blocking run family (#2045, #2052): `process.run(...)` /
-    // `check_run(...)` / `run_shell(...)` are prelude functions, so the prelude
-    // signature type-checks and binds every argument (positional or keyword);
-    // they return the prelude `CompletedProcess`, which is also constructible
-    // and spellable as `process.CompletedProcess`.
+    ("process", "TextPopen", "__process_popen_text", "TextPopen"),
+    // The blocking run family (#2045, #2052, #2057): `process.run(...)` & co.
+    // are prelude functions, so the prelude signature type-checks and binds
+    // every argument (positional or keyword); `run` / `check_run` /
+    // `run_shell` return the generic prelude `CompletedProcess[T]` (`bytes`,
+    // or `str` in text mode), which is also constructible and spellable as
+    // `process.CompletedProcess`.
     ("process", "run", "__process_run", ""),
     ("process", "check_run", "__process_check_run", ""),
     ("process", "run_shell", "__process_run_shell", ""),
+    ("process", "check_output", "__process_check_output", ""),
+    ("process", "call", "__process_call", ""),
+    ("process", "check_call", "__process_check_call", ""),
+    ("process", "getoutput", "__process_getoutput", ""),
+    (
+        "process",
+        "getstatusoutput",
+        "__process_getstatusoutput",
+        "",
+    ),
     (
         "process",
         "CompletedProcess",
@@ -166,10 +180,25 @@ pub fn seam_source_callee_name(factory: &str) -> Option<String> {
     if !factory.starts_with("__") {
         return None;
     }
-    SEAM_GENERIC_CTORS
+    // `Popen(..., text=True)` reports as the `process.Popen` the user wrote.
+    if factory.starts_with("__process_popen_") {
+        return seam_source_callee_name("__process_popen");
+    }
+    let found = SEAM_GENERIC_CTORS
         .iter()
         .find(|(_, _, ctor, _)| *ctor == factory)
-        .map(|(m, t, _, _)| format!("{m}.{t}"))
+        .map(|(m, t, _, _)| format!("{m}.{t}"));
+    if found.is_some() {
+        return found;
+    }
+    // A `process` variant (`__process_run_shell_text`, #2054 #2056) is reported
+    // under the function the user called.
+    let stem = factory.strip_suffix("_text").unwrap_or(factory);
+    let stem = stem.strip_suffix("_shell").unwrap_or(stem);
+    if stem != factory && stem.starts_with("__process_") {
+        return seam_source_callee_name(stem);
+    }
+    None
 }
 
 /// The Python spelling `concurrent.futures.<rest>` of the `concurrent` futures
@@ -235,6 +264,65 @@ pub fn desugar_seam_ctor_callee(callee: &Expr) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// Is keyword argument `name` present as the literal `True`?
+fn kwarg_true(args: &[Arg], name: &str) -> bool {
+    args.iter()
+        .any(|a| a.name.as_deref() == Some(name) && matches!(a.value, Expr::Bool(true, _)))
+}
+
+/// Is keyword argument `name` present with a value other than the literal
+/// `None`?
+fn kwarg_given(args: &[Arg], name: &str) -> bool {
+    args.iter()
+        .any(|a| a.name.as_deref() == Some(name) && !matches!(a.value, Expr::None(_)))
+}
+
+/// The `process` keyword arguments whose value selects the called variant
+/// (#2054 #2056): they must be the literal `True` or `False`, because the
+/// variant (and so the result type: `bytes` or `str`) is chosen at compile
+/// time.
+pub const PROCESS_LITERAL_KWARGS: &[&str] = &["text", "universal_newlines", "shell"];
+
+/// The prelude factory a `process` run-family / `Popen` call reaches, given its
+/// arguments (#2054 #2056 #2057): CPython selects text mode with `text=True`,
+/// `universal_newlines=True` or an `encoding=` / `errors=` argument, and a
+/// shell command with `shell=True`. Each combination is its own prelude
+/// function (`__process_run_shell_text`, …), generated by
+/// `parser::process_prelude_src`. `None` for any other factory.
+pub fn process_call_variant(factory: &str, args: &[Arg]) -> Option<String> {
+    let (stem, always_shell, text_capable) = match factory {
+        "__process_run" | "__process_check_run" | "__process_check_output" | "__process_popen" => {
+            (factory, false, true)
+        }
+        "__process_run_shell" => ("__process_run", true, true),
+        "__process_call" | "__process_check_call" => (factory, false, false),
+        _ => return None,
+    };
+    let shell = always_shell || kwarg_true(args, "shell");
+    let text = text_capable
+        && (kwarg_true(args, "text")
+            || kwarg_true(args, "universal_newlines")
+            || kwarg_given(args, "encoding")
+            || kwarg_given(args, "errors"));
+    Some(format!(
+        "{stem}{}{}",
+        if shell { "_shell" } else { "" },
+        if text { "_text" } else { "" }
+    ))
+}
+
+/// [`desugar_seam_ctor_callee`] plus the `process` variant selection
+/// ([`process_call_variant`]), which needs the call's arguments.
+pub fn desugar_seam_call_callee(callee: &Expr, args: &[Arg]) -> Option<Expr> {
+    let desugared = desugar_seam_ctor_callee(callee)?;
+    if let Expr::Name(factory, span) = &desugared {
+        if let Some(variant) = process_call_variant(factory, args) {
+            return Some(Expr::Name(variant, *span));
+        }
+    }
+    Some(desugared)
 }
 
 /// Implementation names for the opaque synchronization types.

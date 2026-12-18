@@ -71,19 +71,19 @@ import sys
 def main():
     str mode = sys.argv[1]
     if mode == "run-inherit-stdin":
-        auto r = process.run(["/bin/cat"])
+        auto r = process.run(["/bin/cat"], capture_output=True, text=True)
         print("[" + r.stdout + "]")
     if mode == "run-empty-input":
-        auto r = process.run(["/bin/cat"], input="")
+        auto r = process.run(["/bin/cat"], input="", capture_output=True, text=True)
         print("[" + r.stdout + "]")
     if mode == "check-empty-input":
-        auto r = process.check_run(["/bin/cat"], input="")
+        auto r = process.check_run(["/bin/cat"], input="", capture_output=True, text=True)
         print("[" + r.stdout + "]")
     if mode == "shell-empty-input":
-        auto r = process.run_shell("cat", input="")
+        auto r = process.run_shell("cat", input="", capture_output=True, text=True)
         print("[" + r.stdout + "]")
     if mode == "run-given-input":
-        auto r = process.run(["/bin/cat"], input="given")
+        auto r = process.run(["/bin/cat"], input="given", capture_output=True, text=True)
         print("[" + r.stdout + "]")
     if mode == "merge-uncaptured":
         process.run_shell("echo oops 1>&2", capture_output=False, merge_stderr=True)
@@ -162,9 +162,9 @@ fn popen_streams_are_inherited_by_default() {
 const FDS: &str = r#"import process
 
 def main():
-    auto r = process.run_shell("if [ -e /dev/fd/7 ]; then echo fd7-inherited; else echo fd7-absent; fi")
+    auto r = process.run_shell("if [ -e /dev/fd/7 ]; then echo fd7-inherited; else echo fd7-absent; fi", capture_output=True, text=True)
     print(r.stdout.strip())
-    auto p = process.Popen(["/bin/sh", "-c", "if [ -e /dev/fd/7 ]; then echo popen-fd7-inherited; else echo popen-fd7-absent; fi"], stdout=True)
+    auto p = process.Popen(["/bin/sh", "-c", "if [ -e /dev/fd/7 ]; then echo popen-fd7-inherited; else echo popen-fd7-absent; fi"], stdout=process.PIPE)
     print(str(p.read_stdout_all(), "utf-8").strip())
     p.wait()
 "#;

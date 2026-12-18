@@ -1,5 +1,6 @@
 # Golden fixture: the process module's runtime correctness (epic #2058, PR 1:
-# #2045 #2046 #2047 #2048 #2049 #2051 #2052). POSIX paths (the golden suite runs
+# #2045 #2046 #2047 #2048 #2049 #2051 #2052; ported to the PR 2 surface: output
+# is captured on request and is `bytes` unless `text=True`). POSIX paths (the golden suite runs
 # on Linux x86-64 and aarch64). Every case prints a deterministic value; the
 # timing cases print a boolean bound, never a duration.
 import os
@@ -12,10 +13,20 @@ import time
 
 
 def typed_arguments():
-    auto r = process.run(["/bin/echo", "int-timeout"], timeout=5)
+    auto r = process.run(
+        ["/bin/echo", "int-timeout"],
+        timeout=5,
+        capture_output=True,
+        text=True,
+    )
     print(r.stdout.strip())  # int-timeout
     int64 secs = 3
-    auto r2 = process.run_shell("printf ok", timeout=secs)
+    auto r2 = process.run_shell(
+        "printf ok",
+        timeout=secs,
+        capture_output=True,
+        text=True,
+    )
     print(r2.stdout)  # ok
     Optional[float64] none_timeout = None
     auto r3 = process.check_run(["/bin/true"], timeout=none_timeout)
@@ -26,6 +37,8 @@ def typed_arguments():
         input=none_input,
         cwd="/",
         env={"A": "B"},
+        capture_output=True,
+        text=True,
     )
     print(r4.stdout.strip())  # kw
     # every option by keyword, in any order
@@ -36,7 +49,8 @@ def typed_arguments():
         timeout=2.5,
         cwd="/",
         env={},
-        cmd=["/bin/cat"],
+        text=True,
+        args=["/bin/cat"],
     )
     print(r5.stdout)  # in
 
@@ -45,7 +59,11 @@ def typed_arguments():
 
 
 def completed_process():
-    auto ok = process.run(["/bin/sh", "-c", "printf out; printf err 1>&2"])
+    auto ok = process.run(
+        ["/bin/sh", "-c", "printf out; printf err 1>&2"],
+        capture_output=True,
+        text=True,
+    )
     print(ok.returncode)  # 0
     print(ok.stdout)  # out
     print(ok.stderr)  # err
@@ -77,24 +95,34 @@ def completed_process():
         process.check_run(["/bin/sh", "-c", "kill -TERM $$"])
         print("no-raise")
     except RuntimeError as e:
-        print("code -15" in str(e))  # True
+        print("died with <Signals.SIGTERM: 15>" in str(e))  # True
 
     # Unpacking follows the field order (args, returncode, stdout, stderr).
-    auto args, code, out, err = process.run(["/bin/echo", "u"])
+    auto args, code, out, err = process.run(
+        ["/bin/echo", "u"],
+        capture_output=True,
+        text=True,
+    )
     print(args[1])  # u
     print(code)  # 0
     print(out.strip())  # u
     print(len(err))  # 0
 
-    # Built directly, with the default empty output.
-    process.CompletedProcess cp = process.CompletedProcess(["x", "y"], 4)
+    # Built directly (CPython's CompletedProcess(args, returncode, stdout,
+    # stderr)); `T` is the output type.
+    process.CompletedProcess[bytes] cp = process.CompletedProcess(
+        ["x", "y"],
+        4,
+        b"",
+        b"",
+    )
     print(cp.returncode)  # 4
     print(len(cp.stdout))  # 0
     try:
         cp.check_returncode()
     except RuntimeError as e:
         print("exit status 4" in str(e))  # True
-    process.CompletedProcess zero = process.CompletedProcess(
+    process.CompletedProcess[str] zero = process.CompletedProcess(
         [],
         0,
         stdout="o",
@@ -109,17 +137,27 @@ def completed_process():
 
 def run_options():
     # Explicit empty input: the child reads EOF at once (cat prints nothing).
-    auto e = process.run(["/bin/cat"], input="")
+    auto e = process.run(["/bin/cat"], input="", capture_output=True, text=True)
     print(e.returncode)  # 0
     print(len(e.stdout))  # 0
-    auto e2 = process.run_shell("cat; echo after-eof", input="")
+    auto e2 = process.run_shell(
+        "cat; echo after-eof",
+        input="",
+        capture_output=True,
+        text=True,
+    )
     print(e2.stdout.strip())  # after-eof
-    auto e3 = process.check_run(["/bin/cat"], input="data")
+    auto e3 = process.check_run(
+        ["/bin/cat"],
+        input="data",
+        capture_output=True,
+        text=True,
+    )
     print(e3.stdout)  # data
 
     # A large input and a large output at the same time (no pipe deadlock).
     auto big_in = "y" * 300000
-    auto big = process.run(["/bin/cat"], input=big_in)
+    auto big = process.run(["/bin/cat"], input=big_in, capture_output=True, text=True)
     print(len(big.stdout))  # 300000
 
     # Zero and negative timeouts have already passed: TimeoutError at once,
@@ -143,19 +181,34 @@ def run_options():
 
     # Output a background grandchild writes after the shell exits is kept:
     # capture reads to end-of-file, as CPython's pipes do.
-    auto bg = process.run_shell("(sleep 0.3; echo late) & echo now")
+    auto bg = process.run_shell(
+        "(sleep 0.3; echo late) & echo now",
+        capture_output=True,
+        text=True,
+    )
     print(bg.stdout.replace("\n", " ").strip())  # now late
 
     # Reopening /dev/stdout or /dev/stderr cannot truncate earlier output.
-    auto dev = process.run_shell("echo one; echo two > /dev/stdout; echo three")
+    auto dev = process.run_shell(
+        "echo one; echo two > /dev/stdout; echo three",
+        capture_output=True,
+        text=True,
+    )
     print(dev.stdout.replace("\n", " ").strip())  # one two three
     auto deverr = process.run_shell(
         "echo first >&2; echo second | tee /dev/stderr >/dev/null",
+        capture_output=True,
+        text=True,
     )
     print(deverr.stderr.replace("\n", " ").strip())  # first second
 
     # merge_stderr with capture: stderr follows stdout into the capture.
-    auto m = process.run_shell("printf a; printf b 1>&2; printf c", merge_stderr=True)
+    auto m = process.run_shell(
+        "printf a; printf b 1>&2; printf c",
+        merge_stderr=True,
+        capture_output=True,
+        text=True,
+    )
     print(m.stdout)  # abc
     print(len(m.stderr))  # 0
 
@@ -166,7 +219,7 @@ def run_options():
 def child_fds() -> list[str]:
     # The shell lists its own descriptors; its listing descriptor is the only
     # extra one besides 0, 1 and 2.
-    auto r = process.run_shell("ls /proc/$$/fd")
+    auto r = process.run_shell("ls /proc/$$/fd", capture_output=True, text=True)
     list[str] out = []
     for name in r.stdout.split():
         out.append(name)
@@ -181,11 +234,11 @@ def descriptors():
     print(" ".join(before))  # 0 1 2
     # Two Popens with piped stdin: the second must not hold the first's stdin
     # open, so the first sees EOF after close_stdin().
-    auto a = process.Popen(["/bin/cat"], stdin=True, stdout=True)
-    auto b = process.Popen(["/bin/cat"], stdin=True, stdout=True)
+    auto a = process.Popen(["/bin/cat"], stdin=process.PIPE, stdout=process.PIPE)
+    auto b = process.Popen(["/bin/cat"], stdin=process.PIPE, stdout=process.PIPE)
     try:
         scope(timeout=10000):
-            a.write("hi")
+            a.write(b"hi")
             a.close_stdin()
             print(a.read_stdout_all())  # b'hi'
             print(a.wait())  # 0
@@ -194,7 +247,7 @@ def descriptors():
     b.close_stdin()
     print(b.wait())  # 0
     # A child of the run family does not inherit the Popen pipes either.
-    auto c = process.Popen(["/bin/cat"], stdin=True, stdout=True)
+    auto c = process.Popen(["/bin/cat"], stdin=process.PIPE, stdout=process.PIPE)
     auto during = child_fds()
     print(len(during) == len(before))  # True
     c.close_stdin()
@@ -204,9 +257,9 @@ def descriptors():
 
 
 def roundtrip(int64 i, Atomic[int64] good):
-    auto p = process.Popen(["/bin/cat"], stdin=True, stdout=True)
+    auto p = process.Popen(["/bin/cat"], stdin=process.PIPE, stdout=process.PIPE)
     auto msg = "msg" + str(i)
-    p.write(msg)
+    p.write(bytes(msg))
     p.close_stdin()
     # Compare as text: `str.encode()` yields list[int64] today (#2519).
     if str(p.read_stdout_all(), "utf-8") == msg:
@@ -229,15 +282,15 @@ def concurrent_spawns():
 
 
 def signals():
-    auto p = process.Popen(["/bin/true"], stdin=True)
+    auto p = process.Popen(["/bin/true"], stdin=process.PIPE)
     p.wait()
     try:
-        p.write("x" * 200000)
+        p.write(bytes("x" * 200000))
         print("no-raise")
     except BrokenPipeError:
         print("broken pipe")  # broken pipe
     try:
-        p.write("again")
+        p.write(b"again")
         print("no-raise")
     except OSError:
         print("broken pipe again")  # broken pipe again
@@ -264,35 +317,44 @@ def signals():
 def popen_streams():
     # Default streams are inherited (CPython's default of None; the driver test
     # process_2058.rs observes where the output goes). Reading a stream that was
-    # not piped gives nothing.
+    # not piped is a ValueError (#2050; CPython: the attribute is None).
     auto inherit = process.Popen(["/bin/true"])
     print(inherit.wait())  # 0
-    print(inherit.read_stdout_all())  # b''
-    print(inherit.read_stderr_all())  # b''
+    try:
+        inherit.read_stdout_all()
+        print("no-raise")
+    except ValueError:
+        print("stdout not piped")  # stdout not piped
+    print(inherit.stderr.piped())  # False
 
     # wait() keeps unread output: read it afterwards.
-    auto a = process.Popen(["/bin/echo", "hi"], stdout=True)
+    auto a = process.Popen(["/bin/echo", "hi"], stdout=process.PIPE)
     print(a.wait())  # 0
     print(a.read_stdout_all())  # b'hi\n'
     print(a.read_stdout_all())  # b''
-    auto b = process.Popen(["/bin/sh", "-c", "printf e 1>&2"], stderr=True)
+    auto b = process.Popen(["/bin/sh", "-c", "printf e 1>&2"], stderr=process.PIPE)
     print(b.wait())  # 0
     print(b.read_stderr_all())  # b'e'
 
     # merge_stderr into a piped stdout, and into an inherited one.
     auto m = process.Popen(
         ["/bin/sh", "-c", "printf o; printf e 1>&2"],
-        stdout=True,
+        stdout=process.PIPE,
         merge_stderr=True,
     )
     print(m.read_stdout_all())  # b'oe'
-    print(m.read_stderr_all())  # b''
+    print(m.stderr.piped())  # False
     print(m.wait())  # 0
 
     # A poll()-only spawn loop that releases each handle leaks no descriptor.
     auto start = len(os.listdir("/proc/self/fd"))
     for i in range(40):
-        auto p = process.Popen(["/bin/echo", "x"], stdout=True, stderr=True, stdin=True)
+        auto p = process.Popen(
+            ["/bin/echo", "x"],
+            stdout=process.PIPE,
+            stderr=process.PIPE,
+            stdin=process.PIPE,
+        )
         while not p.done():
             time.sleep_for(time.millis(2))
         p.close_()
@@ -300,13 +362,13 @@ def popen_streams():
     print(len(os.listdir("/proc/self/fd")) == start)  # True
 
     # close_() before the child exits: the child sees EOF on stdin.
-    auto c = process.Popen(["/bin/cat"], stdin=True, stdout=True)
+    auto c = process.Popen(["/bin/cat"], stdin=process.PIPE, stdout=process.PIPE)
     c.close_()
     print(c.wait())  # 0
     try:
-        c.write("late")
+        c.write(b"late")
         print("no-raise")
-    except OSError:
+    except ValueError:
         print("stdin closed")  # stdin closed
 
 
