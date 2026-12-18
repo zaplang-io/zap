@@ -306,19 +306,45 @@ impl<'a> FnLower<'a> {
                 }
             }
         }
-        if matches!(class, "ParseError" | "xml.ParseError") {
-            let getter = match name {
-                "line" => "zap_xml_error_line",
-                "column" => "zap_xml_error_column",
+        if class == "xml.ParseError" {
+            let (getter, ty) = match name {
+                "message" => return Ok(Some((self.exc_message(obj), Ty::Ptr))),
+                "msg" => ("zap_xml_error_msg", Ty::Ptr),
+                "line" => ("zap_xml_error_line", Ty::I64),
+                "column" => ("zap_xml_error_column", Ty::I64),
+                "code" => ("zap_xml_error_code", Ty::I64),
+                "position" => {
+                    let sid = self.ctx.tuples.borrow_mut().intern(vec![Ty::I64, Ty::I64]);
+                    let dest = self.new_value(Ty::Struct(sid));
+                    self.emit(Inst::StructNew { dest, sid });
+                    for (idx, func) in ["zap_xml_error_line", "zap_xml_error_column"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let value = self.new_value(Ty::I64);
+                        self.emit(Inst::Call {
+                            dest: Some(value),
+                            func: func.into(),
+                            args: vec![obj],
+                        });
+                        self.emit(Inst::FieldSet {
+                            base: dest,
+                            sid,
+                            idx: idx as u32,
+                            val: value,
+                        });
+                    }
+                    return Ok(Some((dest, Ty::Struct(sid))));
+                }
                 _ => return Ok(None),
             };
-            let dest = self.new_value(Ty::I64);
+            let dest = self.new_value(ty);
             self.emit(Inst::Call {
                 dest: Some(dest),
-                func: getter.to_string(),
+                func: getter.into(),
                 args: vec![obj],
             });
-            return Ok(Some((dest, Ty::I64)));
+            return Ok(Some((dest, ty)));
         }
         if class == "json.JSONDecodeError" {
             let (getter, ty) = match name {
@@ -515,7 +541,7 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "argparse.ArgumentError",
     "json.JSONDecodeError",
     "UnicodeEncodeError",
-    "ParseError",
+    "xml.ParseError",
 ];
 
 /// The direct parent class of a built-in exception (by name), mirroring the
@@ -554,7 +580,6 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "StatisticsError"
         | "argparse.ArgumentError"
         | "json.JSONDecodeError"
-        | "ParseError"
         | "xml.ParseError"
         | "UnicodeDecodeError"
         | "UnicodeEncodeError"
@@ -591,7 +616,6 @@ mod tests {
             "io.UnsupportedOperation",
             "statistics.StatisticsError",
             "signal.ItimerError",
-            "xml.ParseError",
         ];
         for n in probe {
             let id = exception_type_id_name(n).unwrap();
@@ -633,7 +657,7 @@ mod tests {
         assert!(!under("UnicodeEncodeError", "UnicodeDecodeError"));
         assert!(under("argparse.ArgumentError", "ValueError"));
         assert!(under("xml.ParseError", "ValueError"));
-        assert!(under("xml.ParseError", "ParseError"));
+        assert!(exception_type_id_name("ParseError").is_none());
         assert!(!under("ValueError", "argparse.ArgumentError"));
         assert!(under("io.UnsupportedOperation", "ValueError"));
         assert!(under("KeyError", "LookupError"));

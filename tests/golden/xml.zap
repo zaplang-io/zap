@@ -257,7 +257,7 @@ def c3_main():
 def rejects_xml(str source):
     try:
         xml.parse(source)
-    except ParseError as error:
+    except xml.ParseError as error:
         assert error.line >= 1
         assert error.column >= 0
         return
@@ -265,14 +265,43 @@ def rejects_xml(str source):
 
 def strict_xml():
     list[str] invalid = [
-        "", "   ", "hello", "<a>", "<a><b>x</b>", "<a><b></a></b>",
-        "<a></b>", "</x><a/>", "<a/><b/>", "<a/>junk", "junk<a/>",
-        "<a b=\"1", "<a>x</a junk>", "<a><b>x</b></a", "<a b=1/>",
-        "<a b/>", "<a b=\"1\"c=\"2\"/>", "<a b=\"1\" b=\"2\"/>",
-        "<a b=\"<\"/>", "<1a/>", "< a/>", "<a>&</a>", "<a>&nbsp;</a>",
-        "<a>x]]>y</a>", "<a><!-- x</a>", "<a><![CDATA[x</a>", "<r:a/>",
-        "<a r:b='v'/>", "<a/", "<a / >", "<a//>", "<a b='x'/", "<a><b/",
-        "<a x='1' / >", "&#32;<a/>", "<![CDATA[ ]]><a/>", "<a/><![CDATA[ ]]>",
+        "",
+        "   ",
+        "hello",
+        "<a>",
+        "<a><b>x</b>",
+        "<a><b></a></b>",
+        "<a></b>",
+        "</x><a/>",
+        "<a/><b/>",
+        "<a/>junk",
+        "junk<a/>",
+        "<a b=\"1",
+        "<a>x</a junk>",
+        "<a><b>x</b></a",
+        "<a b=1/>",
+        "<a b/>",
+        "<a b=\"1\"c=\"2\"/>",
+        "<a b=\"1\" b=\"2\"/>",
+        "<a b=\"<\"/>",
+        "<1a/>",
+        "< a/>",
+        "<a>&</a>",
+        "<a>&nbsp;</a>",
+        "<a>x]]>y</a>",
+        "<a><!-- x</a>",
+        "<a><![CDATA[x</a>",
+        "<r:a/>",
+        "<a r:b='v'/>",
+        "<a/",
+        "<a / >",
+        "<a//>",
+        "<a b='x'/",
+        "<a><b/",
+        "<a x='1' / >",
+        "&#32;<a/>",
+        "<![CDATA[ ]]><a/>",
+        "<a/><![CDATA[ ]]>",
     ]
     for source in invalid:
         rejects_xml(source)
@@ -284,7 +313,8 @@ def strict_xml():
         xml.parse("<a>\n  </b>")
     except xml.ParseError as error:
         assert error.line == 2
-        assert error.column == 2
+        assert error.column == 4
+        assert str(error).contains("mismatched closing tag")
     try:
         xml.parse("<x>")
     except ValueError:
@@ -304,7 +334,9 @@ def xml_doctype():
     rejects_xml("<r><!DOCTYPE r></r>")
 
 def xml_encoding():
-    auto normalized = xml.parse("<a k='one\r\ntwo\tthree\nfour&#13;&#09;&#10;'>one\r\ntwo\rthree<![CDATA[\rfour]]></a>")
+    auto normalized = xml.parse(
+        "<a k='one\r\ntwo\tthree\nfour&#13;&#09;&#10;'>one\r\ntwo\rthree<![CDATA[\rfour]]></a>",
+    )
     assert normalized.text == "one\ntwo\nthree\nfour"
     assert normalized.get_attr("k").unwrap() == "one two three four\r\t\n"
     auto saved = xml.element("café")
@@ -315,7 +347,9 @@ def xml_encoding():
     auto decoded = xml.parse(encoded)
     assert decoded.text == saved.text
     assert decoded.get_attr("v") == saved.get_attr("v")
-    assert xml.parse("<a>&#000000000065;&#x00000000000041;&#x10FFFF;</a>").text.startswith("AA")
+    assert xml.parse("<a>&#000000000065;&#x00000000000041;&#x10FFFF;</a>").text.startswith(
+        "AA",
+    )
     for source in ["<a>&#0;</a>", "<a>&#1;</a>", "<a>&#xD800;</a>", "<a>&#x110000;</a>", "<a>&#X41;</a>", "<a>&#;</a>", "<a>&#xFFFE;</a>"]:
         rejects_xml(source)
     assert xml.parse(b"\xef\xbb\xbf<a/>").name == "a"
@@ -326,7 +360,7 @@ def xml_encoding():
     for source in [b"<a>\xff</a>", b"<a>\xc0\xaf</a>", b"<a>\xed\xa0\x80</a>", b"<a>\x00</a>", b"\xff\xfe<", b"<?xml version='1.0' encoding='koi8-r'?><a/>", b"<?xml version='1.0' encoding='ASCII'?><a>\xe9</a>"]:
         try:
             xml.parse(source)
-        except ParseError:
+        except xml.ParseError:
             continue
         raise AssertionError("invalid XML encoding accepted")
     for source in [" <?xml version='1.0'?><a/>", "<a/><?XML?>", "<?xml standalone='yes'?><a/>", "<?xml version='1.0' standalone='invalid'?><a/>", "<×/>"]:
@@ -336,7 +370,7 @@ def xml_deep(int64 depth, channel[bool] done):
     auto source = "<a>" * depth + "</a>" * depth
     try:
         assert xml.dumps(xml.parse(source)) == "<a>" * (depth - 1) + "<a/>" + "</a>" * (depth - 1)
-    except ParseError:
+    except xml.ParseError:
         done <- False
         return
     done <- True
@@ -345,8 +379,17 @@ def xml_depth():
     auto channel_result = channel[bool](2)
     spawn xml_deep(256, channel_result)
     spawn xml_deep(257, channel_result)
-    assert (<-channel_result) != (<-channel_result)
+    assert <-channel_result != <-channel_result
     rejects_xml("<a>" * 20000 + "</a>" * 20000)
+    list[str] parts = ["<r"]
+    for i in range(512):
+        parts.append(" xmlns:p" + str(i) + "='urn:p" + str(i) + "'")
+    parts.append(">")
+    parts.append("<p511:c/>" * 4096)
+    parts.append("</r>")
+    auto broad = xml.parse("".join(parts))
+    assert len(broad.children) == 4096
+    assert broad.children[-1].namespace == "urn:p511"
     auto cycle = xml.element("a")
     cycle.add_child(cycle)
     try:
@@ -382,7 +425,9 @@ def xml_namespaces():
         assert child.get_attr("lookup:a", namespaces=ns).unwrap() == "1"
         auto moved = xml.element("new").add_child(child)
         assert xml.parse(xml.dumps(moved)).find("{urn:x}k").is_some()
-    auto scopes = xml.parse("<r xmlns='urn:d' xmlns:p='urn:p'><k p:a='1' a='2'/><k xmlns='' xmlns:p='urn:q'><p:k xml:lang='en'/></k></r>")
+    auto scopes = xml.parse(
+        "<r xmlns='urn:d' xmlns:p='urn:p'><k p:a='1' a='2'/><k xmlns='' xmlns:p='urn:q'><p:k xml:lang='en'/></k></r>",
+    )
     assert scopes.find("{urn:d}k").unwrap().get_attr("{}a").unwrap() == "2"
     auto lang = scopes.find("{}k").unwrap().find("{urn:q}k").unwrap()
     assert lang.get_attr("{http://www.w3.org/XML/1998/namespace}lang").unwrap() == "en"
@@ -395,7 +440,9 @@ def xml_namespaces():
         rejects_xml(source)
 
 def xml_paths():
-    auto root = xml.parse("<r><g><b k='1'>a<i/>b</b><b k='2'><c>t</c></b><b/></g><g><b k='3'>z</b></g></r>")
+    auto root = xml.parse(
+        "<r><g><b k='1'>a<i/>b</b><b k='2'><c>t</c></b><b/></g><g><b k='3'>z</b></g></r>",
+    )
     assert root.find(".").unwrap() is root
     assert root.find("..").is_none()
     assert root.find("g/b/..").unwrap() is root.children[0]
@@ -416,7 +463,9 @@ def xml_paths():
     assert root.findtext("missing").is_none()
     assert root.findtext("missing", default="fallback").unwrap() == "fallback"
     assert root.findtext("g/b[c]", default="fallback").unwrap() == ""
-    auto namespaced = xml.parse("<r><n:a xmlns:n='https://example.invalid/ns' n:x='v'/></r>")
+    auto namespaced = xml.parse(
+        "<r><n:a xmlns:n='https://example.invalid/ns' n:x='v'/></r>",
+    )
     assert len(namespaced.findall("{https://example.invalid/ns}*")) == 1
     assert len(namespaced.findall("{*}a")) == 1
     dict[str, str] ns = {"q": "https://example.invalid/ns"}
@@ -493,7 +542,7 @@ def xml_serialization():
     assert xml.dumps(xml.element("br"), method="html") == "<br>"
     assert xml.dumps(xml.element("root"), short_empty_elements=False) == "<root></root>"
     assert xml.dumps(xml.element("root"), xml_declaration=True) == "<?xml version='1.0' encoding='utf-8'?>\n<root/>"
-    assert xml.tostring(tree).decode().contains("caf&#233; &#127757;")
+    assert str(xml.tostring(tree), "utf-8").contains("caf&#233; &#127757;")
     for encoding in ["utf-8", "utf-16", "utf-16le", "utf-16be", "latin-1", "ascii"]:
         auto output = xml.tostring(tree, encoding=encoding)
         assert xml.parse(output).findtext("c").unwrap() == "café 🌍"
@@ -523,7 +572,135 @@ def xml_serialization():
         return
     raise AssertionError("invalid XML PI data accepted")
 
+def xml_stream():
+    auto source = b"<?xml version='1.0'?><!DOCTYPE r [<!-- ]> -->]><r><b key='\xc3\xa9'>&amp;<![CDATA[\xf0\x9f\x8c\x8d]]></b>tail</r>"
+    for boundary in range(len(source) + 1):
+        auto p = xml.XMLPullParser(events=["start", "end"])
+        p.feed(source[:boundary])
+        auto first = p.read_events()
+        p.feed(source[boundary:])
+        auto root = p.close_()
+        first.extend(p.read_events())
+        assert len(first) == 4
+        assert first[0][0] == "start" and first[0][1].name == "r"
+        assert first[1][0] == "start" and first[1][1].get_attr("key").unwrap() == "é"
+        assert first[2][0] == "end" and first[2][1].text == "&🌍"
+        assert first[3][0] == "end" and first[3][1] is root
+        assert root[0].tail == "tail"
+        assert len(p.read_events()) == 0
+    auto bytewise = xml.XMLPullParser(events=["end"], retain_tree=False)
+    for index in range(len(source)):
+        bytewise.feed(source[index:index + 1])
+    assert len(bytewise.close_()) == 0
+    assert len(bytewise.read_events()) == 2
+    auto bad = xml.XMLPullParser()
+    bad.feed(b"<r><a>")
+    bool truncated = False
+    try:
+        bad.close_()
+    except xml.ParseError:
+        truncated = True
+    assert truncated
+
+    auto dir = fs.mkdtemp()
+    auto path = dir + "/test.xml"
+    try:
+        bool missing = False
+        try:
+            xml.parse_file(source=path)
+        except FileNotFoundError:
+            missing = True
+        assert missing
+        auto content = xml.XML(text="<a><b/></a>")
+        assert xml.fromstringlist(sequence=["<a>", "<b/>", "</a>"]).find("b").is_some()
+        xml.write(file=path, encoding="utf-8", element=content)
+        assert xml.parse_file(path).find("b").is_some()
+        with open(path, "rb") as handle:
+            assert xml.load(source=handle).find("b").is_some()
+        list[str] events = []
+        auto reader = xml.iterparse(events=["start", "end"], source=path)
+        for kind, node in reader:
+            events.append(kind + ":" + node.name)
+        assert ",".join(events) == "start:a,start:b,end:b,end:a"
+        assert reader.root.unwrap().name == "a"
+        os.remove(path)
+    finally:
+        os.rmdir(dir)
+
+def xml_review_errors():
+    for source, line, column, code in [("<a>\n  </b>", 2, 4, 7), ("<a/", 1, 0, 5), ("<a / >", 1, 4, 4), ("<a p:b='1'/>", 1, 3, 27), ("<a x='1' x='2'/>", 1, 9, 8), ("<a>x &missing;</a>", 1, 5, 11), ("<a>&#0;</a>", 1, 3, 14)]:
+        bool caught = False
+        try:
+            xml.parse(source)
+        except xml.ParseError as error:
+            caught = True
+            assert error.position == (line, column)
+            assert error.line == line and error.column == column
+            assert error.code == code
+            assert error.msg != ""
+            assert error.message.startswith(error.msg)
+        assert caught
+
+def xml_review_output():
+    auto source = xml.parse(
+        "<p:r xmlns:p='urn:main'><q:k xmlns:q='urn:other' p:attr='v'/><p:k/></p:r>",
+    )
+    str text = xml.tostring(
+        encoding="unicode",
+        default_namespace="urn:main",
+        element=source,
+    )
+    assert text.startswith("<r ")
+    assert text.contains("xmlns=\"urn:main\"")
+    auto parsed = xml.parse(text)
+    assert parsed.name == "r"
+    assert parsed.find(path="{urn:main}k").is_some()
+    assert parsed.find(path="{urn:other}k").unwrap().get_attr("{urn:main}attr").unwrap() == "v"
+    assert xml.parse(xml.tostring(source, default_namespace="urn:main")).namespace == "urn:main"
+    list[str] fragments = xml.tostringlist(
+        source,
+        "unicode",
+        default_namespace="urn:main",
+    )
+    assert fragments == [text]
+    auto dir = fs.mkdtemp()
+    auto path = dir + "/default.xml"
+    try:
+        xml.write(file=path, element=source, default_namespace="urn:main")
+        assert xml.parse_file(path).name == "r"
+        os.remove(path)
+    finally:
+        os.rmdir(dir)
+    bool invalid = False
+    try:
+        xml.tostring(xml.element("unqualified"), default_namespace="urn:main")
+    except ValueError:
+        invalid = True
+    assert invalid
+    auto br = xml.element("br").set_text("some <text>")
+    br.append(subelement=xml.element("b").set_text("nested"))
+    assert xml.dumps(br, method="html") == "<br>some &lt;text&gt;<b>nested</b>"
+    dict[str, str] replace = {"\n": "<NL>", "\r": "<CR>", "\t": "<TAB>", "z": "Z"}
+    assert xml.quoteattr(entities=replace, data="z\n\r\t") == "\"Z<NL><CR><TAB>\""
+
+def xml_review_stream():
+    assert xml.parse("<!DOCTYPE r [<!ENTITY\tx 'y'><!ELEMENT\nr EMPTY>]><r/>").name == "r"
+    auto parser = xml.XMLPullParser(retain_tree=False)
+    parser.feed(
+        b"<root><item><name>record</name></item><item><name>next</name></item></root>",
+    )
+    list[str] values = []
+    for event, node in parser.read_events():
+        if event == "end" and node.name == "item":
+            values.append(node.findtext(path="name").unwrap())
+    assert values == ["record", "next"]
+    assert len(parser.close_()) == 0
+
 def main():
+    xml_review_errors()
+    xml_review_output()
+    xml_review_stream()
+    xml_stream()
     xml_serialization()
     xml_mutation()
     xml_paths()

@@ -18,37 +18,65 @@ struct XmlElement:
     bool _resolved_namespace = False
     str _kind = "element"
 
-    def find(self, str name, Optional[dict[str, str]] namespaces = None) -> Optional[XmlElement]:
-        for hit in self.iterfind(name, namespaces):
+    def find(
+        self,
+        str path,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> Optional[XmlElement]:
+        for hit in self.iterfind(path, namespaces):
             return Optional.Some(hit)
         return Optional.None
 
-    def find_all(self, str name, Optional[dict[str, str]] namespaces = None) -> list[XmlElement]:
+    def find_all(
+        self,
+        str path,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> list[XmlElement]:
         list[XmlElement] result = []
-        for hit in self.iterfind(name, namespaces):
+        for hit in self.iterfind(path, namespaces):
             result.append(hit)
         return result
 
-    def findall(self, str path, Optional[dict[str, str]] namespaces = None) -> list[XmlElement]:
+    def findall(
+        self,
+        str path,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> list[XmlElement]:
         return self.find_all(path, namespaces)
 
-    def findtext(self, str path, Optional[str] default = None, Optional[dict[str, str]] namespaces = None) -> Optional[str]:
+    def findtext(
+        self,
+        str path,
+        Optional[str] default = None,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> Optional[str]:
         auto element = self.find(path, namespaces)
         if element.is_none():
             return default
         return Optional.Some(element.unwrap().text)
 
-    def iterfind(self, str path, Optional[dict[str, str]] namespaces = None) -> XmlPathIterator:
+    def iterfind(
+        self,
+        str path,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> XmlPathIterator:
         auto steps = __xml_path(path, namespaces)
         return XmlPathIterator(steps, [XmlPathWork(XmlPathNode(node=self), 0)], {})
 
     def iter(self, str tag = "*") -> XmlElementIterator:
-        return XmlElementIterator([XmlWalkFrame(node=self)], __xml_path_name(tag, None, False))
+        return XmlElementIterator(
+            [XmlWalkFrame(node=self)],
+            __xml_path_name(tag, None, False),
+        )
 
     def itertext(self) -> XmlTextIterator:
         return XmlTextIterator([XmlWalkFrame(node=self)])
 
-    def get_attr(self, str name, Optional[dict[str, str]] namespaces = None) -> Optional[str]:
+    def get_attr(
+        self,
+        str name,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> Optional[str]:
         auto query = __xml_lookup_name(name, namespaces, True)
         for attr in self.attrs:
             if __xml_matches(attr.name, attr.namespace, query):
@@ -148,18 +176,18 @@ struct XmlElement:
     def __iter__(self) -> XmlChildIterator:
         return XmlChildIterator(children=self.children)
 
-    def append(self, XmlElement child):
-        self.children.append(child)
+    def append(self, XmlElement subelement):
+        self.children.append(subelement)
 
-    def insert(self, int64 index, XmlElement child):
-        self.children.insert(index, child)
+    def insert(self, int64 index, XmlElement subelement):
+        self.children.insert(index, subelement)
 
     def extend(self, list[XmlElement] children):
         self.children.extend(children)
 
-    def remove(self, XmlElement child):
+    def remove(self, XmlElement subelement):
         for index in range(len(self.children)):
-            if self.children[index] is child:
+            if self.children[index] is subelement:
                 self.children.pop(index)
                 return
         raise ValueError("XML element is not a child")
@@ -170,8 +198,12 @@ struct XmlElement:
         self.text = ""
         self.tail = ""
 
-    def makeelement(self, str name, Optional[dict[str, str]] attrib = None) -> XmlElement:
-        return __xml_element(name, attrib)
+    def makeelement(
+        self,
+        str tag,
+        Optional[dict[str, str]] attrib = None,
+    ) -> XmlElement:
+        return __xml_element(tag, attrib)
 
     def copy(self) -> XmlElement:
         auto cloned = __xml_copy_fields(self)
@@ -211,8 +243,19 @@ struct XmlChildIterator:
 def __xml_copy_fields(XmlElement source) -> XmlElement:
     list[XmlAttr] attrs = []
     for attr in source.attrs:
-        attrs.append(XmlAttr(name=attr.name, value=attr.value, namespace=attr.namespace))
-    return XmlElement(name=source.name, namespace=source.namespace, text=source.text, attrs=attrs, children=[], tail=source.tail, _resolved_namespace=source._resolved_namespace, _kind=source._kind)
+        attrs.append(
+            XmlAttr(name=attr.name, value=attr.value, namespace=attr.namespace),
+        )
+    return XmlElement(
+        name=source.name,
+        namespace=source.namespace,
+        text=source.text,
+        attrs=attrs,
+        children=[],
+        tail=source.tail,
+        _resolved_namespace=source._resolved_namespace,
+        _kind=source._kind,
+    )
 
 def __xml_local(str name) -> str:
     auto colon = name.find(":")
@@ -220,7 +263,11 @@ def __xml_local(str name) -> str:
         return name
     return name[colon + 1:]
 
-def __xml_lookup_name(str query, Optional[dict[str, str]] namespaces, bool attribute) -> str:
+def __xml_lookup_name(
+    str query,
+    Optional[dict[str, str]] namespaces,
+    bool attribute,
+) -> str:
     if query.startswith("{"):
         auto end = query.find("}")
         if end < 1 or end == len(query) - 1:
@@ -301,28 +348,38 @@ def __xml_element(str name, Optional[dict[str, str]] attrib = None) -> XmlElemen
             node.set_attr(key, value)
     return node
 
-def __xml_subelement(XmlElement parent, str name, Optional[dict[str, str]] attrib = None) -> XmlElement:
+def __xml_subelement(
+    XmlElement parent,
+    str name,
+    Optional[dict[str, str]] attrib = None,
+) -> XmlElement:
     auto child = __xml_element(name, attrib)
     parent.children.append(child)
     return child
 
-def __xml_iselement(Any value) -> bool:
-    return isinstance(value, XmlElement)
+def __xml_iselement[T](T element) -> bool:
+    return isinstance(element, XmlElement)
 
 # Resolve a qualified name against the active namespace bindings.
-def __xml_resolve_ns(bytes c, str nm, str cdef, dict[str, str] cpre) -> str:
+def __xml_resolve_ns(
+    xml.Cursor c,
+    str nm,
+    str cdef,
+    dict[str, str] cpre,
+    int64 offset,
+) -> str:
     auto i = nm.find(":")
     if i < 0:
         return cdef
     auto uri = cpre.get(nm[0:i])
     if uri.is_none():
-        xml._lex_fail(c, "unbound namespace prefix")
+        xml._lex_fail(c, "unbound namespace prefix", 27, offset)
     return uri.unwrap_or("")
 
-def __xml_next(bytes c) -> int64:
+def __xml_next(xml.Cursor c) -> int64:
     auto kind = xml._lex_next(c)
     if kind < 0:
-        xml._lex_fail(c, "invalid XML")
+        xml._lex_fail(c, "invalid XML", 2, -1)
     return kind
 
 struct XmlBuildFrame:
@@ -331,53 +388,110 @@ struct XmlBuildFrame:
     str default_namespace
     set[str] seen
     list[str] text
+    int64 name_offset
+    list[int64] attr_offsets = []
+    Optional[XmlElement] last_child = None
 
     def finish_text(self):
         if len(self.text) == 0:
             return
         auto text = xml._join(self.text)
-        if len(self.node.children) == 0:
+        if self.last_child.is_none():
             self.node.text = text
         else:
-            self.node.children[-1].tail = text
+            self.last_child.unwrap().tail = text
         self.text.clear()
 
-    def bind(self, bytes cursor):
+    def bind(self, xml.Cursor cursor):
         bool copied = False
         auto xml_uri = "http://www.w3.org/XML/1998/namespace"
         auto xmlns_uri = "http://www.w3.org/2000/xmlns/"
-        for attr in self.node.attrs:
+        for index in range(len(self.node.attrs)):
+            auto attr = self.node.attrs[index]
             if attr.name == "xmlns":
                 if attr.value == xml_uri or attr.value == xmlns_uri:
-                    xml._lex_fail(cursor, "invalid default XML namespace")
+                    xml._lex_fail(
+                        cursor,
+                        "invalid default XML namespace",
+                        40,
+                        self.attr_offsets[index],
+                    )
                 self.default_namespace = attr.value
                 attr.namespace = xmlns_uri
             elif attr.name.startswith("xmlns:"):
                 auto prefix = attr.name[6:]
-                if prefix == "xmlns" or attr.value == "" or attr.value == xmlns_uri or (prefix == "xml") != (attr.value == xml_uri):
-                    xml._lex_fail(cursor, "invalid reserved XML namespace binding")
+                int64 code = 0
+                if prefix == "xml" and attr.value != xml_uri:
+                    code = 38
+                elif prefix == "xmlns":
+                    code = 39
+                elif attr.value == "":
+                    code = 28
+                elif attr.value == xmlns_uri or prefix != "xml" and attr.value == xml_uri:
+                    code = 40
+                if code != 0:
+                    xml._lex_fail(
+                        cursor,
+                        "invalid reserved XML namespace binding",
+                        code,
+                        self.attr_offsets[index],
+                    )
                 attr.namespace = xmlns_uri
                 if not copied:
                     self.prefixes = self.prefixes.copy()
                     copied = True
                 self.prefixes[prefix] = attr.value
         self.node._resolved_namespace = True
-        self.node.namespace = __xml_resolve_ns(cursor, self.node.name, self.default_namespace, self.prefixes)
+        self.node.namespace = __xml_resolve_ns(
+            cursor,
+            self.node.name,
+            self.default_namespace,
+            self.prefixes,
+            self.name_offset,
+        )
         set[str] expanded = set[str]()
-        for attr in self.node.attrs:
+        for index in range(len(self.node.attrs)):
+            auto attr = self.node.attrs[index]
             if attr.namespace != xmlns_uri:
-                attr.namespace = __xml_resolve_ns(cursor, attr.name, "", self.prefixes)
+                auto offset = self.attr_offsets[index]
+                attr.namespace = __xml_resolve_ns(
+                    cursor,
+                    attr.name,
+                    "",
+                    self.prefixes,
+                    offset,
+                )
                 auto key = "{" + attr.namespace + "}" + __xml_local(attr.name)
                 if key in expanded:
-                    xml._lex_fail(cursor, "duplicate expanded attribute name")
+                    xml._lex_fail(
+                        cursor,
+                        "duplicate expanded attribute name",
+                        8,
+                        offset,
+                    )
                 expanded.add(key)
 
 struct XmlBuildState:
     list[XmlBuildFrame] frames
     Optional[XmlElement] root = None
     bool has_doctype = False
+    bool retain_tree = True
+    Optional[list[str]] events = None
+    Optional[list[(str, XmlElement)]] queue = None
 
-    def accept(self, bytes c, int64 kind):
+    def emit(self, str event, XmlElement node):
+        if self.events.is_some() and event in self.events.unwrap():
+            self.queue.unwrap().append((event, node))
+
+    def end(self, XmlBuildFrame frame):
+        self.emit("end", frame.node)
+        self.frames.pop()
+        # Keep an entire record available through its end event. Only completed
+        # direct children of the document root are released.
+        if not self.retain_tree and len(self.frames) == 1:
+            self.frames[0].node.children.pop()
+
+    def accept(self, xml.Cursor c, int64 kind):
         auto count = len(self.frames)
         if count == 0:
             if kind == 9:
@@ -387,42 +501,71 @@ struct XmlBuildState:
                 return
             if kind == 1 and self.root.is_none():
                 auto node = __xml_raw_element(xml._lex_name(c))
-                dict[str, str] prefixes = {"xml": "http://www.w3.org/XML/1998/namespace"}
-                self.frames.append(XmlBuildFrame(node, prefixes, "", set[str](), []))
+                dict[str, str] prefixes = {
+                    "xml": "http://www.w3.org/XML/1998/namespace",
+                }
+                self.frames.append(
+                    XmlBuildFrame(
+                        node,
+                        prefixes,
+                        "",
+                        set[str](),
+                        [],
+                        xml._lex_offset(c),
+                    ),
+                )
                 self.root = Optional.Some(node)
                 return
             if kind == 0 and self.root.is_some():
                 return
-            xml._lex_fail(c, "expected exactly one document element")
+            auto code = 3 if kind == 0 else 9 if self.root.is_some() else 2
+            xml._lex_fail(c, "expected exactly one document element", code, -1)
             return
 
         auto frame = self.frames[count - 1]
         if kind == 2:
             auto name = xml._lex_name(c)
             if name in frame.seen:
-                xml._lex_fail(c, "duplicate attribute")
+                xml._lex_fail(c, "duplicate attribute", 8, -1)
             frame.seen.add(name)
+            frame.attr_offsets.append(xml._lex_offset(c))
             frame.node.attrs.append(XmlAttr(name=name, value=xml._lex_value(c)))
         elif kind == 3 or kind == 4:
             frame.bind(c)
+            self.emit("start", frame.node)
             if kind == 4:
-                self.frames.pop()
+                self.end(frame)
         elif kind == 1:
             if count >= 256:
-                xml._lex_fail(c, "XML exceeds the maximum depth of 256 elements")
+                xml._lex_fail(c, "XML exceeds the maximum depth of 256 elements", 2, -1)
             frame.finish_text()
             auto child = __xml_raw_element(xml._lex_name(c))
             frame.node.children.append(child)
-            self.frames.append(XmlBuildFrame(child, frame.prefixes, frame.default_namespace, set[str](), []))
+            frame.last_child = Optional.Some(child)
+            self.frames.append(
+                XmlBuildFrame(
+                    child,
+                    frame.prefixes,
+                    frame.default_namespace,
+                    set[str](),
+                    [],
+                    xml._lex_offset(c),
+                ),
+            )
         elif kind == 5 or kind == 7 or kind == 9:
             frame.text.append(xml._lex_value(c))
         elif kind == 6:
             if xml._lex_name(c) != frame.node.name:
-                xml._lex_fail(c, "mismatched closing tag")
+                xml._lex_fail(c, "mismatched closing tag", 7, -1)
             frame.finish_text()
-            self.frames.pop()
+            self.end(frame)
         else:
-            xml._lex_fail(c, "expected element content or a closing tag")
+            xml._lex_fail(
+                c,
+                "expected element content or a closing tag",
+                3 if kind == 0 else 2,
+                -1,
+            )
 
 def __xml_parse(str s, int64 raw) -> XmlElement:
     auto cursor = xml._lex_new(s, raw)
@@ -434,9 +577,15 @@ def __xml_parse(str s, int64 raw) -> XmlElement:
     state.accept(cursor, kind)
     return state.root.unwrap()
 
+struct XmlDumpTag:
+    bool has_body
+    dict[str, str] bindings
+    str close_name
+    str source_default
+
 struct XmlDumpFrame:
     XmlElement node
-    dict[str, str] bindings
+    XmlDumpTag tag
     int64 next_child = 0
 
 def __xml_put_attr(str name, str value, list[str] out):
@@ -445,70 +594,131 @@ def __xml_put_attr(str name, str value, list[str] out):
     out.append("=")
     out.append(xml._esc_attr(value))
 
-def __xml_put_open(XmlElement node, list[str] out, dict[str, str] inherited, bool short_empty, bool html) -> (bool, dict[str, str]):
+def __xml_dump_prefix(XmlElement node, dict[str, str] bindings) -> str:
+    int64 index = 0
+    while True:
+        auto prefix = "ns" + str(index)
+        bool occupied = prefix in bindings
+        for attr in node.attrs:
+            if attr.name.startswith(prefix + ":"):
+                occupied = True
+        if not occupied:
+            return prefix
+        index += 1
+    return ""
+
+def __xml_put_open(
+    XmlElement node,
+    list[str] out,
+    dict[str, str] inherited,
+    bool short_empty,
+    bool html,
+    str default_namespace,
+    str source_default,
+) -> XmlDumpTag:
     if node._kind == "comment":
         if node.text.contains("--") or node.text.endswith("-"):
             raise ValueError("invalid XML comment")
         out.append("<!--" + node.text + "-->")
-        return (False, inherited)
+        return XmlDumpTag(False, inherited, "", source_default)
     if node._kind == "pi":
         if not xml._valid_name(node.name) or node.name.lower() == "xml" or node.text.contains("?>"):
             raise ValueError("invalid XML processing instruction")
         auto target = node.name if node.text == "" else node.name + " " + node.text
         out.append("<?" + target + "?>")
-        return (False, inherited)
-    out.append("<")
-    out.append(node.name)
+        return XmlDumpTag(False, inherited, "", source_default)
     auto bindings = inherited
     bool copied = False
     for attr in node.attrs:
         if attr.name == "xmlns" or attr.name.startswith("xmlns:"):
+            if attr.name == "xmlns":
+                source_default = attr.value
+                if default_namespace != "":
+                    continue
             if not copied:
                 bindings = inherited.copy()
                 copied = True
             auto prefix = "" if attr.name == "xmlns" else attr.name[6:]
             bindings[prefix] = attr.value
-        __xml_put_attr(attr.name, attr.value, out)
-    if node._resolved_namespace:
-        auto colon = node.name.find(":")
-        auto prefix = "" if colon < 0 else node.name[:colon]
-        if bindings.get(prefix).unwrap_or("") != node.namespace:
-            if not copied:
-                bindings = inherited.copy()
-                copied = True
-            auto declaration = "xmlns" if prefix == "" else "xmlns:" + prefix
-            __xml_put_attr(declaration, node.namespace, out)
-            bindings[prefix] = node.namespace
+
+    auto name = node.name
+    auto colon = name.find(":")
+    auto prefix = "" if colon < 0 else name[:colon]
+    auto namespace = node.namespace
+    bool needs_binding = node._resolved_namespace
+    if default_namespace != "":
+        if not node._resolved_namespace:
+            namespace = source_default if colon < 0 else bindings.get(prefix).unwrap_or("")
+        if namespace == "":
+            raise ValueError("cannot use unqualified names with default_namespace")
+        for attr in node.attrs:
+            if attr.name != "xmlns" and not attr.name.contains(":"):
+                raise ValueError("cannot use unqualified names with default_namespace")
+        if namespace == default_namespace:
+            name = __xml_local(name)
+            prefix = ""
+        elif colon < 0:
+            prefix = __xml_dump_prefix(node, bindings)
+            name = prefix + ":" + name
+        needs_binding = True
+
+    out.append("<")
+    out.append(name)
+    for attr in node.attrs:
+        if attr.name != "xmlns" or default_namespace == "":
+            __xml_put_attr(attr.name, attr.value, out)
+
+    if default_namespace != "" and bindings.get("").unwrap_or("") != default_namespace:
+        if not copied:
+            bindings = inherited.copy()
+            copied = True
+        __xml_put_attr("xmlns", default_namespace, out)
+        bindings[""] = default_namespace
+    if needs_binding and bindings.get(prefix).unwrap_or("") != namespace:
+        if not copied:
+            bindings = inherited.copy()
+            copied = True
+        auto declaration = "xmlns" if prefix == "" else "xmlns:" + prefix
+        __xml_put_attr(declaration, namespace, out)
+        bindings[prefix] = namespace
     for attr in node.attrs:
         if attr.namespace != "" and attr.namespace != "http://www.w3.org/2000/xmlns/":
-            auto colon = attr.name.find(":")
-            auto prefix = attr.name[:colon]
-            if bindings.get(prefix).unwrap_or("") != attr.namespace:
+            auto attr_prefix = attr.name[:attr.name.find(":")]
+            if bindings.get(attr_prefix).unwrap_or("") != attr.namespace:
                 if not copied:
                     bindings = inherited.copy()
                     copied = True
-                __xml_put_attr("xmlns:" + prefix, attr.namespace, out)
-                bindings[prefix] = attr.namespace
-    auto tag = node.name.lower()
-    if node.namespace == "" and html and tag in {"area", "base", "basefont", "br", "col", "embed", "frame", "hr", "img", "input", "isindex", "link", "meta", "param", "source", "track", "wbr"}:
-        out.append(">")
-        return (False, bindings)
+                __xml_put_attr("xmlns:" + attr_prefix, attr.namespace, out)
+                bindings[attr_prefix] = attr.namespace
+
     if not html and short_empty and len(node.children) == 0 and node.text == "":
         out.append("/>")
-        return (False, bindings)
+        return XmlDumpTag(False, bindings, "", source_default)
     out.append(">")
+    auto tag = name.lower()
     if node.text != "":
-        if html and node.namespace == "" and (tag == "script" or tag == "style"):
+        if html and namespace == "" and (tag == "script" or tag == "style"):
             out.append(node.text)
         else:
             out.append(xml._esc_text(node.text))
-    return (True, bindings)
+    auto close_name = name
+    if html and namespace == "" and tag in {"area", "base", "basefont", "br", "col", "embed", "frame", "hr", "img", "input", "isindex", "link", "meta", "param", "source", "track", "wbr"}:
+        close_name = ""
+    return XmlDumpTag(True, bindings, close_name, source_default)
 
 def __xml_put_tail(XmlElement node, list[str] out):
     if node.tail != "":
         out.append(xml._esc_text(node.tail))
 
-def __xml_dumps(XmlElement e, bool xml_declaration = False, bool short_empty_elements = True, str method = "xml") -> str:
+def __xml_dumps(
+    XmlElement e,
+    bool xml_declaration = False,
+    bool short_empty_elements = True,
+    str method = "xml",
+    str default_namespace = "",
+) -> str:
+    if default_namespace == "http://www.w3.org/XML/1998/namespace" or default_namespace == "http://www.w3.org/2000/xmlns/":
+        raise ValueError("reserved URI cannot be used as default_namespace")
     if method == "text":
         return __xml_all_text(e) + e.tail
     if method != "xml" and method != "html":
@@ -519,27 +729,46 @@ def __xml_dumps(XmlElement e, bool xml_declaration = False, bool short_empty_ele
         parts.append("<?xml version='1.0' encoding='utf-8'?>\n")
     list[XmlDumpFrame] frames = []
     dict[str, str] base = {"xml": "http://www.w3.org/XML/1998/namespace"}
-    auto open, bindings = __xml_put_open(e, parts, base, short_empty_elements, html)
-    if open:
-        frames.append(XmlDumpFrame(node=e, bindings=bindings))
+    auto root_tag = __xml_put_open(
+        e,
+        parts,
+        base,
+        short_empty_elements,
+        html,
+        default_namespace,
+        "",
+    )
+    if root_tag.has_body:
+        frames.append(XmlDumpFrame(node=e, tag=root_tag))
     else:
         __xml_put_tail(e, parts)
     while len(frames) > 0:
         auto frame = frames[-1]
         if frame.next_child == len(frame.node.children):
-            parts.append("</")
-            parts.append(frame.node.name)
-            parts.append(">")
+            if frame.tag.close_name != "":
+                parts.append("</")
+                parts.append(frame.tag.close_name)
+                parts.append(">")
             __xml_put_tail(frame.node, parts)
             frames.pop()
         else:
             if len(frames) >= 256:
-                raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+                raise ValueError(
+                    "XML exceeds the maximum depth of 256 elements or contains a cycle",
+                )
             auto child = frame.node.children[frame.next_child]
             frame.next_child += 1
-            auto more, scope = __xml_put_open(child, parts, frame.bindings, short_empty_elements, html)
-            if more:
-                frames.append(XmlDumpFrame(node=child, bindings=scope))
+            auto tag = __xml_put_open(
+                child,
+                parts,
+                frame.tag.bindings,
+                short_empty_elements,
+                html,
+                default_namespace,
+                frame.tag.source_default,
+            )
+            if tag.has_body:
+                frames.append(XmlDumpFrame(node=child, tag=tag))
             else:
                 __xml_put_tail(child, parts)
     return xml._join(parts)
@@ -567,7 +796,9 @@ struct XmlElementIterator:
                 self._frames.pop()
             else:
                 if len(self._frames) >= 256:
-                    raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+                    raise ValueError(
+                        "XML exceeds the maximum depth of 256 elements or contains a cycle",
+                    )
                 auto child = frame.node.children[frame.next_child]
                 frame.next_child += 1
                 self._frames.append(XmlWalkFrame(node=child))
@@ -592,7 +823,9 @@ struct XmlTextIterator:
                     return (frame.node.tail, True)
             else:
                 if len(self._frames) >= 256:
-                    raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+                    raise ValueError(
+                        "XML exceeds the maximum depth of 256 elements or contains a cycle",
+                    )
                 auto child = frame.node.children[frame.next_child]
                 frame.next_child += 1
                 self._frames.append(XmlWalkFrame(node=child))
@@ -616,7 +849,11 @@ struct XmlPathStep:
     str query
     list[XmlPredicate] predicates
 
-def __xml_path_name(str name, Optional[dict[str, str]] namespaces, bool attribute) -> str:
+def __xml_path_name(
+    str name,
+    Optional[dict[str, str]] namespaces,
+    bool attribute,
+) -> str:
     auto query = __xml_lookup_name(name, namespaces, attribute)
     auto local = query
     if query.startswith("{"):
@@ -627,7 +864,19 @@ def __xml_path_name(str name, Optional[dict[str, str]] namespaces, bool attribut
         raise ValueError("invalid XML path name " + name)
     return query
 
-def __xml_predicate(str expression, Optional[dict[str, str]] namespaces) -> XmlPredicate:
+def __xml_position(str number) -> int64:
+    int64 result = 0
+    for char_text in number:
+        auto digit = ord(char_text) - 48
+        if digit < 0 or digit > 9 or result > (9223372036854775807 - digit) // 10:
+            raise ValueError("invalid or out-of-range XML path position")
+        result = result * 10 + digit
+    return result
+
+def __xml_predicate(
+    str expression,
+    Optional[dict[str, str]] namespaces,
+) -> XmlPredicate:
     auto expr = expression.strip()
     if expr == "last()":
         return XmlPredicate(axis="position", name="", position=-1)
@@ -635,12 +884,12 @@ def __xml_predicate(str expression, Optional[dict[str, str]] namespaces) -> XmlP
         auto offset = expr[7:].strip()
         if not offset.isdigit():
             raise ValueError("invalid last() offset in XML path")
-        auto distance = int64(offset)
+        auto distance = __xml_position(offset)
         if distance == 9223372036854775807:
             raise ValueError("last() offset is too large")
         return XmlPredicate(axis="position", name="", position=-1 - distance)
     if expr.isdigit():
-        auto position = int64(expr)
+        auto position = __xml_position(expr)
         if position < 1:
             raise ValueError("XML path positions start at 1")
         return XmlPredicate(axis="position", name="", position=position)
@@ -666,15 +915,25 @@ def __xml_predicate(str expression, Optional[dict[str, str]] namespaces) -> XmlP
         auto literal = expr[eq + 1:].strip()
         if len(literal) < 2:
             raise ValueError("XML path comparison requires a quoted string")
-        auto quote = literal[0]
-        if (quote != "'" and quote != "\"") or literal[-1] != quote or literal[1:-1].contains(quote):
+        auto quote = str(literal[0])
+        if quote != "'" and quote != "\"" or literal[-1] != quote or literal[1:-1].contains(quote):
             raise ValueError("invalid XML path string literal")
         value = literal[1:-1]
     if name == "." and op != "":
         return XmlPredicate(axis="text", name="", op=op, value=value)
     if name.startswith("@"):
-        return XmlPredicate(axis="attr", name=__xml_path_name(name[1:], namespaces, True), op=op, value=value)
-    return XmlPredicate(axis="child", name=__xml_path_name(name, namespaces, False), op=op, value=value)
+        return XmlPredicate(
+            axis="attr",
+            name=__xml_path_name(name[1:], namespaces, True),
+            op=op,
+            value=value,
+        )
+    return XmlPredicate(
+        axis="child",
+        name=__xml_path_name(name, namespaces, False),
+        op=op,
+        value=value,
+    )
 
 def __xml_path(str path, Optional[dict[str, str]] namespaces) -> list[XmlPathStep]:
     if path == "" or path.startswith("/"):
@@ -721,7 +980,7 @@ def __xml_path(str path, Optional[dict[str, str]] namespaces) -> list[XmlPathSte
                     uri = False
                 elif not uri:
                     if ch == "'" or ch == "\"":
-                        quote = ch
+                        quote = str(ch)
                     elif ch == "]":
                         break
                     elif ch == "[":
@@ -752,7 +1011,9 @@ struct XmlPathNode:
 
     def child(self, int64 slot) -> XmlPathNode:
         if self.depth >= 256:
-            raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+            raise ValueError(
+                "XML exceeds the maximum depth of 256 elements or contains a cycle",
+            )
         return XmlPathNode(self.node.children[slot], self, slot, self.depth + 1)
 
 def __xml_path_compare(str actual, XmlPredicate predicate) -> bool:
@@ -848,7 +1109,9 @@ struct XmlPathIterator:
                 auto child = work.hit.child(work.next_child)
                 work.next_child += 1
                 if step.axis == "descendant":
-                    self._work.append(XmlPathWork(hit=child, step=work.step, descending=True))
+                    self._work.append(
+                        XmlPathWork(hit=child, step=work.step, descending=True),
+                    )
                 elif __xml_path_matches(child, step):
                     self._work.append(XmlPathWork(child, work.step + 1))
         return (__xml_raw_element(""), False)
@@ -868,7 +1131,14 @@ def __xml_unescape(str data, Optional[dict[str, str]] entities = None) -> str:
     return text.replace("&amp;", "&")
 
 def __xml_quoteattr(str data, Optional[dict[str, str]] entities = None) -> str:
-    auto text = __xml_escape(data, entities).replace("\n", "&#10;").replace("\t", "&#9;").replace("\r", "&#13;")
+    dict[str, str] overrides = entities.unwrap_or({})
+    auto text = __xml_escape(data)
+    text = text.replace("\n", overrides.get("\n").unwrap_or("&#10;"))
+    text = text.replace("\r", overrides.get("\r").unwrap_or("&#13;"))
+    text = text.replace("\t", overrides.get("\t").unwrap_or("&#9;"))
+    for key, value in overrides.items():
+        if key != "\n" and key != "\r" and key != "\t":
+            text = text.replace(key, value)
     if not text.contains("\""):
         return "\"" + text + "\""
     if not text.contains("'"):
@@ -913,7 +1183,9 @@ def __xml_indent(XmlElement tree, str space = "  ", int64 level = 0):
             frames.pop()
         else:
             if len(frames) >= 256:
-                raise ValueError("XML exceeds the maximum depth of 256 elements or contains a cycle")
+                raise ValueError(
+                    "XML exceeds the maximum depth of 256 elements or contains a cycle",
+                )
             auto child = node.children[frame.next_child]
             frame.next_child += 1
             frames.append(XmlWalkFrame(node=child))
@@ -932,8 +1204,8 @@ def __xml_serialization_encoding(str encoding) -> str:
 
 def __xml_encoded(str text, str encoding) -> bytes:
     if encoding == "utf-8":
-        return text.encode()
-    list[int64] data = []
+        return bytes(text)
+    auto data = bytearray()
     if encoding.startswith("utf-16"):
         if encoding == "utf-16":
             data.append(255)
@@ -956,22 +1228,215 @@ def __xml_encoded(str text, str encoding) -> bytes:
                     data.append(ord(digit))
     return bytes(data)
 
-def __xml_utf16_word(list[int64] data, int64 word, bool big_endian):
+def __xml_utf16_word(bytearray data, int64 word, bool big_endian):
     auto low = word & 255
     auto high = word >> 8
     data.append(high if big_endian else low)
     data.append(low if big_endian else high)
 
-def __xml_tostring(XmlElement element, str encoding = "us-ascii", str method = "xml", Optional[bool] xml_declaration = None, bool short_empty_elements = True) -> bytes:
+def __xml_tostring(
+    XmlElement element,
+    str encoding = "us-ascii",
+    str method = "xml",
+    Optional[bool] xml_declaration = None,
+    bool short_empty_elements = True,
+    Optional[str] default_namespace = None,
+) -> bytes:
     auto codec = __xml_serialization_encoding(encoding)
-    auto declaration = xml_declaration.unwrap_or(codec != "us-ascii" and codec != "utf-8")
-    auto content = __xml_dumps(element, False, short_empty_elements, method)
+    auto declaration = xml_declaration.unwrap_or(
+        codec != "us-ascii" and codec != "utf-8",
+    )
+    auto content = __xml_dumps(
+        element,
+        False,
+        short_empty_elements,
+        method,
+        default_namespace.unwrap_or(""),
+    )
     if declaration and method == "xml":
         content = "<?xml version='1.0' encoding='" + codec + "'?>\n" + content
     return __xml_encoded(content, codec)
 
-def __xml_tostringlist(XmlElement element, str encoding = "us-ascii", str method = "xml", Optional[bool] xml_declaration = None, bool short_empty_elements = True) -> list[bytes]:
-    return [__xml_tostring(element, encoding, method, xml_declaration, short_empty_elements)]
+def __xml_tostring_unicode(
+    XmlElement element,
+    str encoding,
+    str method = "xml",
+    Optional[bool] xml_declaration = None,
+    bool short_empty_elements = True,
+    Optional[str] default_namespace = None,
+) -> str:
+    return __xml_dumps(
+        element,
+        xml_declaration.unwrap_or(False),
+        short_empty_elements,
+        method,
+        default_namespace.unwrap_or(""),
+    )
 
-def __xml_dump_stdout(XmlElement element):
-    print(__xml_dumps(element))
+def __xml_tostringlist(
+    XmlElement element,
+    str encoding = "us-ascii",
+    str method = "xml",
+    Optional[bool] xml_declaration = None,
+    bool short_empty_elements = True,
+    Optional[str] default_namespace = None,
+) -> list[bytes]:
+    return [
+        __xml_tostring(
+            element,
+            encoding,
+            method,
+            xml_declaration,
+            short_empty_elements,
+            default_namespace,
+        ),
+    ]
+
+def __xml_tostringlist_unicode(
+    XmlElement element,
+    str encoding,
+    str method = "xml",
+    Optional[bool] xml_declaration = None,
+    bool short_empty_elements = True,
+    Optional[str] default_namespace = None,
+) -> list[str]:
+    return [
+        __xml_tostring_unicode(
+            element,
+            encoding,
+            method,
+            xml_declaration,
+            short_empty_elements,
+            default_namespace,
+        ),
+    ]
+
+def __xml_dump_stdout(XmlElement elem):
+    print(__xml_dumps(elem))
+
+def __xml_fromstringlist(list[str] sequence) -> XmlElement:
+    return xml.parse(xml._join(sequence))
+
+def __xml_load(File source) -> XmlElement:
+    return xml.parse(source.read_bytes())
+
+def __xml_parse_file(str source) -> XmlElement:
+    with open(source, "rb") as stream:
+        return __xml_load(stream)
+
+def __xml_write(
+    XmlElement element,
+    str file,
+    str encoding = "us-ascii",
+    str method = "xml",
+    Optional[bool] xml_declaration = None,
+    bool short_empty_elements = True,
+    Optional[str] default_namespace = None,
+):
+    auto codec = "utf-8" if encoding.lower() == "unicode" else encoding
+    auto data = __xml_tostring(
+        element,
+        codec,
+        method,
+        xml_declaration,
+        short_empty_elements,
+        default_namespace,
+    )
+    with open(file, "wb") as stream:
+        stream.write_bytes(data)
+
+struct XmlPullParser:
+    xml.Cursor _cursor
+    XmlBuildState _state
+    bool _closed = False
+    bool _failed = False
+
+    def _pump(self, bytes data, bool finished):
+        if self._closed or self._failed:
+            raise ValueError("XML pull parser is closed")
+        try:
+            xml._stream_feed(self._cursor, data, 1 if finished else 0)
+            auto kind = __xml_next(self._cursor)
+            while kind != 10:
+                self._state.accept(self._cursor, kind)
+                if kind == 0:
+                    self._closed = True
+                    return
+                kind = __xml_next(self._cursor)
+        except xml.ParseError as error:
+            self._failed = True
+            raise error
+
+    def feed(self, bytes data):
+        self._pump(data, False)
+
+    def read_events(self) -> list[(str, XmlElement)]:
+        auto pending = self._state.queue.unwrap()
+        list[(str, XmlElement)] fresh = []
+        self._state.queue = Optional.Some(fresh)
+        return pending
+
+    def close_(self) -> XmlElement:
+        self._pump(b"", True)
+        return self._state.root.unwrap()
+
+def __xml_pull_parser(
+    Optional[list[str]] events = None,
+    bool retain_tree = True,
+) -> XmlPullParser:
+    auto kinds = events.unwrap_or(["end"]).copy()
+    for event in kinds:
+        if event != "start" and event != "end":
+            raise ValueError("unknown XML event " + event)
+    list[(str, XmlElement)] queue = []
+    auto state = XmlBuildState(
+        frames=[],
+        retain_tree=retain_tree,
+        events=Optional.Some(kinds),
+        queue=Optional.Some(queue),
+    )
+    return XmlPullParser(_cursor=xml._stream_new(), _state=state)
+
+struct XmlFileIterator:
+    File _file
+    XmlPullParser _parser
+    list[(str, XmlElement)] _pending
+    int64 _index = 0
+    bool _closed = False
+    Optional[XmlElement] root = None
+
+    def __iter__(self) -> XmlFileIterator:
+        return self
+
+    def close_(self):
+        if not self._closed:
+            self._closed = True
+            self._file.close_()
+
+    def __next__(self) -> ((str, XmlElement), bool):
+        while self._index >= len(self._pending):
+            if self._closed:
+                return (("", __xml_raw_element("")), False)
+            try:
+                auto chunk = self._file.read_bytes(8192)
+                if len(chunk) == 0:
+                    self.root = Optional.Some(self._parser.close_())
+                    self.close_()
+                else:
+                    self._parser.feed(chunk)
+                self._pending = self._parser.read_events()
+                self._index = 0
+            except Exception as error:
+                self.close_()
+                raise error
+        auto event = self._pending[self._index]
+        self._index += 1
+        return (event, True)
+
+def __xml_iterparse(
+    str source,
+    Optional[list[str]] events = None,
+    bool retain_tree = True,
+) -> XmlFileIterator:
+    auto parser = __xml_pull_parser(events, retain_tree)
+    return XmlFileIterator(_file=open(source, "rb"), _parser=parser, _pending=[])

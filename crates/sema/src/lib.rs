@@ -1242,7 +1242,6 @@ const BUILTINS: &[&str] = &[
     "statistics.StatisticsError",
     "argparse.ArgumentError",
     "json.JSONDecodeError",
-    "ParseError",
     "xml.ParseError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
@@ -1431,7 +1430,6 @@ fn is_exception_type(name: &str) -> bool {
             | "statistics.StatisticsError"
             | "argparse.ArgumentError"
             | "json.JSONDecodeError"
-            | "ParseError"
             | "xml.ParseError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
@@ -1506,7 +1504,6 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "statistics.StatisticsError"
         | "argparse.ArgumentError"
         | "json.JSONDecodeError"
-        | "ParseError"
         | "xml.ParseError"
         | "UnicodeDecodeError"
         | "UnicodeEncodeError"
@@ -9929,9 +9926,21 @@ impl Checker {
                     // ticket #299): bind each name to the matching element-type
                     // field when the element is a statically-known tuple;
                     // otherwise (e.g. an `Unknown` element) fall back to loose.
-                    Expr::Tuple(elems, _) => {
+                    Expr::Tuple(elems, target_span) => {
                         let field_tys = match &elem {
                             Ty::Tuple(ts) if ts.len() == elems.len() => Some(ts.clone()),
+                            Ty::Tuple(ts) => {
+                                self.error(
+                                    ErrorCode::ZAP4024,
+                                    format!(
+                                        "tuple loop target expects {} variables, found {}",
+                                        ts.len(),
+                                        elems.len()
+                                    ),
+                                    *target_span,
+                                );
+                                None
+                            }
                             _ => None,
                         };
                         for (i, e) in elems.iter().enumerate() {
@@ -10303,7 +10312,11 @@ impl Checker {
                     if let Some(b) = &ex.binding {
                         let bound_ty = match &ex.ty {
                             Some(Type::Named { name, .. })
-                                if !ex.is_star && matches!(name.as_str(), "json.JSONDecodeError" | "ParseError" | "xml.ParseError") =>
+                                if !ex.is_star
+                                    && matches!(
+                                        name.as_str(),
+                                        "json.JSONDecodeError" | "xml.ParseError"
+                                    ) =>
                             {
                                 Ty::Named(name.clone(), vec![])
                             }
@@ -12034,10 +12047,20 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
-                if matches!(&b, Ty::Named(class, _) if matches!(class.as_str(), "ParseError" | "xml.ParseError")) {
+                if matches!(&b, Ty::Named(class, _) if class == "xml.ParseError") {
                     match name.as_str() {
-                        "line" | "column" => return Ty::Int64,
-                        _ => {}
+                        "line" | "column" | "code" => return Ty::Int64,
+                        "message" | "msg" => return Ty::Str,
+                        "position" => return Ty::Tuple(vec![Ty::Int64, Ty::Int64]),
+                        "cause" | "exceptions" => {}
+                        _ => {
+                            self.error(
+                                ErrorCode::ZAP4065,
+                                format!("xml.ParseError has no attribute '{name}'"),
+                                *span,
+                            );
+                            return Ty::Unknown;
+                        }
                     }
                 }
                 if matches!(&b, Ty::Named(class, _) if class == "json.JSONDecodeError") {
@@ -14300,7 +14323,7 @@ impl Checker {
         // `new_queue(...)` (I#996, D-0202). Rewrite the callee up front so the
         // ordinary generic-call type-check below runs on the bare name; the
         // monomorphizer applies the twin rewrite on the lowering path.
-        let desugared = zapc_syntax::seam::desugar_seam_ctor_callee(callee);
+        let desugared = zapc_syntax::seam::desugar_seam_call_callee(callee, args);
         if let (Some(factory), false) = (&desugared, args.is_empty()) {
             let base = match factory {
                 Expr::Index { base, .. } => base.as_ref(),

@@ -2971,7 +2971,13 @@ is the SigV4 **CanonicalQueryString**: each key/value `quote`-encoded, the pairs
 sorted by encoded key then value and joined with `&`. `url` is **Experimental**
 (STABILITY.md §4.4).
 
-**Official packages** via the package manager (`sqlite3`, `xml`, `email`, …).
+**`xml` — XML documents (D-0085, #2106).** The bundled module parses
+XML 1.0 into a mixed-content tree and exposes namespace-aware ElementPath,
+deterministic serialization, file adapters, and UTF-8 pull parsing.
+Malformed input raises `xml.ParseError` with a line and column. See the
+[XML module guide](docs/XML.md) for signatures and limits.
+
+**Official packages** via the package manager (`sqlite3`, `email`, …).
 The concurrency model replaces Python threading/multiprocessing; the
 `threading` compat module and `import python` (interop) are rare relief valves.
 

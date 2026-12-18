@@ -3444,7 +3444,8 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             | "threading.ThreadHandle"
             | "http.Response"
             | "http.Request"
-            | "http.ResponseWriter" => Ok(Ty::Bytes),
+            | "http.ResponseWriter"
+            | "xml.Cursor" => Ok(Ty::Bytes),
             // The non-GC pool / subprocess handles (#2483) are `malloc` addresses
             // carried as an int64 word, as the http / process facets emit them.
             "http.Pool" | "process.PopenHandle" => Ok(Ty::I64),
@@ -25580,7 +25581,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // #2519: `UnicodeEncodeError` ⊂ ValueError (strict encode fault). Must
         // match the zaprt.c enum + zap_exception_parent.
         "UnicodeEncodeError" => 59,
-        "ParseError" | "xml.ParseError" => 60,
+        "xml.ParseError" => 60,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

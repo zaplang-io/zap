@@ -8309,7 +8309,7 @@ interface RCmp[L]:
 /// the user has already defined (so a program may still declare its own type of
 /// that name without a duplicate-definition error).
 pub fn prelude_items() -> Vec<crate::ast::Item> {
-    prelude_items_with_opts(true, true)
+    prelude_items_with_opts(true, true, true)
 }
 
 /// The type names the full prelude declares (computed once). A user type of one
@@ -8338,9 +8338,11 @@ pub fn prelude_type_names() -> &'static std::collections::HashSet<String> {
 /// prelude injection makes available.
 pub const STATS_PRELUDE_SRC: &str = include_str!("stats_prelude.zap");
 
-fn prelude_items_with_opts(gzip: bool, stats: bool) -> Vec<crate::ast::Item> {
+fn prelude_items_with_opts(gzip: bool, stats: bool, xml: bool) -> Vec<crate::ast::Item> {
     let mut source = PRELUDE_SRC.to_string();
-    source.push_str(include_str!("xml_prelude.zap"));
+    if xml {
+        source.push_str(include_str!("xml_prelude.zap"));
+    }
     if gzip {
         source.push('\n');
         source.push_str(include_str!("gzip_file.zap"));
@@ -8488,7 +8490,7 @@ pub fn signal_is_reserved(number: i64) -> bool {
 /// or scope-option key) — `"gc"` matches `Name("gc")` but not `Name("gc_total")`.
 /// A rare false positive (e.g. a string literal `"gc"`) only injects two unused
 /// declarations, which emit no code; it never changes observable behaviour.
-fn references_prelude(module: &Module) -> (bool, bool, bool) {
+fn references_prelude(module: &Module) -> (bool, bool, bool, bool) {
     const NEEDLES: &[&str] = &[
         "\"Signal\"",
         "\"MemStats\"",
@@ -8665,12 +8667,6 @@ fn references_prelude(module: &Module) -> (bool, bool, bool) {
         "\"ConcurrentStack\"",
         "\"CStackNode\"",
         "\"new_concurrent_stack\"",
-        // The `xml` core DOM (I#351, D-0085): `XmlElement`/`XmlAttr` and the
-        // `__xml_*` build/serialize helpers ship in the prelude, injected for any
-        // program that names the module or one of these types.
-        "\"xml\"",
-        "\"XmlElement\"",
-        "\"XmlAttr\"",
         // The scope-bound `arena` region allocator (#553, D-0158): the `@scoped`
         // `arena` struct ships in the prelude, injected for any program that names
         // it (`with arena(...) as a:`).
@@ -8782,10 +8778,24 @@ fn references_prelude(module: &Module) -> (bool, bool, bool) {
     let stats = ["\"statistics\"", "\"NormalDist\"", "\"LinearRegression\""]
         .iter()
         .any(|needle| dbg.contains(needle));
+    let xml = [
+        "\"xml\"",
+        "\"XmlElement\"",
+        "\"XmlAttr\"",
+        "\"XmlPullParser\"",
+        "\"XmlFileIterator\"",
+        "\"XmlPathIterator\"",
+        "\"XmlTextIterator\"",
+        "\"XmlChildIterator\"",
+        "\"XmlElementIterator\"",
+    ]
+    .iter()
+    .any(|needle| dbg.contains(needle));
     (
-        gzip || stats || NEEDLES.iter().any(|n| dbg.contains(n)),
+        gzip || stats || xml || NEEDLES.iter().any(|n| dbg.contains(n)),
         gzip,
         stats,
+        xml,
     )
 }
 
@@ -9001,7 +9011,7 @@ pub fn with_prelude(module: &Module) -> Module {
     // its interface are present for sema/lowering. Inert while the prelude
     // registers no derivable (the default today).
     let wants_json_derive = references_prelude_derivable(module);
-    let (references_prelude, gzip, stats) = references_prelude(module);
+    let (references_prelude, gzip, stats, xml) = references_prelude(module);
     let full = references_prelude || wants_json_derive;
     // `dict.get(key) -> Optional[V]` produces an `Optional` without the program
     // ever naming it. `references_implicit_optional` catches a parsed `.get(...)`
@@ -9045,7 +9055,7 @@ pub fn with_prelude(module: &Module) -> Module {
             span: module.span,
         };
     }
-    let prelude = prelude_items_with_opts(gzip, stats);
+    let prelude = prelude_items_with_opts(gzip, stats, xml);
     // Prelude *type* names the user has redefined (#689). A user type of the same
     // name shadows the prelude's (handled by the `Some(n)` arm below), but a
     // prelude helper *function* that references the shadowed type — e.g.

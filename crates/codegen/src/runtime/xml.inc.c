@@ -10,10 +10,11 @@
  * A flat, stateful pull-tokenizer over the UTF-8 source, mirroring the json
  * tokenizer (D-0059). The high-level tree build (`xml.parse`) and serialize walk
  * (`xml.dumps`) are Zap prelude functions that drive this cursor, so the runtime
- * never depends on the XmlElement layout. The tokenizer silently skips the XML
- * declaration / processing instructions / comments / DOCTYPE, emits CDATA as a
- * literal TEXT token, and decodes entities for TEXT and attribute values on
- * demand. The fragment-join step reuses `zap_json_join`. See design/0033-xml.md.
+ * never depends on the XmlElement layout. The tokenizer checks lexical XML
+ * rules, skips comments and processing instructions, and reports DOCTYPE and
+ * CDATA so the builder can enforce the document grammar. Byte input is decoded
+ * before tokenization. Pull input uses the same tokenizer after a readiness
+ * probe has found a complete lexical unit. See docs/XML.md.
  * ======================================================================== */
 
 enum {
@@ -27,6 +28,7 @@ enum {
     ZAP_XTOK_CDATA = 7,
     ZAP_XTOK_DOCTYPE = 8,
     ZAP_XTOK_SPACE = 9,
+    ZAP_XTOK_NEED = 10,
     ZAP_XTOK_ERR = -1
 };
 
@@ -51,8 +53,16 @@ typedef struct {
     int64_t nmlen;
     int64_t vloff;   /* current token value slice: byte offset into src->data  */
     int64_t vllen;
-    int64_t token_start;
+    int64_t token_start, tag_start, error_code;
     const char *error; /* static diagnostic string */
+    int stream, finished, first_unit, previous_cr;
+    int bom_seen, source_has_bom;
+    int pending_len, pending_need;
+    char pending[4];
+    int64_t ready, probe;
+    int probe_mode, probe_nested, probe_subset;
+    char probe_quote;
+    int64_t base_line, base_column;
     int64_t has_ent; /* value slice contains `&` entities to decode            */
 } ZapXmlLex;
 
@@ -121,13 +131,34 @@ int64_t zap_xml_valid_name(void *sp) {
     return s->len > 0 && zap_xml_name_end(s->data, s->len, 0) == s->len;
 }
 
-static int64_t zap_xml_bad(ZapXmlLex *lx, int64_t pos, const char *message) {
+/* Expat's error numbers for the XML fault categories this parser recognizes. */
+enum {
+    ZAP_XML_INVALID_TOKEN = 4, ZAP_XML_UNCLOSED_TOKEN = 5,
+    ZAP_XML_UNDEFINED_ENTITY = 11, ZAP_XML_BAD_CHAR_REF = 14,
+    ZAP_XML_MISPLACED_DECL = 17, ZAP_XML_UNKNOWN_ENCODING = 18,
+    ZAP_XML_INCORRECT_ENCODING = 19, ZAP_XML_UNCLOSED_CDATA = 20,
+    ZAP_XML_INVALID_DECL = 30,
+};
+
+static int64_t zap_xml_bad_code(ZapXmlLex *lx, int64_t pos, int64_t code, const char *message) {
     lx->token_start = pos;
+    lx->error_code = code;
     lx->error = message;
     return lx->kind = ZAP_XTOK_ERR;
 }
 
-static int64_t zap_xml_decode(const char *s, int64_t n, char *out, int attr);
+static int64_t zap_xml_bad(ZapXmlLex *lx, int64_t pos, const char *message) {
+    return zap_xml_bad_code(lx, pos, ZAP_XML_INVALID_TOKEN, message);
+}
+
+static int64_t zap_xml_decode(const char *s, int64_t n, char *out, int attr, int64_t *reference);
+
+static int64_t zap_xml_reference_error(ZapXmlLex *lx, int64_t offset, int64_t code) {
+    const char *message = code == ZAP_XML_UNDEFINED_ENTITY ? "undefined entity" :
+                          code == ZAP_XML_BAD_CHAR_REF ? "invalid character reference" :
+                          "invalid entity reference";
+    return zap_xml_bad_code(lx, offset, code, message);
+}
 
 typedef enum {
     ZAP_XML_UTF8, ZAP_XML_UTF16LE, ZAP_XML_UTF16BE, ZAP_XML_LATIN1, ZAP_XML_ASCII
@@ -257,7 +288,10 @@ static void zap_xml_prepare(ZapXmlLex *lx, int raw_bytes) {
     ZapXmlEncoding enc = ZAP_XML_UTF8;
     int64_t start = 0;
     int utf8_bom = zap_xml_match(d, n, 0, "\xef\xbb\xbf");
-    if (utf8_bom) start = 3;
+    if (utf8_bom) {
+        start = 3;
+        lx->source_has_bom = 1;
+    }
     if (raw_bytes && n >= 2) {
         const unsigned char *bytes = (const unsigned char *)d;
         if (bytes[0] == 0xff && bytes[1] == 0xfe) { enc = ZAP_XML_UTF16LE; start = 2; }
@@ -268,7 +302,7 @@ static void zap_xml_prepare(ZapXmlLex *lx, int raw_bytes) {
     const int utf16 = enc == ZAP_XML_UTF16LE || enc == ZAP_XML_UTF16BE;
     int64_t enc_start = 0, enc_len = 0;
     if (!utf16 && zap_xml_declaration(d, n, start, &enc_start, &enc_len) < 0) {
-        zap_xml_bad(lx, start, "invalid XML declaration");
+        zap_xml_bad_code(lx, start, ZAP_XML_INVALID_DECL, "invalid XML declaration");
         return;
     }
     if (!utf16 && raw_bytes && enc_len && !zap_xml_encoding_is(d + enc_start, enc_len, enc)) {
@@ -277,7 +311,7 @@ static void zap_xml_prepare(ZapXmlLex *lx, int raw_bytes) {
         } else if (!utf8_bom && zap_xml_encoding_is(d + enc_start, enc_len, ZAP_XML_ASCII)) {
             enc = ZAP_XML_ASCII;
         } else {
-            zap_xml_bad(lx, enc_start, "unsupported or conflicting XML encoding");
+            zap_xml_bad_code(lx, enc_start, ZAP_XML_UNKNOWN_ENCODING, "unsupported or conflicting XML encoding");
             return;
         }
     }
@@ -297,6 +331,12 @@ static void zap_xml_prepare(ZapXmlLex *lx, int raw_bytes) {
         if (enc == ZAP_XML_UTF8) end = zap_xml_read_utf8(d, n, i, &cp);
         if (utf16) end = zap_xml_read_utf16(d, n, i, enc, &cp);
         if (end < 0 || !zap_xml_char(cp) || (enc == ZAP_XML_ASCII && cp > 127)) {
+            if (out) {
+                lx->src = zap_str_new(out, written);
+                lx->len = written;
+                lx->source_has_bom = 0;
+                i = written;
+            }
             zap_xml_bad(lx, i, "invalid XML character or byte sequence");
             return;
         }
@@ -309,13 +349,14 @@ static void zap_xml_prepare(ZapXmlLex *lx, int raw_bytes) {
     if (out) {
         lx->src = zap_str_new(out, written);
         lx->len = written;
+        lx->source_has_bom = 0;
         start = 0;
     }
     int64_t body = zap_xml_declaration(lx->src->data, lx->len, start, &enc_start, &enc_len);
     if (body < 0) {
-        zap_xml_bad(lx, start, "invalid XML declaration");
+        zap_xml_bad_code(lx, start, ZAP_XML_INVALID_DECL, "invalid XML declaration");
     } else if (utf16 && enc_len && !zap_xml_encoding_is(lx->src->data + enc_start, enc_len, enc)) {
-        zap_xml_bad(lx, enc_start, "conflicting UTF-16 declaration");
+        zap_xml_bad_code(lx, enc_start, ZAP_XML_INCORRECT_ENCODING, "conflicting UTF-16 declaration");
     } else {
         lx->pos = body;
     }
@@ -328,6 +369,8 @@ void *zap_xml_lex_new(void *s, int64_t raw_bytes) {
     ZapStr *z = (ZapStr *)s;
     ZapXmlLex *lx = (ZapXmlLex *)zap_obj(&zap_desc_xmllex);
     lx->src = z;
+    lx->base_line = 1;
+    lx->first_unit = 1;
     lx->len = z->len;
     lx->pos = 0;
     lx->token_start = lx->pos;
@@ -341,6 +384,11 @@ void *zap_xml_lex_new(void *s, int64_t raw_bytes) {
     lx->has_ent = 0;
     zap_xml_prepare(lx, raw_bytes != 0);
     return lx;
+}
+
+static int zap_xml_dtd_keyword(const char *d, int64_t n, int64_t i, const char *word) {
+    int64_t end = i + (int64_t)strlen(word);
+    return end < n && zap_xml_match(d, n, i, word) && zap_xml_is_ws(d[end]);
 }
 
 /* Consume the external identifier and the optional internal subset without
@@ -388,10 +436,10 @@ static int64_t zap_xml_doctype_end(const char *d, int64_t n, int64_t i) {
                 int64_t name = i + 1;
                 i = zap_xml_name_end(d, n, name);
                 if (i == name || i == n || d[i++] != ';') return -1;
-            } else if (zap_xml_match(d, n, i, "<!ENTITY ") ||
-                       zap_xml_match(d, n, i, "<!NOTATION ") ||
-                       zap_xml_match(d, n, i, "<!ELEMENT ") ||
-                       zap_xml_match(d, n, i, "<!ATTLIST ")) {
+            } else if (zap_xml_dtd_keyword(d, n, i, "<!ENTITY") ||
+                       zap_xml_dtd_keyword(d, n, i, "<!NOTATION") ||
+                       zap_xml_dtd_keyword(d, n, i, "<!ELEMENT") ||
+                       zap_xml_dtd_keyword(d, n, i, "<!ATTLIST")) {
                 i += 2;
                 char quote = 0;
                 while (i < n && (quote || d[i] != '>')) {
@@ -416,6 +464,200 @@ static int64_t zap_xml_doctype_end(const char *d, int64_t n, int64_t i) {
     return i < n && d[i] == '>' ? i + 1 : -1;
 }
 
+enum {
+    ZAP_XML_PROBE_TEXT = 1, ZAP_XML_PROBE_TAG, ZAP_XML_PROBE_PI,
+    ZAP_XML_PROBE_COMMENT, ZAP_XML_PROBE_CDATA, ZAP_XML_PROBE_DOCTYPE,
+};
+
+/* The readiness probe visits each new byte once. It only locates a complete
+ * lexical unit; the regular cursor still validates every byte of that unit. */
+static int zap_xml_probe(ZapXmlLex *lx, const char *d, int64_t n) {
+    if (lx->finished || lx->pos < lx->ready) return 1;
+    if (lx->pos == n) return 0;
+    if (!lx->probe_mode) {
+        int64_t at = lx->pos;
+        lx->probe = at;
+        if (d[at] != '<') {
+            lx->probe_mode = ZAP_XML_PROBE_TEXT;
+        } else {
+            if (n - at < 2) return 0;
+            switch (d[at + 1]) {
+                case '?':
+                    lx->probe_mode = ZAP_XML_PROBE_PI;
+                    lx->probe += 2;
+                    break;
+                case '!':
+                    if (n - at < 3) return 0;
+                    if (d[at + 2] == '-') {
+                        if (n - at < 4) return 0;
+                        lx->probe_mode = ZAP_XML_PROBE_COMMENT;
+                        lx->probe += 4;
+                    } else if (d[at + 2] == '[') {
+                        if (n - at < 9) return 0;
+                        lx->probe_mode = ZAP_XML_PROBE_CDATA;
+                        lx->probe += 9;
+                    } else {
+                        if (n - at < 9) return 0;
+                        lx->probe_mode = ZAP_XML_PROBE_DOCTYPE;
+                        lx->probe += 9;
+                    }
+                    break;
+                default:
+                    lx->probe_mode = ZAP_XML_PROBE_TAG;
+                    lx->probe++;
+                    break;
+            }
+        }
+    }
+    while (lx->probe < n) {
+        int64_t i = lx->probe;
+        char ch = d[i];
+        int mode = lx->probe_mode;
+        if (mode == ZAP_XML_PROBE_TEXT) {
+            if (ch == '<') {
+                lx->ready = i;
+                break;
+            }
+        } else if (mode == ZAP_XML_PROBE_PI || lx->probe_nested == ZAP_XML_PROBE_PI) {
+            if (ch == '?' && n - i < 2) return 0;
+            if (zap_xml_match(d, n, i, "?>")) {
+                if (mode == ZAP_XML_PROBE_PI) {
+                    lx->ready = i + 2;
+                    break;
+                }
+                lx->probe += 2;
+                lx->probe_nested = 0;
+                continue;
+            }
+        } else if (mode == ZAP_XML_PROBE_COMMENT || lx->probe_nested == ZAP_XML_PROBE_COMMENT ||
+                   mode == ZAP_XML_PROBE_CDATA) {
+            int cdata = mode == ZAP_XML_PROBE_CDATA;
+            if (ch == (cdata ? ']' : '-') && n - i < 3) return 0;
+            if (zap_xml_match(d, n, i, cdata ? "]]>" : "-->")) {
+                if (!lx->probe_nested) {
+                    lx->ready = i + 3;
+                    break;
+                }
+                lx->probe += 3;
+                lx->probe_nested = 0;
+                continue;
+            }
+        } else if (lx->probe_quote) {
+            if (ch == lx->probe_quote) lx->probe_quote = 0;
+        } else if (ch == '"' || ch == '\'') {
+            lx->probe_quote = ch;
+        } else if (mode == ZAP_XML_PROBE_DOCTYPE && ch == '[') {
+            lx->probe_subset = 1;
+        } else if (mode == ZAP_XML_PROBE_DOCTYPE && ch == ']') {
+            lx->probe_subset = 0;
+        } else if (lx->probe_subset && ch == '<') {
+            if (n - i < 4) return 0;
+            if (zap_xml_match(d, n, i, "<!--")) {
+                lx->probe_nested = ZAP_XML_PROBE_COMMENT;
+                lx->probe += 4;
+                continue;
+            }
+            if (zap_xml_match(d, n, i, "<?")) {
+                lx->probe_nested = ZAP_XML_PROBE_PI;
+                lx->probe += 2;
+                continue;
+            }
+        } else if (ch == '>' && !lx->probe_subset) {
+            lx->ready = i + 1;
+            break;
+        }
+        lx->probe++;
+    }
+    if (lx->pos == lx->ready || lx->probe == n) return 0;
+    lx->probe_mode = 0;
+    lx->probe_nested = 0;
+    lx->probe_quote = 0;
+    lx->probe_subset = 0;
+    return 1;
+}
+
+static void zap_xml_advance_location(const char *d, int64_t count, int64_t *line,
+                                     int64_t *column) {
+    for (int64_t i = 0; i < count; i++) {
+        unsigned char ch = (unsigned char)d[i];
+        if (ch == '\r' || ch == '\n') {
+            if (ch == '\n' && i > 0 && d[i - 1] == '\r') continue;
+            (*line)++;
+            *column = 0;
+        } else if ((ch & 0xc0) != 0x80) {
+            (*column)++;
+        }
+    }
+}
+
+void *zap_xml_stream_new(void) {
+    ZapXmlLex *lx = zap_xml_lex_new(zap_str_new("", 0), 0);
+    lx->stream = 1;
+    return lx;
+}
+
+/* Consume each chunk once, carrying at most four bytes of an unfinished UTF-8
+ * scalar and one CR across calls. Compaction only drops tokens whose values
+ * have already been consumed by the prelude builder. */
+void zap_xml_stream_feed(void *h, void *chunk, int64_t finished) {
+    ZapXmlLex *lx = h;
+    ZapStr *bytes = chunk;
+    if (lx->finished || lx->kind == ZAP_XTOK_ERR) return;
+    if (lx->pos > 0) {
+        int64_t start = lx->source_has_bom ? 3 : 0;
+        zap_xml_advance_location(lx->src->data + start, lx->pos - start, &lx->base_line, &lx->base_column);
+        lx->source_has_bom = 0;
+        lx->len -= lx->pos;
+        memmove(lx->src->data, lx->src->data + lx->pos, (size_t)lx->len);
+        lx->ready = lx->ready > lx->pos ? lx->ready - lx->pos : 0;
+        lx->probe = lx->probe > lx->pos ? lx->probe - lx->pos : 0;
+        lx->pos = 0;
+    }
+    if (bytes->len > INT64_MAX - lx->len - 4) {
+        zap_xml_bad(lx, lx->len, "XML token is too large");
+        return;
+    }
+    int64_t need = lx->len + bytes->len + 4;
+    if (need > lx->src->len) {
+        int64_t cap = lx->src->len > 1024 ? lx->src->len : 1024;
+        while (cap < need && cap <= (INT64_MAX - (int64_t)sizeof(ZapStr)) / 2) cap *= 2;
+        if (cap < need) {
+            zap_xml_bad(lx, lx->len, "XML token is too large");
+            return;
+        }
+        ZapStr *buf = zap_str_alloc(cap);
+        memcpy(buf->data, lx->src->data, (size_t)lx->len);
+        lx->src = buf;
+    }
+    for (int64_t i = 0; i < bytes->len; i++) {
+        unsigned char ch = (unsigned char)bytes->data[i];
+        if (!lx->pending_len) {
+            lx->pending_need = ch < 128 ? 1 : ch < 0xe0 ? 2 : ch < 0xf0 ? 3 : 4;
+            if (ch >= 128 && (ch < 0xc2 || ch > 0xf4)) {
+                zap_xml_bad(lx, lx->len, "invalid XML stream UTF-8");
+                return;
+            }
+        } else if ((ch & 0xc0) != 0x80) {
+            zap_xml_bad(lx, lx->len, "invalid XML stream UTF-8");
+            return;
+        }
+        lx->pending[lx->pending_len++] = (char)ch;
+        if (lx->pending_len < lx->pending_need) continue;
+        uint32_t cp;
+        if (zap_xml_read_utf8(lx->pending, lx->pending_len, 0, &cp) < 0 || !zap_xml_char(cp)) {
+            zap_xml_bad(lx, lx->len, "invalid XML stream character");
+            return;
+        }
+        if (!(lx->previous_cr && cp == '\n')) {
+            lx->len += zap_xml_utf8(cp == '\r' ? '\n' : cp, lx->src->data + lx->len);
+        }
+        lx->previous_cr = cp == '\r';
+        lx->pending_len = 0;
+    }
+    lx->finished = finished != 0;
+    if (lx->finished && lx->pending_len) zap_xml_bad(lx, lx->len, "incomplete XML stream UTF-8");
+}
+
 /* Advance to and classify the next token; returns (and stores) its kind. `d` is
  * re-derived from the traced source on entry and is never cached across a call. */
 int64_t zap_xml_lex_next(void *h) {
@@ -437,6 +679,10 @@ int64_t zap_xml_lex_next(void *h) {
             lx->in_tag = 0;
             return lx->kind = ZAP_XTOK_SCLOSE;
         }
+        if (i == n || (d[i] == '/' && i == n - 1))
+            return zap_xml_bad_code(lx, lx->tag_start, ZAP_XML_UNCLOSED_TOKEN, "unterminated start tag");
+        if (d[i] == '/')
+            return zap_xml_bad(lx, i + 1, "expected '>' immediately after '/'");
         int64_t ne = zap_xml_name_end(d, n, i);
         if (ne == i || i == lx->pos)
             return zap_xml_bad(lx, i, "expected a space and attribute or the end of the start tag");
@@ -451,8 +697,9 @@ int64_t zap_xml_lex_next(void *h) {
         while (j < n && d[j] != quote && d[j] != '<') j++;
         if (j == n || d[j] != quote)
             return zap_xml_bad(lx, j, "invalid or unterminated attribute value");
-        if (zap_xml_decode(d + vs, j - vs, NULL, 1) < 0)
-            return zap_xml_bad(lx, vs, "invalid entity reference");
+        int64_t reference = 0;
+        int64_t decoded = zap_xml_decode(d + vs, j - vs, NULL, 1, &reference);
+        if (decoded < 0) return zap_xml_reference_error(lx, vs + reference, -decoded);
         lx->nmoff = i;
         lx->nmlen = ne - i;
         lx->vloff = vs;
@@ -464,7 +711,28 @@ int64_t zap_xml_lex_next(void *h) {
 
     for (;;) {
         int64_t i = lx->pos;
+        if (lx->stream && lx->first_unit && !lx->bom_seen &&
+            zap_xml_match(d, n, i, "\xef\xbb\xbf")) {
+            lx->bom_seen = 1;
+            lx->source_has_bom = 1;
+            lx->pos += 3;
+            if (lx->pos == n && !lx->finished) return ZAP_XTOK_NEED;
+            i = lx->pos;
+        }
+        if (lx->stream && !zap_xml_probe(lx, d, n)) return ZAP_XTOK_NEED;
         lx->token_start = i;
+        if (lx->stream && lx->first_unit) {
+            int64_t encoding = 0, size = 0;
+            int64_t start = zap_xml_declaration(d, n, i, &encoding, &size);
+            if (start < 0) return zap_xml_bad_code(lx, i, ZAP_XML_INVALID_DECL, "invalid XML declaration");
+            if (size && !zap_xml_encoding_is(d + encoding, size, ZAP_XML_UTF8))
+                return zap_xml_bad_code(lx, encoding, ZAP_XML_INCORRECT_ENCODING, "XML pull parsing requires UTF-8");
+            lx->first_unit = 0;
+            if (start != i) {
+                lx->pos = start;
+                continue;
+            }
+        }
         if (i == n) return lx->kind = ZAP_XTOK_END;
         if (d[i] != '<') {
             int64_t j = i;
@@ -473,8 +741,9 @@ int64_t zap_xml_lex_next(void *h) {
                     return zap_xml_bad(lx, j, "unexpected CDATA terminator");
                 j++;
             }
-            if (zap_xml_decode(d + i, j - i, NULL, 0) < 0)
-                return zap_xml_bad(lx, i, "invalid entity reference");
+            int64_t reference = 0;
+            int64_t decoded = zap_xml_decode(d + i, j - i, NULL, 0, &reference);
+            if (decoded < 0) return zap_xml_reference_error(lx, i + reference, -decoded);
             lx->vloff = i;
             lx->vllen = j - i;
             lx->has_ent = 1;
@@ -485,11 +754,11 @@ int64_t zap_xml_lex_next(void *h) {
             int64_t target = i + 2;
             int64_t j = zap_xml_name_end(d, n, target);
             if (zap_xml_ascii_eq(d + target, j - target, "xml"))
-                return zap_xml_bad(lx, i, "XML declaration must be at the start");
+                return zap_xml_bad_code(lx, i, ZAP_XML_MISPLACED_DECL, "XML declaration must be at the start");
             if (j == target || (j < n && !zap_xml_is_ws(d[j]) && !zap_xml_match(d, n, j, "?>")))
                 return zap_xml_bad(lx, j, "invalid processing instruction");
             while (j < n && !zap_xml_match(d, n, j, "?>")) j++;
-            if (j == n) return zap_xml_bad(lx, i, "unterminated processing instruction");
+            if (j == n) return zap_xml_bad_code(lx, i, ZAP_XML_UNCLOSED_TOKEN, "unterminated processing instruction");
             lx->pos = j + 2;
             continue;
         }
@@ -505,7 +774,7 @@ int64_t zap_xml_lex_next(void *h) {
             int64_t cs = i + 9;
             int64_t ce = cs;
             while (ce < n && !zap_xml_match(d, n, ce, "]]>")) ce++;
-            if (ce == n) return zap_xml_bad(lx, i, "unterminated CDATA section");
+            if (ce == n) return zap_xml_bad_code(lx, n, ZAP_XML_UNCLOSED_CDATA, "unterminated CDATA section");
             lx->vloff = cs;
             lx->vllen = ce - cs;
             lx->has_ent = 0;
@@ -528,34 +797,45 @@ int64_t zap_xml_lex_next(void *h) {
             int64_t j = zap_xml_skip_ws(d, n, ne);
             if (j == n || d[j] != '>')
                 return zap_xml_bad(lx, j, "expected '>' after closing name");
+            lx->token_start = ns;
             lx->pos = j + 1;
             return lx->kind = ZAP_XTOK_CLOSE;
         }
+        lx->tag_start = i;
         lx->pos = ne;
         lx->in_tag = 1;
         return lx->kind = ZAP_XTOK_OPEN;
     }
 }
 
-/* The source stays available for diagnostics while the cursor is live. */
-void zap_xml_lex_fail(void *h, void *fallback) {
+typedef struct {
+    ZapStr *msg;
+    int64_t line, column, code;
+} ZapXmlError;
+
+static const int32_t zap_off_xmlerror[] = {(int32_t)offsetof(ZapXmlError, msg)};
+static const ZapTypeDesc zap_desc_xmlerror = {
+    (int64_t)sizeof(ZapXmlError), ZAP_TD_PRECISE, 1, zap_off_xmlerror
+};
+
+int64_t zap_xml_lex_offset(void *h) { return ((ZapXmlLex *)h)->token_start; }
+
+/* The start tag's name and attribute offsets remain valid until its final
+ * token, even in pull mode, which only exposes complete start tags. */
+void zap_xml_lex_fail(void *h, void *fallback, int64_t code, int64_t offset) {
     ZapXmlLex *lx = h;
     ZapStr *message = fallback;
-    if (lx->error) message = zap_str_new(lx->error, (int64_t)strlen(lx->error));
-    int64_t line = 1;
-    int64_t column = 0;
-    const char *d = lx->src->data;
-    int64_t start = zap_xml_match(d, lx->len, 0, "\xef\xbb\xbf") ? 3 : 0;
-    for (int64_t i = start; i < lx->token_start; i++) {
-        unsigned char ch = (unsigned char)d[i];
-        if (ch == '\r' || ch == '\n') {
-            if (ch == '\n' && i > start && d[i - 1] == '\r') continue;
-            line++;
-            column = 0;
-        } else if ((ch & 0xc0) != 0x80) {
-            column++;
-        }
+    if (lx->error) {
+        message = zap_str_new(lx->error, (int64_t)strlen(lx->error));
+        code = lx->error_code;
     }
+    if (offset < 0 || offset > lx->len) offset = lx->token_start;
+    int64_t line = lx->base_line;
+    int64_t column = lx->base_column;
+    const char *d = lx->src->data;
+    int64_t start = lx->source_has_bom ? 3 : 0;
+    if (offset >= start)
+        zap_xml_advance_location(d + start, offset - start, &line, &column);
     char suffix[96];
     int len = snprintf(suffix, sizeof suffix, ": line %lld, column %lld",
                        (long long)line, (long long)column);
@@ -564,21 +844,33 @@ void zap_xml_lex_fail(void *h, void *fallback) {
     memcpy(display + message->len, suffix, (size_t)len);
     void *exc = zap_exception_new(ZAP_EXC_XML_PARSE_ERROR,
                                   zap_str_new(display, message->len + len));
-    int64_t *location = zap_buf(2 * sizeof *location);
-    location[0] = line;
-    location[1] = column;
-    zap_exception_set_payload(exc, location);
+    ZapXmlError *payload = zap_obj(&zap_desc_xmlerror);
+    payload->msg = message;
+    payload->line = line;
+    payload->column = column;
+    payload->code = code;
+    zap_exception_set_payload(exc, payload);
     zap_panic(exc);
 }
 
 int64_t zap_xml_error_line(void *exc) {
-    int64_t *location = zap_exception_payload(exc);
-    return location ? location[0] : 1;
+    ZapXmlError *payload = zap_exception_payload(exc);
+    return payload ? payload->line : 1;
 }
 
 int64_t zap_xml_error_column(void *exc) {
-    int64_t *location = zap_exception_payload(exc);
-    return location ? location[1] : 0;
+    ZapXmlError *payload = zap_exception_payload(exc);
+    return payload ? payload->column : 0;
+}
+
+int64_t zap_xml_error_code(void *exc) {
+    ZapXmlError *payload = zap_exception_payload(exc);
+    return payload ? payload->code : 0;
+}
+
+void *zap_xml_error_msg(void *exc) {
+    ZapXmlError *payload = zap_exception_payload(exc);
+    return payload ? payload->msg : zap_exception_message(exc);
 }
 
 /* The current token's name (OPEN / ATTR / CLOSE). The source pointer is re-derived
@@ -620,7 +912,7 @@ static int zap_xml_char(uint32_t cp) {
 
 /* Decode references or validate them when out is NULL. An error is terminal,
  * so repeated ampersands or long digit sequences still take linear time. */
-static int64_t zap_xml_decode(const char *s, int64_t n, char *out, int attr) {
+static int64_t zap_xml_decode(const char *s, int64_t n, char *out, int attr, int64_t *reference) {
     int64_t o = 0;
     for (int64_t i = 0; i < n;) {
         uint32_t cp;
@@ -630,6 +922,7 @@ static int64_t zap_xml_decode(const char *s, int64_t n, char *out, int attr) {
             i++;
             continue;
         }
+        if (reference) *reference = i;
         if (zap_xml_match(s, n, i, "&lt;")) { cp = '<'; i += 4; }
         else if (zap_xml_match(s, n, i, "&gt;")) { cp = '>'; i += 4; }
         else if (zap_xml_match(s, n, i, "&amp;")) { cp = '&'; i += 5; }
@@ -646,14 +939,17 @@ static int64_t zap_xml_decode(const char *s, int64_t n, char *out, int attr) {
                 unsigned digit = (c >= '0' && c <= '9') ? (unsigned)(c - '0') :
                                  (c >= 'a' && c <= 'f') ? (unsigned)(c - 'a' + 10) :
                                  (c >= 'A' && c <= 'F') ? (unsigned)(c - 'A' + 10) : 16;
-                if (digit >= base) return -1;
+                if (digit >= base) return -ZAP_XML_INVALID_TOKEN;
                 cp = cp * base + digit;
-                if (cp > 0x10ffff) return -1;
+                if (cp > 0x10ffff) return -ZAP_XML_BAD_CHAR_REF;
             }
-            if (i == start || i == n || !zap_xml_char(cp)) return -1;
+            if (i == start || i == n) return -ZAP_XML_INVALID_TOKEN;
+            if (!zap_xml_char(cp)) return -ZAP_XML_BAD_CHAR_REF;
             i++;
         } else {
-            return -1;
+            int64_t name = zap_xml_name_end(s, n, i + 1);
+            if (name > i + 1 && name < n && s[name] == ';') return -ZAP_XML_UNDEFINED_ENTITY;
+            return -ZAP_XML_INVALID_TOKEN;
         }
         char scratch[4];
         o += zap_xml_utf8(cp, out ? out + o : scratch);
@@ -670,7 +966,7 @@ void *zap_xml_lex_value(void *h) {
         return zap_str_new(lx->src->data + lx->vloff, lx->vllen);
     }
     char *out = (char *)zap_buf(lx->vllen > 0 ? lx->vllen : 1);
-    int64_t o = zap_xml_decode(lx->src->data + lx->vloff, lx->vllen, out, lx->kind == ZAP_XTOK_ATTR);
+    int64_t o = zap_xml_decode(lx->src->data + lx->vloff, lx->vllen, out, lx->kind == ZAP_XTOK_ATTR, NULL);
     return zap_str_new(out, o);
 }
 

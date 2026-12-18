@@ -120,6 +120,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   threading handles are distinct opaque types, and module `_*` internals are
   prelude-only
   ([#2483](decisions/stdlib/2483-opaque-native-handles.md)).
+- **Standard library XML parity** (#2106) — strict XML 1.0 parsing, mixed
+  content, namespaces, ElementPath, deterministic serialization, and pull
+  parsing. See the [XML decision](decisions/stdlib/2106-xml-parity.md).
 - **Standard library JSON parity** (#1795) — strict encoding, positioned
   decode errors, formatting, native values, DOM operations, and stream and
   prefix APIs. See the [JSON contract](design/0010-json.md#2-dynamic-dom--jsonvalue).

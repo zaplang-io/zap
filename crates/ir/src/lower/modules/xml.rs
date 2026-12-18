@@ -1,12 +1,8 @@
 //! `xml` module — lowering facet (ticket #351, D-0085).
 //!
-//! `xml.parse(s)` / `xml.dumps(e)` / `xml.element(name)` lower to the Zap prelude
-//! builders `__xml_parse` / `__xml_dumps` / `__xml_element` (which construct and
-//! walk the `XmlElement` tree via ordinary struct/list/dict ops, keeping layout
-//! knowledge out of the runtime). The internal `xml._lex_*` cursor primitives and
-//! the serializer helpers (`_esc_text`/`_esc_attr`/`_join`) lower to the
-//! `zap_xml_*` C runtime in `zaprt.c`. `str`/`bytes`/cursor-handle/list values
-//! are all pointers.
+//! Content parsing calls the prelude with an encoding flag based on the input
+//! type. Other public functions run as ordinary prelude calls. The underscore
+//! seams lower to the C tokenizer and helpers, keeping DOM layout in Zap.
 
 use zapc_syntax::ast;
 
@@ -17,52 +13,41 @@ use crate::lower::{err, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "xml", lower };
 
-/// Lower a call whose result is the compiler-known `XmlElement` struct, built by
-/// a prelude function (`__xml_parse` / `__xml_element`).
-fn call_xml_element(
-    lowerer: &mut FnLower,
-    func: &str,
-    args: Vec<Value>,
-) -> Result<(Value, Ty), LowerError> {
-    let sid = lowerer
-        .ctx
-        .ids
-        .get("XmlElement")
-        .copied()
-        .ok_or_else(|| err("XmlElement unavailable (built-in prelude missing)"))?;
-    let d = lowerer.new_value(Ty::Struct(sid));
-    lowerer.emit(Inst::Call {
-        dest: Some(d),
-        func: func.to_string(),
-        args,
-    });
-    Ok((d, Ty::Struct(sid)))
-}
-
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    // xml.parse(s) -> XmlElement / xml.element(name) -> XmlElement: call the
-    // prelude builders, whose result type is the compiler-known `XmlElement`.
-    if method == "parse" {
-        let (s, ty) = lowerer.expr(&args[0].value)?;
+    if matches!(method, "parse" | "fromstring" | "XML") {
+        let (source, ty) = lowerer.expr(&args[0].value)?;
         let raw = lowerer.iconst(Ty::I64, i64::from(ty == Ty::Bytes));
-        return Ok(Some(call_xml_element(lowerer, "__xml_parse", vec![s, raw])?));
+        let sid = lowerer
+            .ctx
+            .ids
+            .get("XmlElement")
+            .copied()
+            .ok_or_else(|| err("XmlElement unavailable (built-in prelude missing)"))?;
+        return Ok(Some(call_ret(
+            lowerer,
+            "__xml_parse",
+            vec![source, raw],
+            Ty::Struct(sid),
+            true,
+        )));
     }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
         // Tokenizer cursor primitives.
-        // The lexer cursor handle is an opaque GC pointer sema types as `bytes`;
-        // the IR agrees (`Ty::Bytes`) for sema/IR type consistency now that
-        // `bytes`/`str` are distinct `Elem` kinds (#1074, D-0241).
+        // The opaque xml.Cursor lowers to one GC pointer word.
         "_lex_new" => call_ret(lowerer, "zap_xml_lex_new", a, Ty::Bytes, false),
         "_lex_next" => call_ret(lowerer, "zap_xml_lex_next", a, Ty::I64, false),
         "_lex_name" => call_ret(lowerer, "zap_xml_lex_name", a, Ty::Ptr, false),
         "_lex_value" => call_ret(lowerer, "zap_xml_lex_value", a, Ty::Ptr, false),
+        "_lex_offset" => call_ret(lowerer, "zap_xml_lex_offset", a, Ty::I64, false),
         "_lex_fail" => call_void(lowerer, "zap_xml_lex_fail", a, true),
         "_valid_name" => call_bool(lowerer, "zap_xml_valid_name", a),
+        "_stream_new" => call_ret(lowerer, "zap_xml_stream_new", a, Ty::Bytes, false),
+        "_stream_feed" => call_void(lowerer, "zap_xml_stream_feed", a, false),
         // Serializer helpers (text/attr escaping, fragment join).
         "_esc_text" => call_ret(lowerer, "zap_xml_esc_text", a, Ty::Ptr, false),
         "_esc_attr" => call_ret(lowerer, "zap_xml_esc_attr", a, Ty::Ptr, false),

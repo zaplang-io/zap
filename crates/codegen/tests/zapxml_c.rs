@@ -10,7 +10,14 @@ fn xml_runtime_c_unit_test() {
     let bin = Path::new(env!("CARGO_TARGET_TMPDIR")).join("zapxml_test");
     let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
     let compile = Command::new(cc)
-        .args(["-std=c11", "-Wall", "-Wextra", "-fsanitize=address,undefined"])
+        .args([
+            "-std=c11",
+            "-O1",
+            "-Werror",
+            "-Wall",
+            "-Wextra",
+            "-fsanitize=address,undefined",
+        ])
         .arg(root.join("tests/zapxml_test.c"))
         .arg("-o")
         .arg(&bin)
