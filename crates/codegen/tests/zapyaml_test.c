@@ -106,6 +106,9 @@ int main(void) {
     parsed("x: |+\n  text # data\n\nq: >-\n  one\n  two\nz: 'line\n  break'\n",
            "{\"x\":\"text # data\\u000a\\u000a\",\"q\":\"one two\",\"z\":\"line break\"}");
     parsed("x: \"\\x41\\0\\a\\ \\N\\U0001F600\t\"\n", "{\"x\":\"A\\u0000\\u0007 \xc2\x85\xf0\x9f\x98\x80\\u0009\"}");
+    parsed("? a\n: 1", "{\"a\":1}");
+    parsed("'{a}'", "\"{a}\"");
+    parsed("'<<': 1", "{\"<<\":1}");
     const char *invalid[] = {"a: 1\nb", "a: 1\n- b", "- a\n-2\n- c", "a:\n    b: 1\n  c: 2",
         "  a: 1\nb: 2", "a: 1\n...\nb: 2", "a: 'abc", "a: 'abc' junk",
         "a: \"x\", \"admin\": true", "- \"x\", \"y\"", "a: [1], \"admin\": true", "[1, 2",
@@ -114,6 +117,17 @@ int main(void) {
         "%YAML 1.1\n---\na: 1", "%TAG !foo! tag:example.com,2026:\n---\na: 1"};
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) rejects(invalid[i], 0, NULL);
     rejects("a: 1\n---\nb: 2", 0, "expected one");
+    rejects("a: &x 1\nb: *x", 0, "anchors");
+    rejects("a: *missing", 0, "aliases");
+    rejects("[*missing]", 0, "aliases");
+    rejects("&x [*x]", 0, "anchors");
+    rejects("<<: {a: 1}", 0, "merge keys");
+    rejects("{<<: {a: 1}}", 0, "merge keys");
+    rejects("a: !!str 1", 0, "tags");
+    rejects("a: !!int '3'", 0, "tags");
+    rejects("[!!binary aGk=]", 0, "tags");
+    rejects("!!set {a, b}", 0, "tags");
+    rejects("!!python/object/apply:os.system [id]", 0, "tags");
     depth_limits();
     encoding_and_marks();
     quote_round_trip();
