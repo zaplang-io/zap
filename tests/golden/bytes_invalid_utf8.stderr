@@ -1,1 +1,1 @@
-Uncaught exception: 'utf-8' codec can't decode byte: invalid UTF-8
+'utf-8' codec can't decode byte 0xff in position 0: invalid start byte

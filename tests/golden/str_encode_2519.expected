@@ -1,0 +1,71 @@
+default b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+empty b'' len=0
+utf-8 alias 'utf-8' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 alias 'UTF-8' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 alias 'utf8' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 alias 'UTF8' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 alias 'utf_8' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 alias 'u8' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 alias 'utf' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 alias ' Utf-8 ' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 alias 'cp65001' b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+utf-8 bogus handler b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' len=14
+index 65 66 67
+round trip héllo €😀
+ascii b'plain' len=5
+ascii alias 'ascii' b'ok' len=2
+ascii alias 'US-ASCII' b'ok' len=2
+ascii alias 'us' b'ok' len=2
+ascii alias '646' b'ok' len=2
+ascii alias 'ANSI_X3.4-1968' b'ok' len=2
+latin-1 b'h\xe9llo' len=5
+latin-1 alias 'latin-1' b'\xe9' len=1
+latin-1 alias 'latin1' b'\xe9' len=1
+latin-1 alias 'LATIN_1' b'\xe9' len=1
+latin-1 alias 'iso-8859-1' b'\xe9' len=1
+latin-1 alias 'ISO8859-1' b'\xe9' len=1
+latin-1 alias 'l1' b'\xe9' len=1
+latin-1 alias 'latin' b'\xe9' len=1
+latin-1 alias 'cp819' b'\xe9' len=1
+latin-1 alias '8859' b'\xe9' len=1
+latin-1 round trip ÿé
+ascii bogus handler b'plain' len=5
+ascii strict UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 1: ordinal not in range(128)
+latin-1 strict UnicodeEncodeError: 'latin-1' codec can't encode characters in position 6-7: ordinal not in range(256)
+ascii replace b'h?llo ??' len=8
+latin-1 replace b'h\xe9llo ??' len=8
+ascii ignore b'hllo ' len=5
+latin-1 ignore b'h\xe9llo ' len=6
+ascii xmlcharrefreplace b'h&#233;llo &#8364;&#128512;' len=27
+latin-1 xmlcharrefreplace b'h\xe9llo &#8364;&#128512;' len=22
+ascii backslashreplace b'h\\xe9llo \\u20ac\\U0001f600' len=25
+latin-1 backslashreplace b'h\xe9llo \\u20ac\\U0001f600' len=22
+ascii surrogateescape UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 1: ordinal not in range(128)
+latin-1 surrogateescape UnicodeEncodeError: 'latin-1' codec can't encode characters in position 6-7: ordinal not in range(256)
+ascii surrogatepass UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 1: ordinal not in range(128)
+latin-1 surrogatepass UnicodeEncodeError: 'latin-1' codec can't encode characters in position 6-7: ordinal not in range(256)
+ascii bogus LookupError: unknown error handler name 'bogus'
+latin-1 bogus LookupError: unknown error handler name 'bogus'
+run UnicodeEncodeError: 'ascii' codec can't encode characters in position 2-4: ordinal not in range(128)
+single UnicodeEncodeError: 'ascii' codec can't encode character '\x80' in position 3: ordinal not in range(128)
+first of two runs UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+latin-1 bmp UnicodeEncodeError: 'latin-1' codec can't encode character '\u20ac' in position 1: ordinal not in range(256)
+latin-1 astral UnicodeEncodeError: 'latin-1' codec can't encode character '\U0001f600' in position 0: ordinal not in range(256)
+ascii at 0 UnicodeEncodeError: 'ascii' codec can't encode character '\xff' in position 0: ordinal not in range(128)
+backslash forms b'\x7f\\x80\\xff\\u0100\\uffff\\U00010000' len=31
+xml forms b'&#128;&#65535;&#1114111;' len=24
+unknown LookupError: unknown encoding: utf-9
+unknown empty LookupError: unknown encoding: 
+kw encoding b'\xe9' len=1
+kw errors b'\xc3\xa9' len=2
+kw both b'?' len=1
+bytes(s, enc) b'\xc3\xa9\xe2\x82\xac' len=5
+bytes(s, enc, errors) b'' len=0
+bytes kw b'\xe9' len=1
+bytes kw order b'&#233;' len=6
+bytearray b'h\xe9llo!' len=6
+bytearray kw b'\\u20ac' len=6
+bytes strict UnicodeEncodeError: 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+bytearray LookupError: unknown encoding: nope
+caught as ValueError: 'ascii' codec can't encode character '\xe9' in position 0: ordinal not in range(128)
+unknown encoding is a LookupError

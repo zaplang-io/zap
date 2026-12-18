@@ -45,6 +45,8 @@ enum { ZAP_EXC_BASE = 1, ZAP_EXC_EXCEPTION = 2, ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC
     ZAP_EXC_BROKEN_THREAD_POOL = 56,
     ZAP_EXC_ARGUMENT_ERROR = 57,
     ZAP_EXC_JSON_DECODE_ERROR = 58,
+    /* #2519: str.encode strict failure, also indexed by that table. */
+    ZAP_EXC_UNICODE_ENCODE_ERROR = 59,
 };
 
 typedef struct { int64_t len; int64_t *data; } ZapList;

@@ -24,7 +24,11 @@ fn codec_input_errors_are_value_errors() {
         ("hex.decode(\"zz\")", "hex.decode: invalid hex digit"),
         ("crypto.unhex(\"a\")", "hex.decode: odd-length hex string"),
         ("crypto.unhex(\"zz\")", "hex.decode: invalid hex digit"),
-        ("str(bytes([255]), \"utf-8\")", "invalid UTF-8"),
+        // CPython's UnicodeDecodeError message (#2523).
+        (
+            "str(bytes([255]), \"utf-8\")",
+            "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte",
+        ),
         ("bytes([256])", "bytes(): list element out of range"),
         ("bytes([-1])", "bytes(): list element out of range"),
         (
