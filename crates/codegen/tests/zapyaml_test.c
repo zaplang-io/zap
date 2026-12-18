@@ -101,6 +101,15 @@ static void quote_round_trip(void) {
 int main(void) {
     parsed("", "null");
     parsed("\xef\xbb\xbf---\r'a': 1\r\nb: 2\r...", "{\"a\":1,\"b\":2}");
+    parsed("-   a: 1\n    b: 2\n- - 3\n  - 4\n- -", "[{\"a\":1,\"b\":2},[3,4],[null]]");
+    const char *invalid[] = {"a: 1\nb", "a: 1\n- b", "- a\n-2\n- c", "a:\n    b: 1\n  c: 2",
+        "  a: 1\nb: 2", "a: 1\n...\nb: 2", "a: 'abc", "a: 'abc' junk",
+        "a: \"x\", \"admin\": true", "- \"x\", \"y\"", "a: [1], \"admin\": true", "[1, 2",
+        "{a: 1}junk", "a: @x", "a: `x", "a: %x", "a: }", "a: ]", "a: ,x", "a: - b",
+        "a: b: c", ": 1", "? [a, b]\n: 1", "a: |0\n  text", "a: >--\n  text",
+        "%YAML 1.1\n---\na: 1", "%TAG !foo! tag:example.com,2026:\n---\na: 1"};
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) rejects(invalid[i], 0, NULL);
+    rejects("a: 1\n---\nb: 2", 0, "expected one");
     depth_limits();
     encoding_and_marks();
     quote_round_trip();

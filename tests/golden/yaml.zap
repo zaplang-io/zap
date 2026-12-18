@@ -283,6 +283,62 @@ def case_yaml_depth():
         spawn yaml_depth_in_context()
     print("depth limits passed")
 
+def yaml_reject(str s):
+    bool caught = False
+    try:
+        yaml.load(s)
+    except yaml.YAMLError as e:
+        assert len(e.problem) > 0
+        assert e.problem == e.msg
+        assert e.lineno >= 1 and e.colno >= 1
+        caught = True
+    assert caught
+
+def case_yaml_parser():
+    str document = "---\na: |-\n  first # data\n  second\nb: >+\n  one\n  two\n\nc: ['it''s', \"é\", plain,]\nd: {nested: [1, True, ~]}\n...\n"
+    auto expected = json.loads(
+        "{\"a\":\"first # data\\nsecond\",\"b\":\"one two\\n\\n\",\"c\":[\"it's\",\"é\",\"plain\"],\"d\":{\"nested\":[1,true,null]}}",
+    )
+    str bom = str(chr(65279))
+    for eol in ["\n", "\r", "\r\n"]:
+        assert yaml.load(document.replace("\n", eol)) == expected
+        assert yaml.load((bom + document.replace("\n", eol)).encode()) == expected
+        assert yaml.load(bom + document.replace("\n", eol)) == expected
+    assert yaml.load(bom + "a: 1\r\nb: 2\rc: 3\n") == json.loads("{\"a\":1,\"b\":2,\"c\":3}")
+    assert yaml.load(b"\xff\xfea\x00:\x00 \x001\x00") == json.loads("{\"a\":1}")
+    assert yaml.load(b"\xfe\xff\x00a\x00:\x00 \x001") == json.loads("{\"a\":1}")
+    assert yaml.load("--- {a: 1}\n...") == json.loads("{\"a\":1}")
+    assert yaml.load("%YAML 1.2\n---\n'first': 1\n\"second\": 2") == json.loads("{\"first\":1,\"second\":2}")
+    assert yaml.load("   # empty") == JsonValue.Null
+    assert yaml.load("---\n...") == JsonValue.Null
+    assert yaml.load("a:\n  - - 1\n    - 2\n  - 3\nb: 4") == json.loads("{\"a\":[[1,2],3],\"b\":4}")
+    assert yaml.load("-   a: 1\n    don't: 2\n- -") == json.loads("[{\"a\":1,\"don't\":2},[null]]")
+    assert yaml.load("x: 'one\n  two'\ny: \"one\n two\"\nz: one\n two\na: |2-\n  x\n") == json.loads("{\"x\":\"one two\",\"y\":\"one two\",\"z\":\"one two\",\"a\":\"x\"}")
+    assert yaml.load("foo\nbar\n") == JsonValue.Str("foo bar")
+    assert yaml.load("- |\n  x\n- y\n") == json.loads("[\"x\\n\",\"y\"]")
+    assert yaml.load("a: it's # comment\nb: 6\" pipe # comment") == json.loads("{\"a\":\"it's\",\"b\":\"6\\\" pipe\"}")
+    assert yaml.load("\"\\x41\\0\\a\\ \\N\\U0001F600\t\"") == JsonValue.Str("A" + str(chr(0)) + str(chr(7)) + " " + str(chr(133)) + "😀\t")
+    assert yaml.load("{\n  \"emoji\": \"\\ud83d\\ude00\",\n  \"n\": [[], {}, 7]\n}") == json.loads("{\"emoji\":\"😀\",\"n\":[[],{},7]}")
+    assert yaml.load("? a\n: 1\n'<<': x") == json.loads("{\"a\":1,\"<<\":\"x\"}")
+    for s in ["a: 1\nb:2\nc: 3", "a: 1\nb\nc: 3", "- 1\n-2\n- 3", "a:\n    b: 1\n  c: 2", "  a: 1\nb: 2", "key value\nother: 1", "a: 1\n---\nb: 2", "a: 1\n...\nb: 2", "a: 'abc", "a: 'abc' junk", "a: \"x\", \"admin\": true", "- \"x\", \"y\"", "a: [1], \"admin\": true", "[unclosed", "{a: 1}tail", "a: &x 1\nb: *x", "a: *missing", "&x [*x]", "<<: {a: 1}", "a: !!str 1", "a: !!int '3'", "a: !!binary aGk=", "k: !!set {a, b}", "a: !Custom x", "!!python/object/apply:os.system [id]", "? [a]\n: 1", ": 1", "a: @x", "a: `x", "a: %x", "a: }", "a: ]", "a: ,x", "a: - b", "a: b: c", "%YAML 1.1\n---\na: 1", "a: |0\n  x"]:
+        yaml_reject(s)
+    try:
+        yaml.load("ok: 1\nb: [é, }")
+        assert False
+    except yaml.YAMLError as e:
+        assert e.lineno == 2 and e.colno == 8
+    try:
+        yaml.load(b"ok: 1\r\nb: \xff")
+        assert False
+    except yaml.YAMLError as e:
+        assert e.lineno == 2 and e.colno == 4
+    try:
+        yaml.load("[")
+        assert False
+    except Exception:
+        pass
+    print("parser, encoding and errors passed")
+
 def case_yaml_dump():
     list[str] strings = [
         "a: b",
@@ -371,4 +427,5 @@ def main():
     print("== case: yaml_load_gc_1799 ==")
     c4_main()
     case_yaml_depth()
+    case_yaml_parser()
     case_yaml_dump()
