@@ -332,7 +332,31 @@ def xml_encoding():
     for source in [" <?xml version='1.0'?><a/>", "<a/><?XML?>", "<?xml standalone='yes'?><a/>", "<?xml version='1.0' standalone='invalid'?><a/>", "<×/>"]:
         rejects_xml(source)
 
+def xml_deep(int64 depth, channel[bool] done):
+    auto source = "<a>" * depth + "</a>" * depth
+    try:
+        assert xml.dumps(xml.parse(source)) == "<a>" * (depth - 1) + "<a/>" + "</a>" * (depth - 1)
+    except ParseError:
+        done <- False
+        return
+    done <- True
+
+def xml_depth():
+    auto channel_result = channel[bool](2)
+    spawn xml_deep(256, channel_result)
+    spawn xml_deep(257, channel_result)
+    assert (<-channel_result) != (<-channel_result)
+    rejects_xml("<a>" * 20000 + "</a>" * 20000)
+    auto cycle = xml.element("a")
+    cycle.add_child(cycle)
+    try:
+        xml.dumps(cycle)
+    except ValueError:
+        return
+    raise AssertionError("cyclic XML serialized")
+
 def main():
+    xml_depth()
     xml_encoding()
     xml_doctype()
     strict_xml()
