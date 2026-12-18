@@ -57,7 +57,7 @@ fn expect_one_of(checker: &mut Checker, arg: &Arg, actual: &Ty, name: &str, type
     }
 }
 
-fn unsupported_value(checker: &Checker, ty: &Ty) -> Option<String> {
+pub(super) fn unsupported_value(checker: &Checker, ty: &Ty) -> Option<String> {
     match ty {
         Ty::Unknown
         | Ty::Str

@@ -25577,6 +25577,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "concurrent.BrokenThreadPool" => 56,
         "argparse.ArgumentError" => 57,
         "json.JSONDecodeError" => 58,
+        "yaml.YAMLError" => 60,
         // #2519: `UnicodeEncodeError` ⊂ ValueError (strict encode fault). Must
         // match the zaprt.c enum + zap_exception_parent.
         "UnicodeEncodeError" => 59,

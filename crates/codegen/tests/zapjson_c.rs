@@ -8,8 +8,7 @@
 //! laptop CI that cannot build the precise-Immix codegen — and is the
 //! deterministic tokenizer gate for #1806 (local Docker is banned).
 //!
-//! The harness holds the assertions; this builds it, runs it, and fails if it
-//! exits non-zero.
+//! The YAML event adapter uses the same C tokenizer harness and sanitizer gate.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -36,22 +35,31 @@ fn c_compiler() -> Option<String> {
 
 #[test]
 fn json_runtime_c_unit_test() {
+    runtime_contract("zapjson");
+}
+
+#[test]
+fn yaml_runtime_c_unit_test() {
+    runtime_contract("zapyaml");
+}
+
+fn runtime_contract(name: &str) {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let src = manifest.join("tests").join("zapjson_test.c");
+    let src = manifest.join("tests").join(format!("{name}_test.c"));
     assert!(src.exists(), "missing C test harness: {}", src.display());
 
     let Some(cc) = c_compiler() else {
-        eprintln!("json_runtime_c_unit_test: no C compiler found; skipping");
+        eprintln!("{name} runtime contract: no C compiler found; skipping");
         return;
     };
 
     let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let bin = out_dir.join("zapjson_test_bin");
+    let bin = out_dir.join(format!("{name}_test_bin"));
 
     // ASan+UBSan: catches any out-of-bounds read of the number-token span, the
     // offset arithmetic in `zap_json_lex_num`, and any UB in the tokenizer.
     let mut args = vec![
-        "-std=c11",
+        "-std=gnu11",
         "-O1",
         "-g",
         "-Wall",
@@ -71,7 +79,7 @@ fn json_runtime_c_unit_test() {
         .expect("failed to spawn C compiler");
     assert!(
         compile.status.success(),
-        "compiling zapjson_test.c failed:\n{}",
+        "compiling {name}_test.c failed:\n{}",
         String::from_utf8_lossy(&compile.stderr)
     );
 
@@ -81,7 +89,7 @@ fn json_runtime_c_unit_test() {
     print!("{}", String::from_utf8_lossy(&run.stdout));
     assert!(
         run.status.success(),
-        "zapjson_test reported failures:\n{}{}",
+        "{name}_test reported failures:\n{}{}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
