@@ -265,23 +265,44 @@ void zap_print_check(void) {
 }
 
 #if defined(ZAP_PLATFORM_POSIX)
-/* Spawn attributes that give the child the default SIGPIPE disposition when
- * this process ignores it. Returns 1 when `attr` was initialised (the caller
- * passes it and destroys it), 0 when no attributes are needed. */
-static int zap_spawn_sigattr(posix_spawnattr_t *attr) {
-    if (!zap_sigpipe_ignored || posix_spawnattr_init(attr) != 0) {
+/* Spawn attributes for a child process (#1801, #2047). The child always starts
+ * with an EMPTY signal mask: the runtime blocks SIGQUIT/SIGUSR1/SIGUSR2 at
+ * start-up and every signal a program subscribes to (signal.notify /
+ * @on_signal / cancel_on) on its own threads, and posix_spawn would otherwise
+ * hand that mask to the child, so it could never receive those signals (a
+ * subscribed SIGTERM made Popen.terminate() a no-op). Dispositions: with
+ * `all_default` every catchable signal is reset to SIG_DFL (the `process`
+ * module, CPython subprocess's restore_signals); otherwise only the SIGPIPE
+ * ignore this process installed is undone (the `os` spawn family, CPython's
+ * os.posix_spawn). Returns 1 when `attr` was initialised (the caller passes it
+ * and destroys it), 0 when initialisation failed (spawn without attributes). */
+static int zap_spawn_attr(posix_spawnattr_t *attr, int all_default) {
+    if (posix_spawnattr_init(attr) != 0) {
         return 0;
     }
+    sigset_t mask;
+    sigemptyset(&mask);
     sigset_t defaults;
     sigemptyset(&defaults);
-    sigaddset(&defaults, SIGPIPE);
-    if (posix_spawnattr_setsigdefault(attr, &defaults) != 0 ||
-        posix_spawnattr_setflags(attr, POSIX_SPAWN_SETSIGDEF) != 0) {
+    if (all_default) {
+        sigfillset(&defaults);
+        sigdelset(&defaults, SIGKILL);
+        sigdelset(&defaults, SIGSTOP);
+    } else if (zap_sigpipe_ignored) {
+        sigaddset(&defaults, SIGPIPE);
+    }
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    if (posix_spawnattr_setsigmask(attr, &mask) != 0 ||
+        posix_spawnattr_setsigdefault(attr, &defaults) != 0 ||
+        posix_spawnattr_setflags(attr, flags) != 0) {
         posix_spawnattr_destroy(attr);
         return 0;
     }
     return 1;
 }
+
+/* The `os` spawn family's attributes: empty mask, SIGPIPE default (#1801). */
+static int zap_spawn_sigattr(posix_spawnattr_t *attr) { return zap_spawn_attr(attr, 0); }
 
 /* exec*: reset an ignore this process installed to SIG_DFL just before the
  * image is replaced. Returns 1 when it changed the disposition; the caller
@@ -4191,70 +4212,273 @@ static void zap_proc_free_envp(char **envp) {
     free(envp);
 }
 
-/* Wait for `pid`, decoding the exit status (128+signo for a signal death). With
- * `timeout_s > 0` the wait is bounded by a monotonic deadline: on expiry the
- * child is SIGKILLed and reaped, and `*timed_out` is set (the caller raises
- * TimeoutError). Capture goes to temp files (never pipes), so the child can
- * never block on a full pipe while we poll — a plain WNOHANG poll loop suffices
- * and there is no deadlock. Bracketed in enter/leave_blocking so a concurrent
- * stop-the-world GC need not wait on this thread. */
-static int64_t zap_proc_wait_timed(pid_t pid, double timeout_s, int *timed_out) {
-    *timed_out = 0;
-    int status = 0;
-    if (timeout_s <= 0.0) {
-        pid_t w;
-        zap_enter_blocking();
-        do {
-            w = waitpid(pid, &status, 0);
-        } while (w < 0 && errno == EINTR);
-        zap_leave_blocking();
-        if (w < 0) {
-            return -1;
-        }
-    } else {
-        int64_t deadline = np_now_ns() + (int64_t)(timeout_s * 1e9);
-        zap_enter_blocking();
-        for (;;) {
-            pid_t w = waitpid(pid, &status, WNOHANG);
-            if (w == pid) {
-                break;
-            }
-            if (w < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                zap_leave_blocking();
-                return -1;
-            }
-            /* w == 0: still running. */
-            int64_t remaining = deadline - np_now_ns();
-            if (remaining <= 0) {
-                kill(pid, SIGKILL);
-                do {
-                    w = waitpid(pid, &status, 0);
-                } while (w < 0 && errno == EINTR);
-                zap_leave_blocking();
-                *timed_out = 1;
-                return -1;
-            }
-            int64_t ms = remaining / 1000000LL;
-            if (ms > 20) {
-                ms = 20; /* cap the poll granularity at 20ms */
-            }
-            struct timespec ts;
-            ts.tv_sec = 0;
-            ts.tv_nsec = (ms > 0 ? ms : 1) * 1000000L;
-            nanosleep(&ts, NULL);
-        }
-        zap_leave_blocking();
+#endif /* ZAP_PLATFORM_POSIX */
+
+/* ---- POSIX child spawn and wait shared by run and Popen (#2046 #2047 #2051) --
+ *
+ * Descriptors (#2046). Every pipe the module creates is close-on-exec from
+ * birth, and the spawn closes every other descriptor the program holds, so a
+ * child sees only fds 0, 1 and 2 (CPython's close_fds=True default, PEP 446).
+ * glibc >= 2.34 does that with a `closefrom(3)` file action; macOS with
+ * POSIX_SPAWN_CLOEXEC_DEFAULT (the std streams the child keeps are listed with
+ * `addinherit_np`). On an older glibc only the runtime's own pipes are
+ * close-on-exec; a descriptor the program opened without O_CLOEXEC still
+ * reaches the child there.
+ *
+ * Signals (#2047): see zap_spawn_attr — empty mask, default dispositions.
+ *
+ * Waiting (#2051). A child wait PARKS the coroutine instead of holding its
+ * worker in waitpid: on Linux the child's pidfd is registered with the
+ * netpoller and becomes readable at exit; without a pidfd (kernel < 5.3) the
+ * wait re-checks waitpid(WNOHANG) on a 10 ms scheduler-timer tick. Both park
+ * points observe scope cancellation. Where there is neither a netpoller nor a
+ * scheduler timer (macOS today, and the native main thread) the wait degrades
+ * to short blocking naps that still check for cancellation.
+ *
+ * Exit status (#2052): a normal exit is its status; a death by signal N is -N,
+ * as in CPython (`returncode == -N`), so it cannot be confused with `exit 128+N`. */
+#if defined(ZAP_PLATFORM_POSIX)
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+#define ZAP_HAVE_SPAWN_CLOSEFROM 1
+#endif
+
+/* Spawn-source sentinels for zap_proc_spawn: inherit the parent's stream, or
+ * (stderr only) share whatever stdout became (`2>&1`). */
+#define ZAP_PROC_INHERIT (-1)
+#define ZAP_PROC_TO_STDOUT (-2)
+
+/* A pipe whose two ends are close-on-exec from creation (#2046). Linux makes
+ * that atomic with pipe2 (declared locally: this runtime does not define
+ * _GNU_SOURCE, see pthread_getattr_np in zaprt.c). Elsewhere the flags are set
+ * right after pipe(); a spawn racing in between on another thread still cannot
+ * leak the ends, because every spawn closes non-standard descriptors itself. */
+static int zap_proc_pipe(int fds[2]) {
+#if defined(__linux__)
+    extern int pipe2(int pipefd[2], int flags);
+    return pipe2(fds, O_CLOEXEC);
+#else
+    if (pipe(fds) != 0) {
+        return -1;
     }
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+#endif
+}
+
+static void zap_proc_close_pair(int fds[2]) {
+    for (int k = 0; k < 2; k++) {
+        if (fds[k] >= 0) {
+            close(fds[k]);
+            fds[k] = -1;
+        }
+    }
+}
+
+static void zap_proc_set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+}
+
+/* posix_spawnp `argv` with the given std-stream sources: a descriptor >= 0 is
+ * dup2'd onto 0/1/2, ZAP_PROC_INHERIT keeps the parent's stream, and
+ * ZAP_PROC_TO_STDOUT (stderr only) duplicates the child's stdout. `env`
+ * overrides/augments the environment (D-0237); `cwdz` (or NULL) is the working
+ * directory — the caller has already rejected a cwd where the platform has no
+ * spawn chdir. Returns 0 (the child's pid in `*pid`) or a posix_spawn error. */
+static int zap_proc_spawn(pid_t *pid, char **argv, const ZapDict *env, const char *cwdz,
+                          int in_src, int out_src, int err_src) {
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        return ENOMEM;
+    }
+#if defined(__APPLE__)
+    /* POSIX_SPAWN_CLOEXEC_DEFAULT closes every descriptor not named by a file
+     * action, the std streams included, so the inherited ones are listed. */
+    if (in_src == ZAP_PROC_INHERIT) {
+        posix_spawn_file_actions_addinherit_np(&fa, 0);
+    }
+    if (out_src == ZAP_PROC_INHERIT) {
+        posix_spawn_file_actions_addinherit_np(&fa, 1);
+    }
+    if (err_src == ZAP_PROC_INHERIT) {
+        posix_spawn_file_actions_addinherit_np(&fa, 2);
+    }
+#endif
+    if (in_src >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, in_src, 0);
+    }
+    if (out_src >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, out_src, 1);
+    }
+    if (err_src == ZAP_PROC_TO_STDOUT) {
+        posix_spawn_file_actions_adddup2(&fa, 1, 2); /* after stdout is in place */
+    } else if (err_src >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, err_src, 2);
+    }
+#if defined(ZAP_HAVE_SPAWN_CHDIR)
+    if (cwdz) {
+        posix_spawn_file_actions_addchdir_np(&fa, cwdz);
+    }
+#else
+    (void)cwdz;
+#endif
+#if defined(ZAP_HAVE_SPAWN_CLOSEFROM)
+    posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+#endif
+    posix_spawnattr_t attr;
+    int has_attr = zap_spawn_attr(&attr, 1);
+#if defined(__APPLE__)
+    if (has_attr) {
+        short fl = 0;
+        if (posix_spawnattr_getflags(&attr, &fl) == 0) {
+            (void)posix_spawnattr_setflags(&attr, (short)(fl | POSIX_SPAWN_CLOEXEC_DEFAULT));
+        }
+    }
+#endif
+    pthread_mutex_lock(&zap_os_env_lock);
+    char **built = zap_proc_build_envp(env);
+    char **envp = built ? built : environ;
+    int rc = posix_spawnp(pid, argv[0], &fa, has_attr ? &attr : NULL, argv, envp);
+    pthread_mutex_unlock(&zap_os_env_lock);
+    if (has_attr) {
+        posix_spawnattr_destroy(&attr);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    zap_proc_free_envp(built);
+    return rc;
+}
+
+/* Decode a wait status: the exit status, or -N for a death by signal N. */
+static int64_t zap_proc_decode_status(int status) {
     if (WIFEXITED(status)) {
         return (int64_t)WEXITSTATUS(status);
     }
     if (WIFSIGNALED(status)) {
-        return 128 + (int64_t)WTERMSIG(status);
+        return -(int64_t)WTERMSIG(status);
     }
     return -1;
+}
+
+/* A pidfd for `pid` (readable once the child exits), or -1 where the kernel or
+ * platform has none. pidfd_open always sets O_CLOEXEC. */
+static int zap_proc_pidfd(pid_t pid) {
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    long fd = syscall(SYS_pidfd_open, (long)pid, 0L);
+    return fd < 0 ? -1 : (int)fd;
+#else
+    (void)pid;
+    return -1;
+#endif
+}
+
+/* Sleep up to `ns` without holding the worker where possible: park on the
+ * scheduler timer (cancellable), else a short blocking nap. Returns 1 when the
+ * caller was cancelled, 0 otherwise. */
+static int zap_proc_nap(int64_t ns) {
+    if (ns < 1000000LL) {
+        ns = 1000000LL;
+    }
+    int64_t st = zap_time_timer_wait(np_now_ns() + ns);
+    if (st == ZAP_POLL_CANCELLED) {
+        return 1;
+    }
+    if (st == ZAP_POLL_CLOSED) {
+        /* No cooperative timer: native thread or a platform without the poller. */
+        if (g_is_cancelled()) {
+            return 1;
+        }
+        if (ns > 5000000LL) {
+            ns = 5000000LL;
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = (long)ns;
+        zap_enter_blocking();
+        nanosleep(&ts, NULL);
+        zap_leave_blocking();
+        return g_is_cancelled() ? 1 : 0;
+    }
+    return 0;
+}
+
+/* Outcomes of zap_proc_wait_child. */
+#define ZAP_PROC_WAIT_REAPED 0
+#define ZAP_PROC_WAIT_DEADLINE 1
+#define ZAP_PROC_WAIT_CANCELLED 2
+#define ZAP_PROC_WAIT_ERROR 3
+
+/* Park until child `pid` exits (its wait status in `*status`), the absolute
+ * CLOCK_MONOTONIC `deadline_ns` passes (0 = none), or the caller is cancelled.
+ * `pid_pd` is the netpoller descriptor of the child's pidfd, or NULL. The child
+ * is never signalled here; ERROR leaves errno set. */
+static int zap_proc_wait_child(pid_t pid, void *pid_pd, int64_t deadline_ns, int *status) {
+    for (;;) {
+        pid_t w = waitpid(pid, status, WNOHANG);
+        if (w == pid) {
+            return ZAP_PROC_WAIT_REAPED;
+        }
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return ZAP_PROC_WAIT_ERROR;
+        }
+        int64_t now = np_now_ns();
+        if (deadline_ns && now >= deadline_ns) {
+            return ZAP_PROC_WAIT_DEADLINE;
+        }
+        if (g_is_cancelled()) {
+            return ZAP_PROC_WAIT_CANCELLED;
+        }
+        if (pid_pd) {
+            int64_t r = zap_netpoll_wait(pid_pd, ZAP_POLL_READ, deadline_ns);
+            if (r == ZAP_POLL_CANCELLED) {
+                return ZAP_PROC_WAIT_CANCELLED;
+            }
+            if (r == ZAP_POLL_CLOSED) {
+                pid_pd = NULL; /* fall back to the timer tick */
+            }
+            continue;
+        }
+        int64_t tick = 10000000LL; /* 10 ms re-check without a pidfd */
+        if (deadline_ns && deadline_ns - now < tick) {
+            tick = deadline_ns - now;
+        }
+        if (zap_proc_nap(tick)) {
+            return ZAP_PROC_WAIT_CANCELLED;
+        }
+    }
+}
+
+/* SIGKILL and reap a child the caller is abandoning (timeout, cancellation, an
+ * I/O error). SIGKILL cannot be caught, so the blocking wait is short. */
+static void zap_proc_kill_reap(pid_t pid, int *status) {
+    kill(pid, SIGKILL);
+    pid_t w;
+    zap_enter_blocking();
+    do {
+        w = waitpid(pid, status, 0);
+    } while (w < 0 && errno == EINTR);
+    zap_leave_blocking();
+}
+
+/* An absolute CLOCK_MONOTONIC deadline `timeout_s` seconds from now. A zero or
+ * negative timeout is already expired (CPython raises TimeoutExpired at once,
+ * #2048); a huge one saturates instead of overflowing. */
+static int64_t zap_proc_deadline(double timeout_s) {
+    int64_t now = np_now_ns();
+    if (!(timeout_s > 0.0)) {
+        return now > 0 ? now : 1;
+    }
+    double ns = timeout_s * 1e9;
+    if (ns >= (double)(INT64_MAX - now)) {
+        return INT64_MAX;
+    }
+    return now + (int64_t)ns;
 }
 #endif /* ZAP_PLATFORM_POSIX */
 
@@ -4346,8 +4570,9 @@ static wchar_t *zap_win_build_env_block(const ZapDict *env) {
 }
 #endif /* ZAP_PLATFORM_WINDOWS */
 
-/* Write `data` entirely to fd `fd` (a temp file; no short-write parking needed
- * beyond the EINTR retry). Returns 0, or -1 with errno set. */
+#if defined(ZAP_PLATFORM_WINDOWS)
+/* Write `data` entirely to fd `fd` (Windows' stdin temp file; no short-write
+ * parking needed beyond the EINTR retry). Returns 0, or -1 with errno set. */
 static int zap_proc_write_all_fd(int fd, const ZapStr *data) {
     const char *p = data->data;
     int64_t left = data->len;
@@ -4364,6 +4589,7 @@ static int zap_proc_write_all_fd(int fd, const ZapStr *data) {
     }
     return 0;
 }
+#endif /* ZAP_PLATFORM_WINDOWS */
 
 /* Validate C-string inputs before opening pipes or temporary files. */
 static void zap_proc_check_argv(void *argv, int64_t n, const char *op) {
@@ -4390,28 +4616,200 @@ static void zap_proc_check_env(const ZapDict *env, const char *op) {
     }
 }
 
+#if defined(ZAP_PLATFORM_POSIX)
+/* A growable malloc capture buffer. It lives across netpoller parks, where a
+ * moving collector would relocate a GC buffer, so the bytes are copied into a
+ * GC `str` only after the last park. */
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} ZapProcSink;
+
+/* Read `fd` (non-blocking) into `s` until it would block. Returns 1 at EOF, 0
+ * when it would block, -1 on a read error (errno set), -2 out of memory. */
+static int zap_proc_sink_read(int fd, ZapProcSink *s) {
+    for (;;) {
+        if (s->cap - s->len < 4096) {
+            size_t ncap = s->cap ? s->cap * 2 : 8192;
+            char *nb = (char *)realloc(s->buf, ncap);
+            if (!nb) {
+                return -2;
+            }
+            s->buf = nb;
+            s->cap = ncap;
+        }
+        ssize_t r = read(fd, s->buf + s->len, s->cap - s->len);
+        if (r > 0) {
+            s->len += (size_t)r;
+            continue;
+        }
+        if (r == 0) {
+            return 1;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+/* Write the rest of `data` to the child's non-blocking stdin pipe. Returns 1
+ * when the input is finished — all written, or the child stopped reading
+ * (EPIPE: CPython's communicate ignores a broken stdin pipe too) — 0 when the
+ * pipe is full, -1 on another write error (errno set). The pipe guard turns the
+ * SIGPIPE into EPIPE (#1801, #2047). */
+static int zap_proc_feed(int fd, const char *data, size_t len, size_t *off) {
+    ZapPipeGuard guard;
+    int err = zap_pipe_guard_begin(&guard, fd);
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    while (*off < len) {
+        size_t chunk = len - *off;
+        if (chunk > 65536) {
+            chunk = 65536;
+        }
+        ssize_t w = write(fd, data + *off, chunk);
+        if (w > 0) {
+            *off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        err = (w < 0) ? errno : EIO;
+        break;
+    }
+    zap_pipe_guard_end(&guard, err);
+    if (err == 0 || err == EPIPE) {
+        return 1;
+    }
+    if (err == EAGAIN || err == EWOULDBLOCK) {
+        return 0;
+    }
+    errno = err;
+    return -1;
+}
+#endif /* ZAP_PLATFORM_POSIX */
+
+#if defined(ZAP_PLATFORM_WINDOWS)
+/* CreateProcess for run / check_run / run_shell (#2046): the child inherits
+ * ONLY its three std handles. Each is duplicated as an inheritable handle and
+ * named in a PROC_THREAD_ATTRIBUTE_HANDLE_LIST, so concurrent spawns (and any
+ * other inheritable handle this process holds) never leak into the child. The
+ * caller holds zap_os_env_lock. */
+static BOOL zap_win_spawn(char *cmdline, wchar_t *envblock, const char *cwdz, HANDLE ih,
+                          HANDLE oh, HANDLE eh, PROCESS_INFORMATION *pi) {
+    HANDLE self = GetCurrentProcess();
+    HANDLE std[3] = {ih, oh, eh};
+    HANDLE dup[3] = {NULL, NULL, NULL};
+    HANDLE list[3];
+    int owned[3] = {0, 0, 0};
+    DWORD n = 0;
+    for (int i = 0; i < 3; i++) {
+        if (!std[i] || std[i] == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        int same = -1;
+        for (int j = 0; j < i; j++) {
+            if (std[j] == std[i] && dup[j]) {
+                same = j;
+            }
+        }
+        if (same >= 0) {
+            dup[i] = dup[same];
+            continue;
+        }
+        if (DuplicateHandle(self, std[i], self, &dup[i], 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            owned[i] = 1;
+            list[n++] = dup[i];
+        } else {
+            dup[i] = NULL;
+        }
+    }
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size);
+    int have_attrs = attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &size);
+    int have_list = have_attrs && n > 0 &&
+                    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
+                                              n * sizeof(HANDLE), NULL, NULL);
+    STARTUPINFOEXA si;
+    memset(&si, 0, sizeof si);
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = dup[0];
+    si.StartupInfo.hStdOutput = dup[1];
+    si.StartupInfo.hStdError = dup[2];
+    DWORD flags = envblock ? CREATE_UNICODE_ENVIRONMENT : 0;
+    if (have_list) {
+        si.lpAttributeList = attrs;
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+    /* Without a handle list (no std handles, or the attribute API failed) the
+     * child inherits nothing rather than every inheritable handle. */
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, have_list ? TRUE : FALSE, flags,
+                             envblock, cwdz, (STARTUPINFOA *)&si, pi);
+    DWORD saved = GetLastError();
+    if (have_attrs) {
+        DeleteProcThreadAttributeList(attrs);
+    }
+    free(attrs);
+    for (int i = 0; i < 3; i++) {
+        if (owned[i]) {
+            CloseHandle(dup[i]);
+        }
+    }
+    SetLastError(saved);
+    return ok;
+}
+#endif /* ZAP_PLATFORM_WINDOWS */
+
 /* Shared blocking spawn + capture for run / check_run / run_shell (#976,
- * D-0237). `cmd_arg` is a `list[str]` argv (is_shell == 0) or a `str` shell
- * command (is_shell == 1, run through `/bin/sh -c` / `cmd.exe /C`). `env`
- * overrides/augments the environment; `cwd` (non-empty) is the working
- * directory; `timeout_s > 0` SIGKILLs on expiry (-> TimeoutError); `input`
- * (non-empty) is fed to stdin via a temp file; `capture` toggles stdout/stderr
- * capture; `merge` folds stderr into stdout. `do_check` raises RuntimeError on a
- * non-zero exit. Returns a GC `ZapProc`. Raises on spawn failure. */
+ * D-0237; reworked for #2046 #2047 #2048 #2051 #2052). `cmd_arg` is a
+ * `list[str]` argv (is_shell == 0) or a `str` shell command (is_shell == 1, run
+ * through `/bin/sh -c` / `cmd.exe /C`). `env` overrides/augments the
+ * environment; `cwd` (non-empty) is the working directory. With `has_timeout`
+ * the child is SIGKILLed and reaped once `timeout_s` passes (a zero or negative
+ * timeout has already passed) and TimeoutError is raised. With `has_input` the
+ * child's stdin carries exactly `input` (empty input = immediate EOF); without
+ * it the child inherits stdin. `capture` collects stdout/stderr; `merge` sends
+ * stderr wherever stdout goes, captured or not. `do_check` raises RuntimeError
+ * on a non-zero exit. Returns a GC `ZapProc`; raises on spawn failure.
+ *
+ * POSIX captures through PIPES read to end-of-file (CPython's communicate), so
+ * output a background grandchild writes after the direct child exits is kept,
+ * and a child that reopens /dev/stdout cannot truncate earlier output (both
+ * were lost with the former temp-file capture). stdin, stdout, stderr and the
+ * child's pidfd are multiplexed through a private epoll set whose own fd is
+ * parked on the netpoller (Linux), or a poll() loop elsewhere; a scope
+ * cancellation SIGKILLs and reaps the child, then raises Cancelled. Windows
+ * keeps temp-file capture (its netpoller covers sockets only). */
 static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env,
-                               const ZapStr *cwd, double timeout_s,
-                               const ZapStr *input, int64_t capture, int64_t merge,
-                               int do_check, int is_shell) {
-    int want_in = (input && input->len > 0);
+                               const ZapStr *cwd, double timeout_s, int64_t has_timeout,
+                               const ZapStr *input, int64_t has_input, int64_t capture,
+                               int64_t merge, int do_check, int is_shell) {
+    int want_in = has_input != 0;
     int want_cwd = (cwd && cwd->len > 0);
     char *cwdz = want_cwd ? zap_sys_cstr(cwd, op) : NULL;
-    (void)cwdz;
     zap_proc_check_env(env, op);
+    if (has_timeout && isnan(timeout_s)) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "timeout must not be NaN");
+    }
+#if !defined(ZAP_PLATFORM_WINDOWS) && !defined(ZAP_HAVE_SPAWN_CHDIR)
+    if (want_cwd) {
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "cwd= is not supported on this platform");
+    }
+#endif
 
     /* --- build argv --- */
     char **cargv;
     int64_t n;
-    const char *display; /* argv[0] / shell command, for messages */
     if (is_shell) {
         char *cmdz = zap_sys_cstr((const ZapStr *)cmd_arg, op);
         cargv = (char **)malloc(sizeof(char *) * 4);
@@ -4428,7 +4826,6 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
         cargv[2] = cmdz;
         cargv[3] = NULL;
         n = 3;
-        display = cmdz;
     } else {
         n = zap_list_len(cmd_arg);
         if (n < 1) {
@@ -4443,30 +4840,39 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
             cargv[i] = zap_sys_cstr_copy((const ZapStr *)zap_list_get_ptr(cmd_arg, i));
         }
         cargv[n] = NULL;
-        display = cargv[0];
+    }
+    /* argv[0] / the shell command for messages: a malloc copy, because the GC
+     * buffers behind cargv may move while this call is parked. */
+    char *display = strdup(is_shell ? cargv[2] : cargv[0]);
+    if (!display) {
+        free(cargv);
+        zap_sys_oom(op);
     }
 
+    int64_t code;
+    int timed_out = 0;
+    ZapProc *r = NULL;
+#if defined(ZAP_PLATFORM_WINDOWS)
     const char *tmp = zap_tempdir();
     char itmpl[4096], otmpl[4096], etmpl[4096];
     int ifd = -1, ofd = -1, efd = -1;
 
-    /* --- stdin temp file (only when input is supplied) --- */
+    /* --- stdin temp file (only when input is supplied; empty input = EOF) --- */
     if (want_in) {
         snprintf(itmpl, sizeof itmpl, "%s/zapin_XXXXXX", tmp);
-#if defined(ZAP_PLATFORM_WINDOWS)
         ifd = zap_win_mkstemp(itmpl);
-#else
-        ifd = mkstemp(itmpl);
-#endif
         if (ifd < 0) {
+            int e = errno;
             free(cargv);
-            zap_sys_fail_errno(op, errno);
+            free(display);
+            zap_sys_fail_errno(op, e);
         }
         if (zap_proc_write_all_fd(ifd, input) != 0) {
             int e = errno;
             close(ifd);
             unlink(itmpl);
             free(cargv);
+            free(display);
             zap_sys_fail_errno(op, e);
         }
         lseek(ifd, 0, SEEK_SET);
@@ -4475,11 +4881,7 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
     /* --- capture temp files --- */
     if (capture) {
         snprintf(otmpl, sizeof otmpl, "%s/zapout_XXXXXX", tmp);
-#if defined(ZAP_PLATFORM_WINDOWS)
         ofd = zap_win_mkstemp(otmpl);
-#else
-        ofd = mkstemp(otmpl);
-#endif
         if (ofd < 0) {
             int e = errno;
             if (ifd >= 0) {
@@ -4487,15 +4889,12 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
                 unlink(itmpl);
             }
             free(cargv);
+            free(display);
             zap_sys_fail_errno(op, e);
         }
         if (!merge) {
             snprintf(etmpl, sizeof etmpl, "%s/zaperr_XXXXXX", tmp);
-#if defined(ZAP_PLATFORM_WINDOWS)
             efd = zap_win_mkstemp(etmpl);
-#else
-            efd = mkstemp(etmpl);
-#endif
             if (efd < 0) {
                 int e = errno;
                 close(ofd);
@@ -4505,14 +4904,12 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
                     unlink(itmpl);
                 }
                 free(cargv);
+                free(display);
                 zap_sys_fail_errno(op, e);
             }
         }
     }
 
-    int64_t code;
-    int timed_out = 0;
-#if defined(ZAP_PLATFORM_WINDOWS)
     char *cmdline = zap_win_build_cmdline(cargv, n);
     free(cargv);
     wchar_t *envblock = zap_win_build_env_block(env);
@@ -4532,43 +4929,28 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
             close(efd);
             unlink(etmpl);
         }
+        free(display);
         zap_sys_oom(op);
     }
-    STARTUPINFOA si;
-    memset(&si, 0, sizeof si);
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
     HANDLE ih = want_in ? (HANDLE)_get_osfhandle(ifd) : GetStdHandle(STD_INPUT_HANDLE);
     HANDLE oh = capture ? (HANDLE)_get_osfhandle(ofd) : GetStdHandle(STD_OUTPUT_HANDLE);
-    HANDLE eh = capture ? (merge ? oh : (HANDLE)_get_osfhandle(efd))
-                        : GetStdHandle(STD_ERROR_HANDLE);
-    if (want_in) {
-        SetHandleInformation(ih, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-    }
-    if (capture) {
-        SetHandleInformation(oh, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        if (!merge) {
-            SetHandleInformation(eh, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        }
-    }
-    si.hStdInput = ih;
-    si.hStdOutput = oh;
-    si.hStdError = eh;
+    /* merge_stderr follows stdout whether or not it is captured (#2048). */
+    HANDLE eh = merge ? oh : (capture ? (HANDLE)_get_osfhandle(efd) : GetStdHandle(STD_ERROR_HANDLE));
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof pi);
     pthread_mutex_lock(&zap_os_env_lock);
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
-                             envblock ? CREATE_UNICODE_ENVIRONMENT : 0, envblock, cwdz, &si, &pi);
+    BOOL ok = zap_win_spawn(cmdline, envblock, cwdz, ih, oh, eh, &pi);
     pthread_mutex_unlock(&zap_os_env_lock);
     free(cmdline);
     if (envblock) {
         free(envblock);
     }
+    if (ifd >= 0) {
+        close(ifd); /* the child holds its own duplicate */
+        unlink(itmpl);
+        ifd = -1;
+    }
     if (!ok) {
-        if (ifd >= 0) {
-            close(ifd);
-            unlink(itmpl);
-        }
         if (ofd >= 0) {
             close(ofd);
             unlink(otmpl);
@@ -4577,13 +4959,14 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
             close(efd);
             unlink(etmpl);
         }
+        free(display);
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "CreateProcess failed");
     }
-    if (ifd >= 0) {
-        close(ifd); /* child holds its own inherited handle */
-        ifd = -1;
+    DWORD wait_ms = INFINITE;
+    if (has_timeout) {
+        double ms = timeout_s * 1000.0;
+        wait_ms = !(ms > 0.0) ? 0 : (ms >= (double)(INFINITE - 1) ? INFINITE - 1 : (DWORD)ms);
     }
-    DWORD wait_ms = (timeout_s > 0.0) ? (DWORD)(timeout_s * 1000.0) : INFINITE;
     zap_enter_blocking();
     DWORD wr = WaitForSingleObject(pi.hProcess, wait_ms);
     if (wr == WAIT_TIMEOUT) {
@@ -4597,75 +4980,6 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     code = (int64_t)exit_code;
-#else
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    if (want_in) {
-        posix_spawn_file_actions_adddup2(&fa, ifd, 0);
-    }
-    if (capture) {
-        posix_spawn_file_actions_adddup2(&fa, ofd, 1);
-        posix_spawn_file_actions_adddup2(&fa, merge ? ofd : efd, 2);
-    }
-    if (want_cwd) {
-#if defined(ZAP_HAVE_SPAWN_CHDIR)
-        posix_spawn_file_actions_addchdir_np(&fa, cwdz);
-#else
-        posix_spawn_file_actions_destroy(&fa);
-        if (ifd >= 0) {
-            close(ifd);
-            unlink(itmpl);
-        }
-        if (ofd >= 0) {
-            close(ofd);
-            unlink(otmpl);
-        }
-        if (efd >= 0) {
-            close(efd);
-            unlink(etmpl);
-        }
-        free(cargv);
-        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "cwd= is not supported on this platform");
-#endif
-    }
-    pthread_mutex_lock(&zap_os_env_lock);
-    char **built = zap_proc_build_envp(env);
-    char **envp = built ? built : environ;
-    pid_t pid = 0;
-    posix_spawnattr_t spawn_attr;
-    int has_spawn_attr = zap_spawn_sigattr(&spawn_attr);
-    int rc = posix_spawnp(&pid, cargv[0], &fa, has_spawn_attr ? &spawn_attr : NULL, cargv, envp);
-    if (has_spawn_attr) {
-        posix_spawnattr_destroy(&spawn_attr);
-    }
-    pthread_mutex_unlock(&zap_os_env_lock);
-    posix_spawn_file_actions_destroy(&fa);
-    zap_proc_free_envp(built);
-    free(cargv);
-    if (want_in) {
-        close(ifd); /* the child has its own stdin from the temp file */
-        ifd = -1;
-    }
-    if (rc != 0) {
-        if (want_in) {
-            unlink(itmpl);
-        }
-        if (ofd >= 0) {
-            close(ofd);
-            unlink(otmpl);
-        }
-        if (efd >= 0) {
-            close(efd);
-            unlink(etmpl);
-        }
-        zap_sys_fail_errno(op, rc);
-    }
-    code = zap_proc_wait_timed(pid, timeout_s, &timed_out);
-#endif
-
-    if (want_in && ifd < 0) {
-        unlink(itmpl);
-    }
     if (timed_out) {
         if (ofd >= 0) {
             close(ofd);
@@ -4675,8 +4989,302 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
             close(efd);
             unlink(etmpl);
         }
+    } else {
+        r = (ZapProc *)zap_obj(&zap_desc_proc);
+        r->code = code;
+        r->out = NULL;
+        r->err = NULL;
+        int read_err = 0;
+        if (capture) {
+            r->out = (ZapStr *)zap_read_all_fd(ofd);
+            read_err = r->out ? 0 : errno;
+            close(ofd);
+            unlink(otmpl);
+            if (!merge) {
+                if (!read_err) {
+                    r->err = (ZapStr *)zap_read_all_fd(efd);
+                    if (!r->err) {
+                        read_err = errno;
+                    }
+                }
+                close(efd);
+                unlink(etmpl);
+            }
+        }
+        if (read_err) {
+            free(display);
+            zap_sys_fail_errno(op, read_err);
+        }
+    }
+#else
+    /* --- pipes (close-on-exec from creation, #2046) --- */
+    int ipipe[2] = {-1, -1}, opipe[2] = {-1, -1}, epipe[2] = {-1, -1};
+    if ((want_in && zap_proc_pipe(ipipe) != 0) || (capture && zap_proc_pipe(opipe) != 0) ||
+        (capture && !merge && zap_proc_pipe(epipe) != 0)) {
+        int e = errno;
+        zap_proc_close_pair(ipipe);
+        zap_proc_close_pair(opipe);
+        zap_proc_close_pair(epipe);
+        free(cargv);
+        free(display);
+        zap_sys_fail_errno(op, e);
+    }
+    /* stdin bytes: a malloc copy (the GC `input` may move during a park). */
+    size_t in_len = want_in ? (size_t)input->len : 0;
+    char *in_buf = NULL;
+    if (in_len > 0) {
+        in_buf = (char *)malloc(in_len);
+        if (!in_buf) {
+            zap_proc_close_pair(ipipe);
+            zap_proc_close_pair(opipe);
+            zap_proc_close_pair(epipe);
+            free(cargv);
+            free(display);
+            zap_sys_oom(op);
+        }
+        memcpy(in_buf, input->data, in_len);
+    }
+
+    pid_t pid = 0;
+    int rc = zap_proc_spawn(&pid, cargv, env, cwdz, want_in ? ipipe[0] : ZAP_PROC_INHERIT,
+                            capture ? opipe[1] : ZAP_PROC_INHERIT,
+                            merge ? ZAP_PROC_TO_STDOUT : (capture ? epipe[1] : ZAP_PROC_INHERIT));
+    free(cargv);
+    /* The child's ends belong to the child now. */
+    if (ipipe[0] >= 0) {
+        close(ipipe[0]);
+    }
+    if (opipe[1] >= 0) {
+        close(opipe[1]);
+    }
+    if (epipe[1] >= 0) {
+        close(epipe[1]);
+    }
+    int in_fd = ipipe[1], out_fd = opipe[0], err_fd = epipe[0];
+    if (rc != 0) {
+        if (in_fd >= 0) {
+            close(in_fd);
+        }
+        if (out_fd >= 0) {
+            close(out_fd);
+        }
+        if (err_fd >= 0) {
+            close(err_fd);
+        }
+        free(in_buf);
+        free(display);
+        zap_sys_fail_errno(op, rc);
+    }
+    if (in_fd >= 0) {
+        zap_proc_set_nonblock(in_fd);
+    }
+    if (out_fd >= 0) {
+        zap_proc_set_nonblock(out_fd);
+    }
+    if (err_fd >= 0) {
+        zap_proc_set_nonblock(err_fd);
+    }
+    if (in_fd >= 0 && in_len == 0) {
+        close(in_fd); /* explicit empty input: the child reads EOF at once */
+        in_fd = -1;
+    }
+
+    /* --- the multiplexer: a private epoll set parked on the netpoller --- */
+    int pidfd = zap_proc_pidfd(pid);
+    int ep = -1;
+    void *ep_pd = NULL;
+#if defined(ZAP_NETPOLL_EPOLL)
+    ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep >= 0) {
+        int fds[4] = {in_fd, out_fd, err_fd, pidfd};
+        int ok_add = 1;
+        for (int k = 0; k < 4; k++) {
+            if (fds[k] < 0) {
+                continue;
+            }
+            struct epoll_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.events = (k == 0) ? EPOLLOUT : EPOLLIN;
+            ev.data.fd = fds[k];
+            if (epoll_ctl(ep, EPOLL_CTL_ADD, fds[k], &ev) != 0) {
+                ok_add = 0;
+            }
+        }
+        if (ok_add) {
+            ep_pd = zap_netpoll_open((int64_t)ep);
+        }
+        if (!ep_pd) {
+            close(ep);
+            ep = -1;
+        }
+    }
+#endif
+
+    ZapProcSink out = {NULL, 0, 0}, err = {NULL, 0, 0};
+    size_t in_off = 0;
+    int reaped = 0, status = 0, cancelled = 0, io_err = 0;
+    int64_t deadline = has_timeout ? zap_proc_deadline(timeout_s) : 0;
+    for (;;) {
+        if (in_fd >= 0) {
+            int fr = zap_proc_feed(in_fd, in_buf, in_len, &in_off);
+            if (fr != 0) {
+                if (fr < 0) {
+                    io_err = errno;
+                }
+                close(in_fd); /* EOF for the child (closing also leaves the epoll set) */
+                in_fd = -1;
+                if (io_err) {
+                    break;
+                }
+            }
+        }
+        int *sfd[2] = {&out_fd, &err_fd};
+        ZapProcSink *sink[2] = {&out, &err};
+        for (int k = 0; k < 2; k++) {
+            if (*sfd[k] < 0) {
+                continue;
+            }
+            int sr = zap_proc_sink_read(*sfd[k], sink[k]);
+            if (sr != 0) {
+                if (sr == -1) {
+                    io_err = errno;
+                } else if (sr == -2) {
+                    io_err = ENOMEM;
+                }
+                close(*sfd[k]);
+                *sfd[k] = -1;
+            }
+        }
+        if (io_err) {
+            break;
+        }
+        if (!reaped) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                reaped = 1;
+                if (pidfd >= 0) {
+                    close(pidfd); /* also leaves the epoll set: no busy re-wake */
+                    pidfd = -1;
+                }
+            } else if (w < 0 && errno != EINTR) {
+                io_err = errno;
+                break;
+            }
+        }
+        if (reaped && in_fd < 0 && out_fd < 0 && err_fd < 0) {
+            break;
+        }
+        int64_t now = np_now_ns();
+        if (deadline && now >= deadline) {
+            timed_out = 1;
+            break;
+        }
+        if (g_is_cancelled()) {
+            cancelled = 1;
+            break;
+        }
+        /* Park. Without a pidfd the child's exit is not an event, so wake on a
+         * 10 ms tick; a 250 ms safety tick bounds any other missed wake. */
+        int64_t wake = now + ((!reaped && pidfd < 0) ? 10000000LL : 250000000LL);
+        if (deadline && deadline < wake) {
+            wake = deadline;
+        }
+        if (ep_pd) {
+            int64_t pr = zap_netpoll_wait(ep_pd, ZAP_POLL_READ, wake);
+            if (pr == ZAP_POLL_CANCELLED) {
+                cancelled = 1;
+                break;
+            }
+#if defined(ZAP_NETPOLL_EPOLL)
+            /* Clear the inner set's ready list; the I/O above acts on readiness. */
+            struct epoll_event evs[4];
+            (void)epoll_wait(ep, evs, 4, 0);
+#endif
+            if (pr == ZAP_POLL_CLOSED) {
+                zap_netpoll_close(ep_pd);
+                ep_pd = NULL;
+            }
+        } else {
+            struct pollfd pf[3];
+            int np = 0;
+            if (in_fd >= 0) {
+                pf[np].fd = in_fd;
+                pf[np].events = POLLOUT;
+                pf[np++].revents = 0;
+            }
+            if (out_fd >= 0) {
+                pf[np].fd = out_fd;
+                pf[np].events = POLLIN;
+                pf[np++].revents = 0;
+            }
+            if (err_fd >= 0) {
+                pf[np].fd = err_fd;
+                pf[np].events = POLLIN;
+                pf[np++].revents = 0;
+            }
+            int64_t ms = (wake - now + 999999LL) / 1000000LL;
+            if (ms < 1) {
+                ms = 1;
+            }
+            if (np == 0) {
+                if (zap_proc_nap((int64_t)ms * 1000000LL)) {
+                    cancelled = 1;
+                    break;
+                }
+            } else {
+                zap_enter_blocking();
+                (void)poll(pf, (nfds_t)np, (int)ms);
+                zap_leave_blocking();
+            }
+        }
+    }
+    if (!reaped && (timed_out || cancelled || io_err)) {
+        zap_proc_kill_reap(pid, &status);
+        reaped = 1;
+    }
+    if (ep_pd) {
+        zap_netpoll_close(ep_pd);
+    }
+    if (ep >= 0) {
+        close(ep);
+    }
+    if (pidfd >= 0) {
+        close(pidfd);
+    }
+    if (in_fd >= 0) {
+        close(in_fd);
+    }
+    if (out_fd >= 0) {
+        close(out_fd);
+    }
+    if (err_fd >= 0) {
+        close(err_fd);
+    }
+    free(in_buf);
+    if (cancelled || io_err) {
+        free(out.buf);
+        free(err.buf);
+        free(display);
+        if (cancelled) {
+            zap_raise(cancelled_exc());
+        }
+        zap_sys_fail_errno(op, io_err);
+    }
+    code = zap_proc_decode_status(status);
+    if (!timed_out) {
+        r = (ZapProc *)zap_obj(&zap_desc_proc);
+        r->code = code;
+        r->out = capture ? (ZapStr *)zap_str_new(out.buf ? out.buf : "", (int64_t)out.len) : NULL;
+        r->err = (capture && !merge) ? (ZapStr *)zap_str_new(err.buf ? err.buf : "", (int64_t)err.len) : NULL;
+    }
+    free(out.buf);
+    free(err.buf);
+#endif
+
+    if (timed_out) {
         char msg[256];
         int mn = snprintf(msg, sizeof msg, "%s: command timed out after %.3gs", op, timeout_s);
+        free(display);
         if (mn < 0) {
             mn = 0;
         }
@@ -4685,93 +5293,54 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
         }
         zap_panic_typed(ZAP_EXC_TIMEOUT_ERROR, zap_str_new(msg, (int64_t)mn));
     }
-
-    ZapProc *r = (ZapProc *)zap_obj(&zap_desc_proc);
-    r->code = code;
-    r->out = NULL;
-    r->err = NULL;
-    if (capture) {
-        r->out = (ZapStr *)zap_read_all_fd(ofd);
-        int read_err = r->out ? 0 : errno;
-        close(ofd);
-        unlink(otmpl);
-        if (merge) {
-            r->err = (ZapStr *)zap_str_new("", 0);
-        } else {
-            if (!read_err) {
-                r->err = (ZapStr *)zap_read_all_fd(efd);
-                if (!r->err) {
-                    read_err = errno;
-                }
-            }
-            close(efd);
-            unlink(etmpl);
-        }
-        if (read_err) {
-            zap_sys_fail_errno(op, read_err);
-        }
-    } else {
+    if (!r->out) {
         r->out = (ZapStr *)zap_str_new("", 0);
+    }
+    if (!r->err) {
         r->err = (ZapStr *)zap_str_new("", 0);
     }
 
     if (do_check && code != 0) {
-        /* RuntimeError (Zap has no dedicated CalledProcessError, D-0237): the
+        /* RuntimeError (Zap has no dedicated CalledProcessError yet, D-0237): the
          * message carries argv[0]/command and the exit code, plus a short tail of
          * captured stderr (or merged stdout) for context. */
-        const ZapStr *tail = (!merge && r->err && r->err->len > 0) ? r->err : r->out;
+        const ZapStr *tail = (!merge && r->err->len > 0) ? r->err : r->out;
         char msg[512];
-        int mn = snprintf(msg, sizeof msg, "%s: command '%s' exited with code %lld", op,
-                          display ? display : "?", (long long)code);
+        int mn = snprintf(msg, sizeof msg, "%s: command '%s' exited with code %lld", op, display,
+                          (long long)code);
+        free(display);
         if (mn < 0) {
             mn = 0;
-        }
-        if (tail && tail->len > 0 && mn < (int)sizeof msg - 2) {
-            int room = (int)sizeof msg - mn - 1;
-            int take = (int)(tail->len < room ? tail->len : room);
-            msg[mn++] = ':';
-            msg[mn++] = ' ';
-            room = (int)sizeof msg - mn;
-            if (take > room) {
-                take = room;
-            }
-            memcpy(msg + mn, tail->data, (size_t)take);
-            mn += take;
         }
         if (mn >= (int)sizeof msg) {
             mn = (int)sizeof msg - 1;
         }
+        if (tail && tail->len > 0 && mn < (int)sizeof msg - 2) {
+            msg[mn++] = ':';
+            msg[mn++] = ' ';
+            int room = (int)sizeof msg - mn;
+            int take = (int)(tail->len < room ? tail->len : room);
+            memcpy(msg + mn, tail->data, (size_t)take);
+            mn += take;
+        }
         zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(msg, (int64_t)mn));
     }
+    free(display);
     return r;
 }
 
-/* process.run(cmd, env, cwd, timeout_s, input, capture_output, merge_stderr)
- * -> ZapProc* (#97, #976). The exit code is the child's status, or 128+signo if
- * it was killed by a signal (POSIX). Raises on spawn failure / timeout. */
-void *zap_process_run(void *argv_list, void *env, void *cwd, double timeout_s,
-                      void *input, int64_t capture, int64_t merge) {
-    return zap_proc_run_impl("process.run", argv_list, (const ZapDict *)env,
-                             (const ZapStr *)cwd, timeout_s, (const ZapStr *)input,
-                             capture, merge, 0, 0);
-}
-
-/* process.check_run(...): like run, but raises RuntimeError on a non-zero exit
- * (Python `subprocess.run(check=True)`). Returns the `(0, out, err)` tuple. */
-void *zap_process_check_run(void *argv_list, void *env, void *cwd, double timeout_s,
-                            void *input, int64_t capture, int64_t merge) {
-    return zap_proc_run_impl("process.check_run", argv_list, (const ZapDict *)env,
-                             (const ZapStr *)cwd, timeout_s, (const ZapStr *)input,
-                             capture, merge, 1, 0);
-}
-
-/* process.run_shell(cmd, ...): run `cmd` through the system shell (`/bin/sh -c`
- * on POSIX, `cmd.exe /C` on Windows). Explicit opt-in shell form (#976). */
-void *zap_process_run_shell(void *cmd, void *env, void *cwd, double timeout_s,
-                            void *input, int64_t capture, int64_t merge) {
-    return zap_proc_run_impl("process.run_shell", cmd, (const ZapDict *)env,
-                             (const ZapStr *)cwd, timeout_s, (const ZapStr *)input,
-                             capture, merge, 0, 1);
+/* process._run / process._run_shell (the prelude run / check_run / run_shell,
+ * #2045): (cmd, is_shell, env, cwd, timeout_s, has_timeout, input, has_input,
+ * capture_output, merge_stderr, check) -> ZapProc*. The exit status is the
+ * child's, or -N when signal N killed it (POSIX, #2052). Raises on spawn
+ * failure, timeout and (with `check`) a non-zero exit. */
+void *zap_process_exec(void *cmd, int64_t is_shell, void *env, void *cwd, double timeout_s,
+                       int64_t has_timeout, void *input, int64_t has_input, int64_t capture,
+                       int64_t merge, int64_t check) {
+    const char *op = is_shell ? "process.run_shell" : (check ? "process.check_run" : "process.run");
+    return zap_proc_run_impl(op, cmd, (const ZapDict *)env, (const ZapStr *)cwd, timeout_s,
+                             has_timeout, (const ZapStr *)input, has_input, capture, merge,
+                             check != 0, is_shell != 0);
 }
 
 /* Field getters the lowerer calls to unpack the result into a tuple. */
@@ -4779,13 +5348,17 @@ int64_t zap_process_result_code(void *r) { return ((ZapProc *)r)->code; }
 void *zap_process_result_stdout(void *r) { return ((ZapProc *)r)->out; }
 void *zap_process_result_stderr(void *r) { return ((ZapProc *)r)->err; }
 
-/* --- process: streaming Popen-style handle (#976, D-0237) -------------------
+/* --- process: streaming Popen-style handle (#976, D-0237; #2046 #2047 #2049
+ * #2051 #2052) ---------------------------------------------------------------
  *
- * `process.Popen(...)` (the prelude struct) spawns a child with pipes for the
- * selected streams and hands back an opaque `ZapPopen` handle. Non-blocking
- * pipe reads/writes PARK the calling coroutine on the netpoller (epoll), freeing
- * the worker thread rather than blocking it — so interleaved stdout/stderr
- * streaming of output larger than a pipe buffer never deadlocks.
+ * `process.Popen(...)` (the prelude struct) spawns a child and hands back an
+ * opaque `ZapPopen` handle. Each std stream is inherited by default (CPython's
+ * None) and piped only when requested (#2049). Non-blocking pipe reads/writes
+ * PARK the calling coroutine on the netpoller (epoll), freeing the worker thread
+ * rather than blocking it, and so does `wait()` (#2051): the child's pidfd is
+ * registered with the netpoller (Linux), else the wait re-checks on a scheduler
+ * timer tick. A cancelled `wait()` raises Cancelled and leaves the child running
+ * (CPython's wait never kills).
  *
  * The handle is a NON-GC malloc block addressed by an `int64` handle (the
  * `http.Client` pool pattern, #990): a stable address the precise-Immix
@@ -4793,27 +5366,28 @@ void *zap_process_result_stderr(void *r) { return ((ZapProc *)r)->err; }
  * (`reaped`/`returncode`, closing a stream's fd) — ACROSS a park safely. (A GC
  * object would move under evacuation, invalidating the C pointer held across the
  * park.) Scratch read buffers are likewise malloc, copied into a GC `bytes` only
- * at the very end, after the last park. The block's fds/netpoller descriptors
- * are released on stream EOF, `close_stdin`, and `wait`; the small control block
- * itself is intentionally leaked on drop (like the keep-alive pool without
- * `shutdown`) — spawn a bounded number of children and join each with `wait`.
+ * at the very end, after the last park. Stream descriptors are released on
+ * stream EOF, `close_stdin` and `close_` — never by `wait()`, so output still
+ * buffered in a pipe stays readable after the child exits (#2049). The small
+ * control block itself is intentionally leaked on drop (like the keep-alive
+ * pool without `shutdown`).
  *
  * Windows: streaming over anonymous pipes needs named-pipe + overlapped IOCP
- * integration (I#196 basis) — a substantial, separately-landable follow-up that
- * CI (Linux-only) cannot exercise. `zap_popen_spawn` therefore raises a clear
- * "not yet supported on Windows" error there; the blocking run/check_run/
- * run_shell forms remain fully cross-platform. */
-
-#define ZAP_POPEN_RUNNING (-256) /* poll() sentinel: child has not exited yet */
+ * integration (I#196 basis) — a substantial, separately-landable follow-up.
+ * `zap_popen_spawn` therefore raises a clear "not yet supported on Windows"
+ * error there; the blocking run/check_run/run_shell forms remain fully
+ * cross-platform. */
 
 typedef struct {
     int64_t pid;
-    int in_fd;  /* stdin write end, or -1 (not opened / closed) */
+    int in_fd;  /* stdin write end, or -1 (not piped / closed) */
     int out_fd; /* stdout read end, or -1 */
     int err_fd; /* stderr read end, or -1 */
+    int pidfd;  /* the child's pidfd (Linux), or -1 */
     void *in_pd;
     void *out_pd;
     void *err_pd;
+    void *pid_pd; /* netpoller descriptor of `pidfd`, or NULL */
     int64_t returncode;
     int reaped; /* 0 = running, 1 = exited (returncode valid) */
 } ZapPopen;
@@ -4825,10 +5399,7 @@ static ZapPopen *zap_popen_of(int64_t h) { return (ZapPopen *)(intptr_t)h; }
 /* Make `fd` non-blocking and register it with the netpoller. `*pd_out` is the
  * descriptor (NULL when the netpoller is unavailable -> blocking-poll fallback). */
 static void zap_popen_arm_fd(int fd, void **pd_out) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) {
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
+    zap_proc_set_nonblock(fd);
     *pd_out = zap_netpoll_open((int64_t)fd);
 }
 
@@ -4847,15 +5418,18 @@ static int zap_popen_park(int fd, void *pd, int mode) {
         return 0;
     }
     for (;;) {
+        if (g_is_cancelled()) {
+            return -3;
+        }
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = (short)((mode == ZAP_POLL_READ) ? POLLIN : POLLOUT);
         pfd.revents = 0;
         zap_enter_blocking();
-        int n = poll(&pfd, 1, -1);
+        int n = poll(&pfd, 1, 100); /* bounded so a cancellation is observed */
         int saved = errno;
         zap_leave_blocking();
-        if (n < 0 && saved == EINTR) {
+        if (n == 0 || (n < 0 && saved == EINTR)) {
             continue;
         }
         return (n < 0) ? -1 : 0;
@@ -4873,10 +5447,18 @@ static void zap_popen_close_stream(int *fd, void **pd) {
         *fd = -1;
     }
 }
+
+/* Record a reaped child's status and release its pidfd. */
+static void zap_popen_set_reaped(ZapPopen *h, int status) {
+    h->returncode = zap_proc_decode_status(status);
+    h->reaped = 1;
+    zap_popen_close_stream(&h->pidfd, &h->pid_pd);
+}
 #endif /* ZAP_PLATFORM_POSIX */
 
 /* process._popen_spawn(argv, env, cwd, flags) -> int64 handle. flags bits:
- * 1 merge_stderr, 2 want_stdin, 4 want_stdout, 8 want_stderr. */
+ * 1 merge_stderr, 2 pipe stdin, 4 pipe stdout, 8 pipe stderr. An unpiped
+ * stream is inherited; merge_stderr sends stderr wherever stdout goes (#2048). */
 int64_t zap_popen_spawn(void *argv_list, void *env, void *cwd, int64_t flags) {
 #if defined(ZAP_PLATFORM_WINDOWS)
     (void)argv_list;
@@ -4893,8 +5475,12 @@ int64_t zap_popen_spawn(void *argv_list, void *env, void *cwd, int64_t flags) {
     const ZapStr *cwds = (const ZapStr *)cwd;
     int want_cwd = (cwds && cwds->len > 0);
     char *cwdz = want_cwd ? zap_sys_cstr(cwds, "process.Popen") : NULL;
-    (void)cwdz;
     zap_proc_check_env((const ZapDict *)env, "process.Popen");
+#if !defined(ZAP_HAVE_SPAWN_CHDIR)
+    if (want_cwd) {
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "process.Popen", "cwd= is not supported on this platform");
+    }
+#endif
 
     int64_t n = zap_list_len(argv_list);
     if (n < 1) {
@@ -4910,70 +5496,29 @@ int64_t zap_popen_spawn(void *argv_list, void *env, void *cwd, int64_t flags) {
     }
     cargv[n] = NULL;
 
-    /* Pipes: [0] read end, [1] write end. Parent keeps the far end per stream. */
+    /* Pipes: [0] read end, [1] write end; close-on-exec from creation (#2046). */
     int ipipe[2] = {-1, -1}, opipe[2] = {-1, -1}, epipe[2] = {-1, -1};
-    if ((want_in && pipe(ipipe) != 0) || (want_out && pipe(opipe) != 0) ||
-        (want_err && pipe(epipe) != 0)) {
+    if ((want_in && zap_proc_pipe(ipipe) != 0) || (want_out && zap_proc_pipe(opipe) != 0) ||
+        (want_err && zap_proc_pipe(epipe) != 0)) {
         int e = errno;
-        for (int k = 0; k < 2; k++) {
-            if (ipipe[k] >= 0) close(ipipe[k]);
-            if (opipe[k] >= 0) close(opipe[k]);
-            if (epipe[k] >= 0) close(epipe[k]);
-        }
+        zap_proc_close_pair(ipipe);
+        zap_proc_close_pair(opipe);
+        zap_proc_close_pair(epipe);
         free(cargv);
         zap_sys_fail_errno("process.Popen", e);
     }
 
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    if (want_in) {
-        posix_spawn_file_actions_adddup2(&fa, ipipe[0], 0);
-        posix_spawn_file_actions_addclose(&fa, ipipe[1]); /* child drops the write end */
-    }
-    if (want_out) {
-        posix_spawn_file_actions_adddup2(&fa, opipe[1], 1);
-        posix_spawn_file_actions_addclose(&fa, opipe[0]);
-    }
-    if (merge && want_out) {
-        posix_spawn_file_actions_adddup2(&fa, opipe[1], 2); /* 2>&1 */
-    } else if (want_err) {
-        posix_spawn_file_actions_adddup2(&fa, epipe[1], 2);
-        posix_spawn_file_actions_addclose(&fa, epipe[0]);
-    }
-    if (want_cwd) {
-#if defined(ZAP_HAVE_SPAWN_CHDIR)
-        posix_spawn_file_actions_addchdir_np(&fa, cwdz);
-#else
-        posix_spawn_file_actions_destroy(&fa);
-        for (int k = 0; k < 2; k++) {
-            if (ipipe[k] >= 0) close(ipipe[k]);
-            if (opipe[k] >= 0) close(opipe[k]);
-            if (epipe[k] >= 0) close(epipe[k]);
-        }
-        free(cargv);
-        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "process.Popen", "cwd= is not supported on this platform");
-#endif
-    }
-
-    pthread_mutex_lock(&zap_os_env_lock);
-    char **built = zap_proc_build_envp((const ZapDict *)env);
-    char **envp = built ? built : environ;
     pid_t pid = 0;
-    posix_spawnattr_t spawn_attr;
-    int has_spawn_attr = zap_spawn_sigattr(&spawn_attr);
-    int rc = posix_spawnp(&pid, cargv[0], &fa, has_spawn_attr ? &spawn_attr : NULL, cargv, envp);
-    if (has_spawn_attr) {
-        posix_spawnattr_destroy(&spawn_attr);
-    }
-    pthread_mutex_unlock(&zap_os_env_lock);
-    posix_spawn_file_actions_destroy(&fa);
-    zap_proc_free_envp(built);
+    int rc = zap_proc_spawn(&pid, cargv, (const ZapDict *)env, cwdz,
+                            want_in ? ipipe[0] : ZAP_PROC_INHERIT,
+                            want_out ? opipe[1] : ZAP_PROC_INHERIT,
+                            merge ? ZAP_PROC_TO_STDOUT : (want_err ? epipe[1] : ZAP_PROC_INHERIT));
     free(cargv);
 
     /* Close the child's ends we kept open in the parent. */
-    if (want_in && ipipe[0] >= 0) close(ipipe[0]);
-    if (want_out && opipe[1] >= 0) close(opipe[1]);
-    if (want_err && epipe[1] >= 0) close(epipe[1]);
+    if (ipipe[0] >= 0) close(ipipe[0]);
+    if (opipe[1] >= 0) close(opipe[1]);
+    if (epipe[1] >= 0) close(epipe[1]);
 
     if (rc != 0) {
         if (ipipe[1] >= 0) close(ipipe[1]);
@@ -4987,31 +5532,33 @@ int64_t zap_popen_spawn(void *argv_list, void *env, void *cwd, int64_t flags) {
         if (ipipe[1] >= 0) close(ipipe[1]);
         if (opipe[0] >= 0) close(opipe[0]);
         if (epipe[0] >= 0) close(epipe[0]);
-        if (rc == 0) {
-            kill(pid, SIGKILL);
-            int st;
-            waitpid(pid, &st, 0);
-        }
+        int st;
+        zap_proc_kill_reap(pid, &st);
         zap_sys_oom("process.Popen");
     }
     h->pid = (int64_t)pid;
-    h->in_fd = want_in ? ipipe[1] : -1;
-    h->out_fd = want_out ? opipe[0] : -1;
-    h->err_fd = want_err ? epipe[0] : -1;
+    h->in_fd = ipipe[1];
+    h->out_fd = opipe[0];
+    h->err_fd = epipe[0];
+    h->pidfd = zap_proc_pidfd(pid);
     h->in_pd = NULL;
     h->out_pd = NULL;
     h->err_pd = NULL;
+    h->pid_pd = NULL;
     h->returncode = 0;
     h->reaped = 0;
     if (h->in_fd >= 0) zap_popen_arm_fd(h->in_fd, &h->in_pd);
     if (h->out_fd >= 0) zap_popen_arm_fd(h->out_fd, &h->out_pd);
     if (h->err_fd >= 0) zap_popen_arm_fd(h->err_fd, &h->err_pd);
+    if (h->pidfd >= 0) h->pid_pd = zap_netpoll_open((int64_t)h->pidfd);
     return (int64_t)(intptr_t)h;
 #endif
 }
 
 /* process._popen_write(h, data) -> bytes written (== len(data)). Parks while the
- * pipe is full; raises on a broken pipe or a closed stdin. */
+ * pipe is full. A child that stopped reading raises BrokenPipeError (an
+ * OSError) instead of killing this process with SIGPIPE (#2047, #1801); a
+ * stdin that was never piped or was closed raises OSError. */
 int64_t zap_popen_write(int64_t h_, void *data_) {
 #if defined(ZAP_PLATFORM_WINDOWS)
     (void)h_;
@@ -5035,31 +5582,35 @@ int64_t zap_popen_write(int64_t h_, void *data_) {
         zap_sys_oom("process.Popen.write");
     }
     memcpy(scratch, data->data, (size_t)total);
-    int64_t left = total;
-    const char *p = scratch;
-    while (left > 0) {
-        ssize_t w = write(h->in_fd, p, (size_t)left);
-        if (w < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                int pr = zap_popen_park(h->in_fd, h->in_pd, ZAP_POLL_WRITE);
-                if (pr == -3) {
-                    free(scratch);
-                    zap_raise(cancelled_exc());
-                }
-                if (pr < 0) {
-                    free(scratch);
-                    zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "process.Popen.write", "stdin closed");
-                }
-                continue;
-            }
+    size_t off = 0;
+    while (off < (size_t)total) {
+        if (h->in_fd < 0) {
             free(scratch);
-            zap_sys_fail_errno("process.Popen.write", errno);
+            zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "process.Popen.write", "stdin closed");
         }
-        p += w;
-        left -= (int64_t)w;
+        ZapPipeGuard guard;
+        int err = zap_pipe_guard_begin(&guard, h->in_fd);
+        if (err == 0) {
+            err = zap_write_remaining(h->in_fd, scratch, (size_t)total, &off);
+            zap_pipe_guard_end(&guard, err);
+        }
+        if (err == 0) {
+            break;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            int pr = zap_popen_park(h->in_fd, h->in_pd, ZAP_POLL_WRITE);
+            if (pr == -3) {
+                free(scratch);
+                zap_raise(cancelled_exc());
+            }
+            if (pr < 0) {
+                free(scratch);
+                zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "process.Popen.write", "stdin closed");
+            }
+            continue;
+        }
+        free(scratch);
+        zap_sys_fail_errno("process.Popen.write", err);
     }
     free(scratch);
     return total;
@@ -5071,6 +5622,19 @@ void zap_popen_close_stdin(int64_t h_) {
 #if defined(ZAP_PLATFORM_POSIX)
     ZapPopen *h = zap_popen_of(h_);
     zap_popen_close_stream(&h->in_fd, &h->in_pd);
+#else
+    (void)h_;
+#endif
+}
+
+/* process._popen_close(h): release every pipe this handle still holds (#2049).
+ * Unread output is discarded; the child is not waited for or signalled. */
+void zap_popen_close(int64_t h_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    ZapPopen *h = zap_popen_of(h_);
+    zap_popen_close_stream(&h->in_fd, &h->in_pd);
+    zap_popen_close_stream(&h->out_fd, &h->out_pd);
+    zap_popen_close_stream(&h->err_fd, &h->err_pd);
 #else
     (void)h_;
 #endif
@@ -5190,58 +5754,53 @@ static int zap_popen_try_reap(ZapPopen *h) {
         w = waitpid((pid_t)h->pid, &status, WNOHANG);
     } while (w < 0 && errno == EINTR);
     if (w == (pid_t)h->pid) {
-        if (WIFEXITED(status)) {
-            h->returncode = (int64_t)WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-            h->returncode = 128 + (int64_t)WTERMSIG(status);
-        } else {
-            h->returncode = -1;
-        }
-        h->reaped = 1;
+        zap_popen_set_reaped(h, status);
         return 1;
     }
     return 0;
 }
 #endif /* ZAP_PLATFORM_POSIX */
 
-/* process._popen_poll(h) -> returncode, or ZAP_POPEN_RUNNING while still alive. */
+/* process._popen_poll(h) -> 1 once the child has exited (reaping it without
+ * blocking), else 0. The prelude turns this into `Optional[int64]` (#2052). */
 int64_t zap_popen_poll(int64_t h_) {
 #if defined(ZAP_PLATFORM_POSIX)
-    ZapPopen *h = zap_popen_of(h_);
-    return zap_popen_try_reap(h) ? h->returncode : ZAP_POPEN_RUNNING;
+    return zap_popen_try_reap(zap_popen_of(h_));
 #else
     (void)h_;
-    return ZAP_POPEN_RUNNING;
+    return 0;
 #endif
 }
 
-/* process._popen_wait(h) -> returncode (blocks until exit). Releases the stream
- * fds/netpoller descriptors on return (read all output BEFORE waiting). */
+/* process._popen_exited(h) -> 1 if a poll()/wait() has already reaped the child
+ * (no reap attempt of its own: CPython's `returncode` attribute), else 0. */
+int64_t zap_popen_exited(int64_t h_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return zap_popen_of(h_)->reaped ? 1 : 0;
+#else
+    (void)h_;
+    return 0;
+#endif
+}
+
+/* process._popen_wait(h) -> returncode. PARKS until the child exits (#2051);
+ * a scope cancellation raises Cancelled and leaves the child running. The
+ * stream pipes stay open: output still buffered in them remains readable after
+ * the wait (#2049). */
 int64_t zap_popen_wait(int64_t h_) {
 #if defined(ZAP_PLATFORM_POSIX)
     ZapPopen *h = zap_popen_of(h_);
     if (!h->reaped) {
         int status = 0;
-        pid_t w;
-        zap_enter_blocking();
-        do {
-            w = waitpid((pid_t)h->pid, &status, 0);
-        } while (w < 0 && errno == EINTR);
-        zap_leave_blocking();
-        if (w < 0) {
-            h->returncode = -1;
-        } else if (WIFEXITED(status)) {
-            h->returncode = (int64_t)WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-            h->returncode = 128 + (int64_t)WTERMSIG(status);
-        } else {
-            h->returncode = -1;
+        int wr = zap_proc_wait_child((pid_t)h->pid, h->pid_pd, 0, &status);
+        if (wr == ZAP_PROC_WAIT_CANCELLED) {
+            zap_raise(cancelled_exc());
         }
-        h->reaped = 1;
+        if (wr == ZAP_PROC_WAIT_ERROR) {
+            zap_sys_fail_errno("process.Popen.wait", errno);
+        }
+        zap_popen_set_reaped(h, status);
     }
-    zap_popen_close_stream(&h->in_fd, &h->in_pd);
-    zap_popen_close_stream(&h->out_fd, &h->out_pd);
-    zap_popen_close_stream(&h->err_fd, &h->err_pd);
     return h->returncode;
 #else
     (void)h_;
@@ -5250,11 +5809,12 @@ int64_t zap_popen_wait(int64_t h_) {
 #endif
 }
 
-/* process._popen_returncode(h) -> returncode; raises RuntimeError if running. */
+/* process._popen_returncode(h) -> returncode of a reaped child (the prelude
+ * checks `_popen_exited` / `_popen_poll` first); raises RuntimeError otherwise. */
 int64_t zap_popen_returncode(int64_t h_) {
 #if defined(ZAP_PLATFORM_POSIX)
     ZapPopen *h = zap_popen_of(h_);
-    if (!zap_popen_try_reap(h)) {
+    if (!h->reaped) {
         zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
                         zap_str_new("process.Popen.returncode: process still running", 48));
     }
@@ -5269,7 +5829,8 @@ int64_t zap_popen_returncode(int64_t h_) {
 /* process._popen_pid(h) -> child process id. */
 int64_t zap_popen_pid(int64_t h_) { return zap_popen_of(h_)->pid; }
 
-/* process._popen_signal(h, sig): terminate(15) / kill(9). No-op once reaped. */
+/* process._popen_signal(h, sig): terminate(15) / kill(9). No-op once reaped
+ * (the pid may already belong to another process). */
 void zap_popen_signal(int64_t h_, int64_t sig) {
 #if defined(ZAP_PLATFORM_POSIX)
     ZapPopen *h = zap_popen_of(h_);

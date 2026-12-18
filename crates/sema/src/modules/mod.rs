@@ -34,7 +34,7 @@ fn seam_default_arg(def: SeamDefault, span: Span) -> Arg {
         SeamDefault::Float(lexeme) => Expr::Float(lexeme.to_string(), span),
         // An int literal (its raw lexeme), e.g. `statistics.quantiles`'s `n=4`.
         SeamDefault::Int(lexeme) => Expr::Int(lexeme.to_string(), span),
-        // A plain string literal, e.g. `process.run`'s `cwd=""` / `input=""`.
+        // A plain string literal, e.g. `io.StringIO`'s `initial_value=""`.
         SeamDefault::Str(s) => Expr::Str {
             value: s.to_string(),
             raw: false,
@@ -43,7 +43,7 @@ fn seam_default_arg(def: SeamDefault, span: Span) -> Arg {
             span,
             fstring_fields: Vec::new(),
         },
-        // A bool literal, e.g. `process.run`'s `capture_output=True`.
+        // A bool literal, e.g. `json.dumps`'s `sort_keys=False`.
         SeamDefault::Bool(b) => Expr::Bool(b, span),
     };
     Arg {

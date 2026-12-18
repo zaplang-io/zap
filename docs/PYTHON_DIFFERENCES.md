@@ -1514,6 +1514,44 @@ use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)
   writes. An `io.writer(1)` keeps its own buffer: its bytes appear when it is
   flushed or closed (or at exit), not merged into `print`'s buffer.
 
+### `process` (`subprocess`) runtime behaviour (epic #2058; decisions/stdlib/2058-process-runtime-correctness.md)
+
+- **Result.** `process.run` / `check_run` / `run_shell` return a
+  `CompletedProcess` with CPython's `args`, `returncode`, `stdout`, `stderr` and
+  `check_returncode()`. `args` is a `list[str]` (`[cmd]` for `run_shell`, where
+  CPython keeps the string). `stdout` / `stderr` are `str` and are `""` when not
+  captured (CPython: `None`); `check_returncode()` raises `RuntimeError`
+  (CPython: `CalledProcessError`). Unlike CPython's result, it also unpacks in
+  field order: `auto args, code, out, err = process.run(...)`.
+- **Signal deaths** are `-N`, as in CPython. `Popen.poll()` /
+  `Popen.returncode()` are methods returning `Optional[int64]` (CPython:
+  `poll()` and the `returncode` attribute); `pid()` is a method.
+- **Options.** `check_run` is `run(..., check=True)` and `run_shell` is
+  `run(..., shell=True)`. `timeout` is `None` (wait forever) or seconds as an
+  int or float; zero or negative raises `TimeoutError` at once. `input=None`
+  inherits stdin and `input=""` gives EOF. `merge_stderr=True` is
+  `stderr=STDOUT`; `env` augments the inherited environment (D-0237).
+- **Descriptors and signals.** Children receive only fds 0, 1 and 2
+  (`close_fds=True`) and start with an empty signal mask and default
+  dispositions (`restore_signals=True`); `pass_fds` is not offered. On glibc
+  older than 2.34 a descriptor the program opened without close-on-exec can
+  still reach a child.
+- **Capture.** On POSIX output is read to end-of-file through pipes, as in
+  CPython, so a background grandchild that keeps stdout open makes `run` wait
+  for it. Windows captures into temp files, so there the capture ends when the
+  direct child exits and later grandchild output is lost.
+- **Waiting and cancellation.** `run` and `Popen.wait()` park the coroutine
+  (Linux: the child's pidfd on the netpoller), so other coroutines keep running.
+  A cancelled scope makes `run` kill and reap the child before raising
+  `Cancelled`; a cancelled `Popen.wait()` raises and leaves the child running.
+  On macOS and on the native main thread the wait polls in short blocking naps.
+- **`Popen` streams.** Each stream is inherited unless `stdin=True` /
+  `stdout=True` / `stderr=True` pipes it (CPython: `stdin=PIPE`, ...). Reading
+  a stream that was not piped returns `b""` (CPython: `proc.stdout` is
+  `None`). `wait()` leaves unread output readable. `close_()` releases the
+  pipes (`close` is a keyword; CPython releases them with `with`). Streaming
+  `Popen` is POSIX-only (D-0237).
+
 ### Recursion and stack limits (#1896)
 
 Zap guards native and coroutine stacks by byte usage. An overflow ends the

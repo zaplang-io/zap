@@ -293,6 +293,14 @@ Native handles are opaque types, not `bytes`: an http response is an
 as data. Module internals (`zlib._…`, `http._pool_…`) are not callable from user
 code. See [opaque native handles](decisions/stdlib/2483-opaque-native-handles.md).
 
+`process.run`, `check_run` and `run_shell` return a `CompletedProcess`
+(`args`, `returncode`, `stdout`, `stderr`, `check_returncode()`), with `-N` for
+a child killed by signal N. Children see only fds 0, 1 and 2 and start with
+default signal handling, and every wait parks its coroutine, so a
+`scope(timeout=...)` can cancel it. `process.Popen` inherits each stream unless
+`stdin=` / `stdout=` / `stderr=True` pipes it. See
+[process runtime behaviour](decisions/stdlib/2058-process-runtime-correctness.md).
+
 ### Exact decimal arithmetic
 
 Use the immutable `Decimal` type for exact base-10 amounts and calculations.
