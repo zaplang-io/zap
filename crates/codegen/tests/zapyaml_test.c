@@ -59,6 +59,23 @@ static void depth_limits(void) {
     free(source);
 }
 
+static void encoding_and_marks(void) {
+    const unsigned char le[] = {0xff, 0xfe, 'a', 0, ':', 0, ' ', 0, '1', 0};
+    const unsigned char be[] = {0xfe, 0xff, 0, 'a', 0, ':', 0, ' ', 0, '1'};
+    const unsigned char *inputs[] = {le, be};
+    for (size_t i = 0; i < 2; i++) {
+        ZapYamlBuffer output = {0};
+        ZapYamlProblem result = zap_yaml_parse(inputs[i], sizeof le, 0, &output);
+        assert(!result.problem && output.len == 7 && memcmp(output.data, "{\"a\":1}", 7) == 0);
+        free(output.data);
+    }
+    const char bad[] = "é: 1\r\nκ: \xff";
+    ZapYamlBuffer output = {0};
+    ZapYamlProblem result = zap_yaml_parse((const unsigned char *)bad, sizeof bad - 1, 0, &output);
+    assert(result.problem && result.mark.line == 1 && result.mark.column == 3);
+    free(output.data);
+}
+
 static void quote_round_trip(void) {
     const char original[] = "a long  string with   multiple spaces, \\ and \" and \n"
                             "\\x literal, \t text \xc3\xa9 \xf0\x9f\x98\x80";
@@ -83,7 +100,9 @@ static void quote_round_trip(void) {
 
 int main(void) {
     parsed("", "null");
+    parsed("\xef\xbb\xbf---\r'a': 1\r\nb: 2\r...", "{\"a\":1,\"b\":2}");
     depth_limits();
+    encoding_and_marks();
     quote_round_trip();
     puts("YAML event adapter contract passed");
     return 0;
