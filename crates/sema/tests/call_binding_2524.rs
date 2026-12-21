@@ -179,12 +179,12 @@ fn prelude_factory_calls() {
     assert_message(
         "import process\ndef main():\n    auto p = process.Popen(cwd=\"/\")\n",
         "ZAP4020",
-        "missing required argument 'cmd'",
+        "missing required argument 'args'",
     );
     assert_message(
-        "import process\ndef main():\n    auto p = process.Popen([\"x\"], cmd=[\"y\"])\n",
+        "import process\ndef main():\n    auto p = process.Popen([\"x\"], args=[\"y\"])\n",
         "ZAP4020",
-        "got multiple values for parameter 'cmd'",
+        "got multiple values for parameter 'args'",
     );
-    assert_ok("import process\ndef main():\n    auto p = process.Popen(cmd=[\"x\"], cwd=\"/\")\n");
+    assert_ok("import process\ndef main():\n    auto p = process.Popen(args=[\"x\"], cwd=\"/\")\n");
 }

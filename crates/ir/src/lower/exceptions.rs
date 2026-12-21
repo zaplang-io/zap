@@ -85,6 +85,9 @@ impl<'a> FnLower<'a> {
         type_id: i64,
         args: &[ast::Arg],
     ) -> Result<Value, LowerError> {
+        if type_id == 62 || type_id == 63 {
+            return self.new_subprocess_exception(name, type_id == 62, args);
+        }
         if type_id == 58 {
             let [msg, doc, pos] = args else {
                 return Err(err(
@@ -123,6 +126,81 @@ impl<'a> FnLower<'a> {
             dest: Some(exc),
             func: "zap_exception_new".to_string(),
             args: vec![id, message],
+        });
+        Ok(exc)
+    }
+
+    /// `process.CalledProcessError(returncode, cmd, output=None, stderr=None)`
+    /// / `process.TimeoutExpired(cmd, timeout, output=None, stderr=None)`
+    /// (#2053): bind CPython's parameters (`stdout=` names `output`), then build
+    /// the exception and its payload in the runtime. An omitted or `None`
+    /// output is the empty `bytes`. Sema has checked the types.
+    fn new_subprocess_exception(
+        &mut self,
+        name: &str,
+        called: bool,
+        args: &[ast::Arg],
+    ) -> Result<Value, LowerError> {
+        let params: [&str; 4] = if called {
+            ["returncode", "cmd", "output", "stderr"]
+        } else {
+            ["cmd", "timeout", "output", "stderr"]
+        };
+        let mut bound: [Option<&Expr>; 4] = [None; 4];
+        let mut pos = 0;
+        for a in args {
+            let slot = match a.name.as_deref() {
+                None => {
+                    pos += 1;
+                    pos - 1
+                }
+                Some("stdout") => 2,
+                Some(k) => params
+                    .iter()
+                    .position(|p| *p == k)
+                    .ok_or_else(|| err(format!("{name}() has no parameter named '{k}'")))?,
+            };
+            if slot >= 4 || bound[slot].is_some() {
+                return Err(err(format!(
+                    "{name}() takes {} arguments",
+                    params.join(", ")
+                )));
+            }
+            bound[slot] = Some(&a.value);
+        }
+        let mut vals = Vec::with_capacity(4);
+        for (i, e) in bound.iter().enumerate() {
+            let v = match (params[i], e) {
+                (p, None) if p == "returncode" || p == "cmd" || p == "timeout" => {
+                    return Err(err(format!("{name}() missing required argument '{p}'")));
+                }
+                (_, None) | (_, Some(Expr::None(_))) => self.strconst(""),
+                ("returncode", Some(e)) => {
+                    let (v, t) = self.expr(e)?;
+                    self.widen_int_to_i64(v, &t)
+                }
+                ("timeout", Some(e)) => {
+                    let (v, t) = self.expr(e)?;
+                    if t == Ty::F64 {
+                        v
+                    } else {
+                        self.coerce(v, t, Ty::F64)
+                    }
+                }
+                (_, Some(e)) => self.expr(e)?.0,
+            };
+            vals.push(v);
+        }
+        let exc = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(exc),
+            func: if called {
+                "zap_called_process_error_new"
+            } else {
+                "zap_timeout_expired_new"
+            }
+            .to_string(),
+            args: vals,
         });
         Ok(exc)
     }
@@ -305,6 +383,24 @@ impl<'a> FnLower<'a> {
                     return Ok(Some((d, fty)));
                 }
             }
+        }
+        if class == "process.CalledProcessError" || class == "process.TimeoutExpired" {
+            let called = class == "process.CalledProcessError";
+            let (getter, ty) = match name {
+                "cmd" => ("zap_subprocess_error_cmd", Ty::List(Elem::Ptr)),
+                "output" | "stdout" => ("zap_subprocess_error_output", Ty::Bytes),
+                "stderr" => ("zap_subprocess_error_stderr", Ty::Bytes),
+                "returncode" if called => ("zap_subprocess_error_returncode", Ty::I64),
+                "timeout" if !called => ("zap_subprocess_error_timeout", Ty::F64),
+                _ => return Ok(None),
+            };
+            let d = self.new_value(ty);
+            self.emit(Inst::Call {
+                dest: Some(d),
+                func: getter.to_string(),
+                args: vec![obj],
+            });
+            return Ok(Some((d, ty)));
         }
         if class == "json.JSONDecodeError" {
             let (getter, ty) = match name {
@@ -501,6 +597,9 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "argparse.ArgumentError",
     "json.JSONDecodeError",
     "UnicodeEncodeError",
+    "process.SubprocessError",
+    "process.CalledProcessError",
+    "process.TimeoutExpired",
 ];
 
 /// The direct parent class of a built-in exception (by name), mirroring the
@@ -542,8 +641,13 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "UnicodeDecodeError"
         | "UnicodeEncodeError"
         | "UnsupportedOperation" => "ValueError",
-        "BrokenBarrierError" | "concurrent.BrokenExecutor" => "RuntimeError",
+        "BrokenBarrierError" | "concurrent.BrokenExecutor" | "process.SubprocessError" => {
+            "RuntimeError"
+        }
         "concurrent.BrokenThreadPool" => "concurrent.BrokenExecutor",
+        // #2053: `TimeoutExpired` also counts as a `TimeoutError` at runtime
+        // (a second edge in zap_exception_is_a).
+        "process.CalledProcessError" | "process.TimeoutExpired" => "process.SubprocessError",
         "ZeroDivisionError" | "OverflowError" => "ArithmeticError",
         _ => "Exception",
     })

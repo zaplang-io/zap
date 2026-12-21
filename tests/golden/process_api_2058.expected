@@ -1,0 +1,161 @@
+3
+['/bin/sh', '-c', 'echo out; echo boom 1>&2; exit 3']
+b'out\n'
+b'out\n'
+b'boom\n'
+Command ['/bin/sh', '-c', 'echo out; echo boom 1>&2; exit 3'] returned non-zero exit status 3.
+boom
+True
+True
+False
+2302
+Command ['/bin/false'] returned non-zero exit status 1.
+0
+-15
+Command ['/bin/sh', '-c', 'kill -TERM $$'] died with <Signals.SIGTERM: 15>.
+runtime-error
+subprocess-error
+timeout-error
+timeout-is-subprocess-error
+b'partial\n'
+b'err-partial\n'
+0.5
+['echo partial; echo err-partial 1>&2; sleep 5']
+Command ['echo partial; echo err-partial 1>&2; sleep 5'] timed out after 0.5 seconds
+True
+2 ['x', 'y'] b'o' b'e'
+Command ['x', 'y'] returned non-zero exit status 2.
+e
+Command ['z'] timed out after 3.0 seconds
+0
+plain
+process.run: No such file or directory: /nonexistent/zap-tool
+process.run: No such file or directory: zap-no-such-program-anywhere
+process.run: No such file or directory: /nonexistent-zap-dir
+process.run: Not a directory: /bin/sh
+process.Popen: No such file or directory: /nonexistent/zap-tool
+b'\xff'
+1
+invalid utf-8
+a�b
+3
+ab
+é
+True
+b'a\r\nb'
+True
+b''
+0
+b'a\x00b'
+héllo ✓
+7
+b'a\n'
+[b'b\n', b'c']
+b''
+0
+True
+True
+end
+0
+éé
+é
+True
+b'abcd'
+b'ef\n'
+[b'gh']
+1000000
+0
+['/bin/cat']
+300000 300000
+0
+0.5
+True
+-9
+first timeout
+process.Popen.communicate: Cannot send input after starting communication
+['/bin/sleep', '30']
+False
+-15
+-15
+/bin/sh
+4
+b''
+b'hi\n'
+b''
+process.Popen.stdin.write: stdin was not piped
+process.Popen.read: stdout was not piped
+process.Popen.readline: stderr was not piped
+process.Popen.stdin.write: I/O operation on closed file
+0
+A=1
+0
+True
+True
+False
+PATH=/usr/bin:/bin
+0
+process.run: No such file or directory: env
+bad name
+bad name
+bad name
+bad value
+b'ab'
+b''
+b''
+b'kept\n'
+b''
+to-file
+b'to-file\n'
+3
+0 0
+a
+b
+
+session timeout
+group timeout
+False
+False
+True
+True
+kept
+closed
+process.run: bad value(s) in pass_fds
+zap-alias
+stdin and input arguments may not both be used.
+stdout and stderr arguments may not be used with capture_output.
+stdout=STDOUT
+start_new_session and process_group may not both be used.
+3
+5
+0
+6 ['exit 6']
+b'hi\n'
+True
+b'out\nerr\n'
+2 b'partial\n'
+True
+1 x
+0 err
+-9 0
+42
+0
+''
+plain-word_1.2/x@y%z+=:,
+'a b; rm -rf x'
+'it'"'"'s'
+'$HOME `id` "q"'
+True
+'héllo'
+['cp', 'a b', 'c"d', 'e f']
+['a', "it's", '$x', '']
+['lead', 'trail']
+['a']
+['a', '#', 'comment']
+['xyz', 'ab', '\\$\\\\q']
+['é', 'ü ö']
+0
+No closing quotation
+No escaped character
+echo 'it'"'"'s' 'a b' '' '$x' 'é'
+True
+a b|it's|$HOME|
