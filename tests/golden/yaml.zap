@@ -482,6 +482,9 @@ def case_yaml_dump():
         assert "nesting exceeds" in e.problem
     print("dump round-trips and limits passed")
 
+def yaml_parse_any[T](T source) -> JsonValue:
+    return yaml.load(stream=source)
+
 def case_yaml_streams():
     auto docs = yaml.safe_load_all(stream="---\n...\n--- { a: 1 }\n---\n- 2\n")
     assert len(docs) == 3
@@ -515,6 +518,30 @@ def case_yaml_streams():
             assert yaml.safe_load(io.reader(f.fileno())) == docs[1]
         with open(temp.name, "r") as f:
             assert yaml.safe_load(io.lines(io.reader(f.fileno()))) == docs[1]
+        # A reader keeps its type when it is passed by keyword, unwrapped from an
+        # Optional, or passed through a generic function.
+        with open(temp.name, "r") as f:
+            assert yaml.load(stream=io.reader(f.fileno())) == docs[1]
+        with open(temp.name, "r") as f:
+            assert yaml.safe_load(stream=io.reader(f.fileno())) == docs[1]
+        with open(temp.name, "r") as f:
+            assert yaml.load_all(stream=io.reader(f.fileno())) == [docs[1]]
+        with open(temp.name, "r") as f:
+            assert yaml.safe_load_all(stream=io.reader(f.fileno())) == [docs[1]]
+        with open(temp.name, "r") as f:
+            Optional[io.Reader] unwrapped = Optional.Some(io.reader(f.fileno()))
+            assert yaml.load(unwrapped.unwrap()) == docs[1]
+        with open(temp.name, "r") as f:
+            Optional[io.Reader] matched = Optional.Some(io.reader(f.fileno()))
+            match matched:
+                case Optional.Some(r):
+                    assert yaml.load(r) == docs[1]
+                case _:
+                    assert False
+        with open(temp.name, "r") as f:
+            list[io.Reader] readers = [io.reader(f.fileno())]
+            assert yaml_parse_any(readers[0]) == docs[1]
+        assert yaml_parse_any(b"a: 1") == docs[1]
     bool caught = False
     try:
         yaml.load_all("--- ok\n--- [")

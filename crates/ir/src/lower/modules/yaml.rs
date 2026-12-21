@@ -23,18 +23,9 @@ fn lower(
             let (input, ty) = lowerer.expr(&args[0].value)?;
             let is = |name: &str| matches!(ty, Ty::Struct(sid) if lowerer.ctx.ids.get(name) == Some(&sid));
             let reader = match ty {
-                Ty::Ptr => None,
-                // Opaque io.Reader handles and bytes share the IR carrier. The
-                // source type distinguishes them (as it does in the checker).
-                Ty::Bytes
-                    if matches!(
-                        lowerer.ctx.types.type_at(crate::lower::expr_span(&args[0].value)),
-                        Some(crate::mono::SemaTy::IoHandle(kind)) if kind.spelling() == "io.Reader"
-                    ) =>
-                {
-                    Some("__yaml_read_reader")
-                }
-                Ty::Bytes => None,
+                // The monomorphizer has already read an `io.Reader` to text, so
+                // `Ty::Bytes` is always real `bytes` here.
+                Ty::Ptr | Ty::Bytes => None,
                 _ if is("File") => Some("__yaml_read_file"),
                 _ if is("TempFile") => Some("__yaml_read_temp"),
                 _ if is("LineReader") => Some("__yaml_read_lines"),

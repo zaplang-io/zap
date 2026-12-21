@@ -1207,12 +1207,13 @@ fn opt_type_eq(a: Option<&Type>, b: Option<&Type>) -> bool {
     }
 }
 
-fn serde_dump_value_arg(
-    callee: &Expr,
+/// The `(module, function)` a `json.f` / `yaml.f` callee names, with an import
+/// alias resolved. A local that shadows the module is not one.
+fn serde_callee<'a>(
+    callee: &'a Expr,
     env: &Env,
-    module_aliases: &HashMap<&str, &str>,
-    args: &[Arg],
-) -> Option<usize> {
+    module_aliases: &HashMap<&str, &'a str>,
+) -> Option<(&'a str, &'a str)> {
     let Expr::Attr { base, name, .. } = callee else {
         return None;
     };
@@ -1226,12 +1227,12 @@ fn serde_dump_value_arg(
         .get(module.as_str())
         .copied()
         .unwrap_or(module);
-    if !matches!(
-        (module, name.as_str()),
-        ("json", "dump" | "dumps") | ("yaml", "dump" | "safe_dump")
-    ) {
-        return None;
-    }
+    Some((module, name))
+}
+
+/// The index of the argument bound to the first parameter of `module.name`,
+/// positionally or by keyword.
+fn seam_first_arg(module: &str, name: &str, args: &[Arg]) -> Option<usize> {
     let params = zapc_syntax::seam_sigs::seam_method_params(module, name)?;
     args.iter()
         .position(|a| {
@@ -6168,7 +6169,21 @@ impl Mono<'_> {
         // number literals need no element type, and let each non-literal leaf
         // infer its own `__json_native[T]` adapter (#1810).
         let json_literal_args;
-        let serde_value_index = serde_dump_value_arg(callee, env, &self.serde_module_aliases, args);
+        let serde = serde_callee(callee, env, &self.serde_module_aliases);
+        let serde_value_index = match serde {
+            Some((module @ "json", name @ ("dump" | "dumps")))
+            | Some((module @ "yaml", name @ ("dump" | "safe_dump"))) => {
+                seam_first_arg(module, name, args)
+            }
+            _ => None,
+        };
+        let yaml_stream_index = match serde {
+            Some((
+                module @ "yaml",
+                name @ ("load" | "safe_load" | "load_all" | "safe_load_all"),
+            )) => seam_first_arg(module, name, args),
+            _ => None,
+        };
         let args = if let Some((i, dom)) =
             serde_value_index.and_then(|i| json_literal(&args[i].value).map(|dom| (i, dom)))
         {
@@ -6229,6 +6244,38 @@ impl Mono<'_> {
                 spread: a.spread,
                 span: a.span,
             });
+        }
+
+        // `bytes` and an opaque `io.Reader` handle share one IR type, so this is
+        // the last pass that can tell them apart: read a reader to EOF here and
+        // let the lowerer treat what is left as text. The pass's own type comes
+        // first because it is the concrete one inside a generic instance.
+        // Sema's covers a direct `io.reader(fd)`, and a use narrowed from
+        // `Optional[io.Reader]`.
+        if let Some(i) = yaml_stream_index {
+            let cty = &argpairs[i].1;
+            let sema = self.types.type_at(expr_span(&args[i].value));
+            let is_reader = match cty {
+                CTy::Ty(Type::Named { name, .. }) if name != "Optional" => name == "io.Reader",
+                _ => matches!(
+                    sema,
+                    Some(SemaTy::IoHandle(zapc_sema_types::IoHandleKind::Reader))
+                ),
+            };
+            if is_reader {
+                let at = nargs[i].span;
+                let value = &mut nargs[i].value;
+                *value = positional_call("__yaml_read_reader", value.clone(), at);
+                argpairs[i].1 = self.prim("str");
+            } else if matches!(cty, CTy::Unknown)
+                && !self.types.is_empty()
+                && matches!(sema, None | Some(SemaTy::Unknown))
+            {
+                // Guessing `bytes` would parse a reader's handle as YAML.
+                return Err(err(
+                    "yaml: cannot determine the static type of this stream; assign it to a typed variable first",
+                ));
+            }
         }
 
         if let Some(i) = serde_value_index {
