@@ -6,5 +6,7 @@ and [the MIT license](License).
 
 The copied files are `include/yaml.h` and `src/{api,reader,scanner,parser}.c`
 plus `src/yaml_private.h`. The private header uses a relative include and an
-include guard for the amalgamated build. Trailing whitespace is normalized. The Zap-owned `zap_libyaml.h` supplies
+include guard for the amalgamated build. Trailing whitespace is normalized.
+`scanner.c` has one change, marked `Zap:`, that joins a JSON surrogate pair
+(`"\ud83d\ude00"`) into one character. The Zap-owned `zap_libyaml.h` supplies
 the release version macros and namespaces the linked C functions.

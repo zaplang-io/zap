@@ -1335,7 +1335,6 @@ enum {
      * `ValueError` (CPython: `UnicodeEncodeError` ⊂ `UnicodeError` ⊂
      * `ValueError`; Zap flattens `UnicodeError`, as for UnicodeDecodeError). */
     ZAP_EXC_UNICODE_ENCODE_ERROR = 59,
-    ZAP_EXC_YAML_ERROR = 60,
     /* #2053: the `process` (CPython `subprocess`) failure types.
      * `process.SubprocessError` sits under RuntimeError (CPython: Exception) so
      * an `except RuntimeError` written for the former check_run keeps working;
@@ -1346,6 +1345,8 @@ enum {
     ZAP_EXC_SUBPROCESS_ERROR = 61,
     ZAP_EXC_CALLED_PROCESS_ERROR = 62,
     ZAP_EXC_TIMEOUT_EXPIRED = 63,
+    /* #2129: `yaml.YAMLError` sits directly under Exception, as in PyYAML. */
+    ZAP_EXC_YAML_ERROR = 64,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {

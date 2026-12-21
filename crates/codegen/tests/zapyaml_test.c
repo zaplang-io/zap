@@ -9,7 +9,7 @@ static int32_t yaml_test_utf8_decode(const unsigned char *data, int64_t off, int
     return width == 1 ? data[off] : zap_utf8_decode(data, off, width);
 }
 
-enum { ZAP_EXC_YAML_ERROR = 60 };
+enum { ZAP_EXC_YAML_ERROR = 64 };
 #define zap_utf8_decode yaml_test_utf8_decode
 #include "../src/runtime/yaml.inc.c"
 #undef zap_utf8_decode
@@ -116,6 +116,22 @@ static void scalar_tokens(void) {
     assert(zap_json_lex_next(cursor) == ZAP_JTOK_RBRACKET);
 }
 
+/* JSON writes a character outside the BMP as two \\u escapes. A pair joins
+ * wherever the JSON text sits; an unpaired half is never a character. */
+static void surrogate_pairs(void) {
+    parsed("a: \"\\ud83d\\ude00\"", "{\"a\":\"\xf0\x9f\x98\x80\"}");
+    parsed("{\"a\": \"x\\uD83D\\uDE00y\"} # comment", "{\"a\":\"x\xf0\x9f\x98\x80y\"}");
+    parsed("- \"\\ud800\\udc00\"\n- \"\\udbff\\udfff\"", "[\"\xf0\x90\x80\x80\",\"\xf4\x8f\xbf\xbf\"]");
+    parsed("\"\\\n \\ud83d\\ude00\\ud83d\\ude00\"", "\"\xf0\x9f\x98\x80\xf0\x9f\x98\x80\"");
+    parsed("'\\ud83d\\ude00'", "\"\\\\ud83d\\\\ude00\"");
+    const char *invalid[] = {"a: \"\\ud83d\"", "a: \"\\ude00\"", "a: \"\\ude00\\ud83d\"",
+        "a: \"\\ud83d\\ud83d\"", "a: \"\\ud83dx\"", "a: \"\\ud83d\\n\"", "a: \"\\ud83d\\u0041\"",
+        "a: \"\\ud83d\\ude0\"", "a: \"\\ud83d\\ude0g\"", "a: \"\\ud83d\\u", "a: \"\\ud83d\\", "a: \"\\ud83d",
+        "a: \"\\U0000D83D\\U0000DE00\"", "a: \"\\U0000D83D\\ude00\""};
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++)
+        rejects(invalid[i], 0, "Unicode character escape");
+}
+
 static void quote_round_trip(void) {
     const char original[] = "a long  string with   multiple spaces, \\ and \" and \n"
                             "\\x literal, \t text \xc3\xa9 \xf0\x9f\x98\x80";
@@ -175,6 +191,7 @@ int main(void) {
     encoding_and_marks();
     syntax_marks();
     scalar_tokens();
+    surrogate_pairs();
     quote_round_trip();
     puts("YAML event adapter contract passed");
     return 0;

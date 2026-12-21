@@ -51,6 +51,8 @@ enum { ZAP_EXC_BASE = 1, ZAP_EXC_EXCEPTION = 2, ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC
     ZAP_EXC_SUBPROCESS_ERROR = 61,
     ZAP_EXC_CALLED_PROCESS_ERROR = 62,
     ZAP_EXC_TIMEOUT_EXPIRED = 63,
+    /* #2129: the YAML failure type, also indexed by that table. */
+    ZAP_EXC_YAML_ERROR = 64,
 };
 
 typedef struct { int64_t len; int64_t *data; } ZapList;
@@ -632,6 +634,7 @@ int main(void) {
     assert(strcmp(zap_log_exception_name(ZAP_EXC_SUBPROCESS_ERROR), "SubprocessError") == 0);
     assert(strcmp(zap_log_exception_name(ZAP_EXC_CALLED_PROCESS_ERROR), "CalledProcessError") == 0);
     assert(strcmp(zap_log_exception_name(ZAP_EXC_TIMEOUT_EXPIRED), "TimeoutExpired") == 0);
+    assert(strcmp(zap_log_exception_name(ZAP_EXC_YAML_ERROR), "YAMLError") == 0);
     assert(strcmp(zap_log_exception_name(ZAP_EXC_VALUE_ERROR), "ValueError") == 0);
     assert(strcmp(zap_log_exception_name(INT64_MAX), "Exception") == 0);
     return 0;

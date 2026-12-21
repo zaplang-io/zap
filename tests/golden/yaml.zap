@@ -339,6 +339,19 @@ def case_yaml_parser():
         assert False
     except Exception:
         pass
+    try:
+        yaml.load("a: 1\nb: @x")
+        assert False
+    except yaml.YAMLError as e:
+        assert e.problem == "found character that cannot start any token"
+        assert str(e) == "found character that cannot start any token (line 2, column 4)"
+        assert repr(e) == "YAMLError('found character that cannot start any token (line 2, column 4)')"
+    assert str(yaml.YAMLError("custom")) == "custom"
+    # JSON's surrogate pairs join wherever the JSON text sits.
+    for s in ["a: \"\\ud83d\\ude00\"", "{\"a\": \"\\ud83d\\ude00\"}", "{\"a\": \"\\ud83d\\ude00\"} # comment"]:
+        assert yaml.load(s) == json.loads("{\"a\":\"😀\"}")
+    for s in ["a: \"\\ud83d\"", "a: \"\\ude00\"", "a: \"\\ud83d\\u0041\""]:
+        yaml_reject(s)
     print("parser, encoding and errors passed")
 
 def case_yaml_schema():
@@ -406,6 +419,16 @@ def case_yaml_schema():
             assert False
     print("core scalar schema passed")
 
+def yaml_dump_rejects[T](T value):
+    bool caught = False
+    try:
+        yaml.dump(value)
+    except yaml.YAMLError as e:
+        assert e.problem.startswith("yaml.dump: ")
+        assert e.lineno == 0 and e.colno == 0
+        caught = True
+    assert caught
+
 def case_yaml_dump():
     list[str] strings = [
         "a: b",
@@ -454,7 +477,25 @@ def case_yaml_dump():
     assert "\\\n" in yaml.dump(wrapped, width=12)
     assert yaml.load(yaml.dump(wrapped, width=12)) == wrapped
     assert yaml.dump(JsonValue.Float(1e100)) == "1.0e+100\n"
-    assert yaml.dump(JsonValue.Float(1e-7)) == "1.0e-07\n" or yaml.load(yaml.dump(JsonValue.Float(1e-7))) == JsonValue.Float(1e-7)
+    assert yaml.dump(JsonValue.Float(1e-7)) == "1.0e-07\n"
+    assert yaml.load("1.0e-07") == JsonValue.Float(1e-7)
+    # The shared JSON encoder's failures are reported as YAML errors.
+    yaml_dump_rejects(math.nan)
+    yaml_dump_rejects([1.0, math.inf])
+    yaml_dump_rejects({"x": -math.inf})
+    list[float64] unbounded = [math.inf]
+    yaml_dump_rejects(unbounded)
+    try:
+        yaml.dump({"x": math.inf})
+        assert False
+    except yaml.YAMLError as e:
+        assert e.problem == "yaml.dump: float value must be finite"
+    try:
+        yaml.dump({"a": 1, "b": decimal.Decimal("0.1")})
+        assert False
+    except yaml.YAMLError as e:
+        assert "Decimal has no YAML core type" in e.problem
+    assert yaml.dump((1, "a", 2.5)) == "- 1\n- \"a\"\n- 2.5\n"
     assert yaml.dump(yaml.load(".nan")) == ".nan\n"
     assert yaml.dump(yaml.load(".inf")) == ".inf\n"
     assert yaml.dump(yaml.load("-.inf")) == "-.inf\n"

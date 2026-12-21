@@ -4080,6 +4080,20 @@ def __yaml_float(float64 f) -> str:
         exponent = \"+\" + exponent
     return mantissa + \"e\" + exponent
 
+# Encode a native value for `yaml.dump` with the JSON encoder. Its own limits
+# (a non-finite float, nesting, a cycle) are reported as YAML errors. A
+# ValueError from a user `to_json` passes through.
+def __yaml_native[T](T value) -> str:
+    if reflect.type_info(T).name == \"Decimal\":
+        raise yaml.YAMLError(\"yaml.dump: Decimal has no YAML core type\")
+    try:
+        return __json_native[T](value)
+    except ValueError as e:
+        str message = str(e)
+        if message.startswith(\"json.dumps: \"):
+            raise yaml.YAMLError(\"yaml.dump: \" + message[12:])
+        raise
+
 def __yaml_derive_quote(str s) -> str:
     return yaml._quote(s, 1, 0, 0, 0)
 

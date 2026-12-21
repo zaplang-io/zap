@@ -33,7 +33,10 @@ string spelling and duplicate keys take the last value.
 Anchors, aliases, plain merge keys, explicit tags, tag directives and collection
 keys raise. An explicit scalar key such as `? key` is supported. Zap accepts
 the YAML 1.2 version directive. A version directive selecting a different
-schema raises. Loader classes, arbitrary tags and custom constructors would
+schema raises. An unknown directive raises, where PyYAML ignores it. An empty
+plain mapping key (`?` with no key) raises, because `JsonValue` has no null
+key. A JSON surrogate pair (`"\ud83d\ude00"`) in a double-quoted scalar is one
+character, and an unpaired surrogate raises. Loader classes, arbitrary tags and custom constructors would
 need a separate public representation and security model.
 
 A document can contain 128 nested collections. The event adapter counts
@@ -62,10 +65,13 @@ failures retain their stream error types. Both single-document functions also
 accept the legacy `s=` and `v=` keyword spellings respectively.
 
 Native values use the JSON codec's statically typed encoder and its type and
-numeric restrictions. Use a `JsonValue` for YAML special floats. The YAML
-core schema has no exact Decimal representation. Dumping a
-`JsonValue.Decimal` raises. An encoded native decimal fraction follows the
-load schema and becomes binary64.
+numeric restrictions. The encoder's own failures, such as a non-finite float,
+raise `yaml.YAMLError`. Use a `JsonValue` for YAML special floats. The YAML
+core schema has no exact Decimal representation, so dumping a native `Decimal`
+or a container of them is a compile error. A `Decimal` among mixed literal
+values and a `JsonValue.Decimal` raise. A record's own `to_json` text, and a `JsonValue` inside a native
+container, are read back with the load schema, so a decimal fraction there
+becomes binary64.
 
 ## Writing
 

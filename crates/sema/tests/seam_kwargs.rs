@@ -8565,6 +8565,10 @@ fn yaml_rejects_invalid_arguments_and_error_fields_are_typed() {
         ("yaml.dump(JsonValue.Null, stream=1)", "ZAP4024"),
         ("yaml.dump_all([1])", "ZAP4024"),
         ("yaml.dump(JsonValue.Null, encoding=\"utf-8\")", "ZAP4023"),
+        ("yaml.dump(decimal.Decimal(\"0.1\"))", "ZAP4024"),
+        ("yaml.safe_dump(data=[decimal.Decimal(\"0.1\")])", "ZAP4024"),
+        ("yaml.dump({\"a\": decimal.Decimal(\"0.1\")})", "ZAP4024"),
+        ("yaml.dump((1, decimal.Decimal(\"0.1\")))", "ZAP4024"),
     ] {
         assert_code(&prog(&format!("    {source}\n")), code);
     }

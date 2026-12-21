@@ -3240,6 +3240,26 @@ yaml_parser_scan_flow_scalar(yaml_parser_t *parser, yaml_token_t *token,
                         value = (value << 4) + AS_HEX_AT(parser->buffer, k);
                     }
 
+                    /* Zap: join a JSON surrogate pair, which is two \u escapes.
+                     * An unpaired half falls through to the range check. */
+
+                    if (code_length == 4 && value >= 0xD800 && value <= 0xDBFF) {
+                        unsigned int low = 0;
+
+                        if (!CACHE(parser, 10)) goto error;
+
+                        if (CHECK_AT(parser->buffer, '\\', 4)
+                                && CHECK_AT(parser->buffer, 'u', 5)) {
+                            for (k = 6; k < 10 && IS_HEX_AT(parser->buffer, k); k ++) {
+                                low = (low << 4) + AS_HEX_AT(parser->buffer, k);
+                            }
+                            if (k == 10 && low >= 0xDC00 && low <= 0xDFFF) {
+                                value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+                                code_length = 10;
+                            }
+                        }
+                    }
+
                     /* Check the value and write the character. */
 
                     if ((value >= 0xD800 && value <= 0xDFFF) || value > 0x10FFFF) {

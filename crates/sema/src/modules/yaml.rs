@@ -28,6 +28,18 @@ fn invalid(checker: &mut Checker, method: &str, arg: &Arg, expected: &str, actua
     );
 }
 
+/// A native `Decimal`, or a container of them. YAML's core schema has no exact
+/// decimal, and encoding one as a float would silently drop digits.
+fn exact_decimal(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Named(name, _) if name == "Decimal" => Some(ty.display()),
+        Ty::Optional(t) | Ty::List(t) | Ty::VarTuple(t) => exact_decimal(t),
+        Ty::Tuple(elems) => elems.iter().find_map(exact_decimal),
+        Ty::Dict(_, v) => exact_decimal(v),
+        _ => None,
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     if method.starts_with('_') && !checker.in_internal_fn {
         return None;
@@ -80,7 +92,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     if !assignable(&ty, &expected) {
                         invalid(checker, method, data, "list[JsonValue]", &ty);
                     }
-                } else if let Some(kind) = super::json::unsupported_value(checker, &ty) {
+                } else if let Some(kind) =
+                    super::json::unsupported_value(checker, &ty).or_else(|| exact_decimal(&ty))
+                {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!("yaml.{method}() cannot encode {kind}"),

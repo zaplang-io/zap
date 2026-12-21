@@ -6772,8 +6772,8 @@ fn gen_json_decode_field(
 
 /// `@derive(Yaml)` encode direction (D-0063, I#149): a `Struct__to_yaml(self)
 /// -> str` method producing a YAML block mapping, one `fname: value` line per
-/// field (declaration order). Scalar values reuse the json inline formatters
-/// (strings JSON-escaped+quoted, which is valid YAML); a nested struct field
+/// field (declaration order). Strings use the YAML double-quoted form and
+/// floats the YAML core spellings (`.inf`, `.nan`); a nested struct field
 /// recurses through its own derived `to_yaml`, re-indented by two spaces via
 /// `zap_yaml_indent`, so nested records must also `@derive(Yaml)`.
 fn gen_yaml_to_method(
@@ -25595,7 +25595,6 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "concurrent.BrokenThreadPool" => 56,
         "argparse.ArgumentError" => 57,
         "json.JSONDecodeError" => 58,
-        "yaml.YAMLError" => 60,
         // #2519: `UnicodeEncodeError` ⊂ ValueError (strict encode fault). Must
         // match the zaprt.c enum + zap_exception_parent.
         "UnicodeEncodeError" => 59,
@@ -25607,6 +25606,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "process.SubprocessError" => 61,
         "process.CalledProcessError" => 62,
         "process.TimeoutExpired" => 63,
+        "yaml.YAMLError" => 64,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

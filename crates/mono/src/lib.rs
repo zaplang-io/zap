@@ -1250,18 +1250,18 @@ fn json_text(text: Expr, span: Span) -> Expr {
 
 /// Encode a `None`, list, tuple or dict literal as JSON text in source order,
 /// wrapped for the formatter. A non-literal element is encoded by the generic
-/// `__json_native`, whose type argument is inferred from the element, so a
+/// `native` adapter, whose type argument is inferred from the element, so a
 /// nested empty literal or a `None` element needs no element type. Spreads keep
 /// the literal as it was.
-fn json_literal(expr: &Expr) -> Option<Expr> {
-    json_literal_text(expr).map(|text| json_text(text, expr_span(expr)))
+fn json_literal(expr: &Expr, native: &str) -> Option<Expr> {
+    json_literal_text(expr, native).map(|text| json_text(text, expr_span(expr)))
 }
 
-fn json_literal_text(expr: &Expr) -> Option<Expr> {
-    fn leaf(expr: &Expr) -> Expr {
-        json_literal_text(expr)
-            .unwrap_or_else(|| positional_call("__json_native", expr.clone(), expr_span(expr)))
-    }
+fn json_literal_text(expr: &Expr, native: &str) -> Option<Expr> {
+    let leaf = |expr: &Expr| -> Expr {
+        json_literal_text(expr, native)
+            .unwrap_or_else(|| positional_call(native, expr.clone(), expr_span(expr)))
+    };
     match expr {
         Expr::None(at) => Some(Expr::Str {
             value: "null".to_string(),
@@ -1799,7 +1799,9 @@ impl Mono<'_> {
         }
 
         match args {
-            [ty] if func == "__json_native" => format!("{func}${}", json_type_key(ty)),
+            [ty] if matches!(func, "__json_native" | "__yaml_native") => {
+                format!("{func}${}", json_type_key(ty))
+            }
             _ => self.mangle_name(func, args),
         }
     }
@@ -6177,6 +6179,11 @@ impl Mono<'_> {
             }
             _ => None,
         };
+        // YAML reports the shared encoder's failures as its own.
+        let serde_native = match serde {
+            Some(("yaml", _)) => "__yaml_native",
+            _ => "__json_native",
+        };
         let yaml_stream_index = match serde {
             Some((
                 module @ "yaml",
@@ -6184,8 +6191,8 @@ impl Mono<'_> {
             )) => seam_first_arg(module, name, args),
             _ => None,
         };
-        let args = if let Some((i, dom)) =
-            serde_value_index.and_then(|i| json_literal(&args[i].value).map(|dom| (i, dom)))
+        let args = if let Some((i, dom)) = serde_value_index
+            .and_then(|i| json_literal(&args[i].value, serde_native).map(|dom| (i, dom)))
         {
             let mut rebuilt = args.to_vec();
             rebuilt[i].value = dom;
@@ -6284,13 +6291,13 @@ impl Mono<'_> {
             let cty = &argpairs[i].1;
             // A `JsonValue` goes to the DOM writer and literal text built
             // above is already wrapped; any other statically typed value is
-            // encoded by its `__json_native[T]` instance. A value of unknown
+            // encoded by its `serde_native[T]` instance. A value of unknown
             // type is left for the lowerer, which rejects it.
             match cty {
                 CTy::Ty(Type::Named { name, .. })
                     if name == "JsonValue" || name == "__JsonText" => {}
                 CTy::Ty(ty) => {
-                    let instance = self.request_func("__json_native", std::slice::from_ref(ty));
+                    let instance = self.request_func(serde_native, std::slice::from_ref(ty));
                     *value = json_text(positional_call(&instance, value.clone(), at), at);
                 }
                 CTy::Unknown | CTy::NoneLit => {}
