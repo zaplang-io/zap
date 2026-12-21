@@ -594,7 +594,7 @@ def xml_stream():
         p.feed(source[:boundary])
         auto first = p.read_events()
         p.feed(source[boundary:])
-        auto root = p.close_()
+        auto root = p.close()
         first.extend(p.read_events())
         assert len(first) == 4
         assert first[0][0] == "start" and first[0][1].name == "r"
@@ -606,13 +606,13 @@ def xml_stream():
     auto bytewise = xml.XMLPullParser(events=["end"], retain_tree=False)
     for index in range(len(source)):
         bytewise.feed(source[index:index + 1])
-    assert len(bytewise.close_()) == 0
+    assert len(bytewise.close()) == 0
     assert len(bytewise.read_events()) == 2
     auto bad = xml.XMLPullParser()
     bad.feed(b"<r><a>")
     bool truncated = False
     try:
-        bad.close_()
+        bad.close()
     except xml.ParseError:
         truncated = True
     assert truncated
@@ -716,7 +716,7 @@ def xml_review_stream():
         if event == "end" and node.name == "item":
             values.append(node.findtext(path="name").unwrap())
     assert values == ["record", "next"]
-    assert len(parser.close_()) == 0
+    assert len(parser.close()) == 0
 
 def main():
     xml_review_errors()

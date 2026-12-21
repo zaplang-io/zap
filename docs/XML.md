@@ -117,15 +117,15 @@ parser.feed(b"/>")
 for event, node in parser.read_events():
     print(event, node.name)
 parser.feed(b"</r>")
-auto root = parser.close_()
+auto root = parser.close()
 ```
 
 Pull parsers take UTF-8 bytes. `feed(data)` accepts arbitrary chunk boundaries.
 `read_events()` drains pending `(event, element)` pairs, defaulting to end
 events. Start events have attributes available. An element's tail can arrive
-after its end event. `close_()` validates completion and returns the root.
+after its end event. `close()` validates completion and returns the root.
 Truncation raises `xml.ParseError`. `iterparse(source, events, retain_tree)`
-reads a path lazily and exposes `root` at EOF. Call `close_()` to release
+reads a path lazily and exposes `root` at EOF. Call `close()` to release
 the file early.
 
 To stream with bounded retained tree memory, pass `retain_tree=False` and
@@ -145,8 +145,7 @@ differ from Expat. For example, Zap locates an unbound attribute prefix on
 the attribute itself. Zap limits parse and output depth to 256 elements and
 uses compact `<tag/>` where ElementTree emits `<tag />`.
 An `attrib` dict does not set attribute order, because Zap dicts are unordered.
-`parse` takes content, `parse_file` takes a path, and `close_()` uses an
-underscore because `close` is reserved.
+`parse` takes content and `parse_file` takes a path.
 
 Follow-up issues track [canonicalization](https://github.com/zaplang-io/zap/issues/2530),
 [parser targets and TreeBuilder](https://github.com/zaplang-io/zap/issues/2531),

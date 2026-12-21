@@ -1382,7 +1382,7 @@ struct XmlPullParser:
         self._state.queue = Optional.Some(fresh)
         return pending
 
-    def close_(self) -> XmlElement:
+    def close(self) -> XmlElement:
         self._pump(b"", True)
         return self._state.root.unwrap()
 
@@ -1414,7 +1414,7 @@ struct XmlFileIterator:
     def __iter__(self) -> XmlFileIterator:
         return self
 
-    def close_(self):
+    def close(self):
         if not self._closed:
             self._closed = True
             self._file.close_()
@@ -1426,14 +1426,14 @@ struct XmlFileIterator:
             try:
                 auto chunk = self._file.read_bytes(8192)
                 if len(chunk) == 0:
-                    self.root = Optional.Some(self._parser.close_())
-                    self.close_()
+                    self.root = Optional.Some(self._parser.close())
+                    self.close()
                 else:
                     self._parser.feed(chunk)
                 self._pending = self._parser.read_events()
                 self._index = 0
             except Exception as error:
-                self.close_()
+                self.close()
                 raise error
         auto event = self._pending[self._index]
         self._index += 1
