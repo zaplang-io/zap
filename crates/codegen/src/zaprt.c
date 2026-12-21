@@ -1336,6 +1336,16 @@ enum {
      * `ValueError`; Zap flattens `UnicodeError`, as for UnicodeDecodeError). */
     ZAP_EXC_UNICODE_ENCODE_ERROR = 59,
     ZAP_EXC_XML_PARSE_ERROR = 60,
+    /* #2053: the `process` (CPython `subprocess`) failure types.
+     * `process.SubprocessError` sits under RuntimeError (CPython: Exception) so
+     * an `except RuntimeError` written for the former check_run keeps working;
+     * `CalledProcessError` and `TimeoutExpired` sit under it, and
+     * `TimeoutExpired` is also a `TimeoutError` (a second edge, see
+     * zap_exception_is_a). Ids 59 and 60 are left to UnicodeEncodeError (main)
+     * and xml.ParseError (#2528). */
+    ZAP_EXC_SUBPROCESS_ERROR = 61,
+    ZAP_EXC_CALLED_PROCESS_ERROR = 62,
+    ZAP_EXC_TIMEOUT_EXPIRED = 63,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1501,7 +1511,10 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_XML_PARSE_ERROR:
         return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: case ZAP_EXC_BROKEN_EXECUTOR:
+    case ZAP_EXC_SUBPROCESS_ERROR:
         return ZAP_EXC_RUNTIME_ERROR;
+    case ZAP_EXC_CALLED_PROCESS_ERROR: case ZAP_EXC_TIMEOUT_EXPIRED:
+        return ZAP_EXC_SUBPROCESS_ERROR;
     case ZAP_EXC_BROKEN_THREAD_POOL: return ZAP_EXC_BROKEN_EXECUTOR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
         return ZAP_EXC_ARITHMETIC_ERROR;
@@ -1524,6 +1537,14 @@ int64_t zap_exception_is_a(void *exc, int64_t expected) {
     ZapException *e = (ZapException *)exc;
     if (e->magic != ZAP_EXCEPTION_MAGIC) return 0;
     int64_t actual = e->type_id;
+    /* #2053: process.TimeoutExpired has a second base, TimeoutError (so an
+     * `except TimeoutError` written for the former run timeout still catches
+     * it); walk that chain too. */
+    if (actual == ZAP_EXC_TIMEOUT_EXPIRED) {
+        for (int64_t t = ZAP_EXC_TIMEOUT_ERROR; t != 0; t = zap_exception_parent(t)) {
+            if (t == expected) return 1;
+        }
+    }
     while (actual != 0) {
         if (actual == expected) return 1;
         actual = zap_exception_parent(actual);

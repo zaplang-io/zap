@@ -1243,6 +1243,12 @@ const BUILTINS: &[&str] = &[
     "argparse.ArgumentError",
     "json.JSONDecodeError",
     "xml.ParseError",
+    // #2053: the `process` (CPython `subprocess`) failure types.
+    // `process.SubprocessError` ⊂ RuntimeError; `CalledProcessError` and
+    // `TimeoutExpired` ⊂ it, and `TimeoutExpired` is also a `TimeoutError`.
+    "process.SubprocessError",
+    "process.CalledProcessError",
+    "process.TimeoutExpired",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1431,6 +1437,10 @@ fn is_exception_type(name: &str) -> bool {
             | "argparse.ArgumentError"
             | "json.JSONDecodeError"
             | "xml.ParseError"
+            // #2053: the `process` failure types.
+            | "process.SubprocessError"
+            | "process.CalledProcessError"
+            | "process.TimeoutExpired"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -1451,6 +1461,37 @@ fn is_exception_type(name: &str) -> bool {
 /// The direct parent of a built-in exception class (#2070), mirroring the
 /// runtime's `zap_exception_parent` (zaprt.c) so the checker agrees with what
 /// `except` catches. `BaseException` is the root (`None`).
+/// Built-in exception classes whose caught binding is typed by its class, so
+/// `e.<field>` reads a structured attribute: `json.JSONDecodeError` and the
+/// `process` failures (#2053).
+fn has_typed_exception_fields(name: &str) -> bool {
+    matches!(
+        name,
+        "json.JSONDecodeError"
+            | "xml.ParseError"
+            | "process.CalledProcessError"
+            | "process.TimeoutExpired"
+    )
+}
+
+/// The type of attribute `field` on a `process.CalledProcessError` /
+/// `process.TimeoutExpired` value (#2053): CPython's `cmd`, `output` (alias
+/// `stdout`) and `stderr`, plus `returncode` / `timeout`.
+fn subprocess_error_field(class: &str, field: &str) -> Option<Ty> {
+    let called = class == "process.CalledProcessError";
+    let timeout = class == "process.TimeoutExpired";
+    if !called && !timeout {
+        return None;
+    }
+    Some(match field {
+        "cmd" => Ty::List(Box::new(Ty::Str)),
+        "output" | "stdout" | "stderr" => Ty::Bytes,
+        "returncode" if called => Ty::Int64,
+        "timeout" if timeout => Ty::Float64,
+        _ => return None,
+    })
+}
+
 fn builtin_exception_parent(name: &str) -> Option<&'static str> {
     Some(match name {
         "BaseException" => return None,
@@ -1509,8 +1550,13 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "UnicodeEncodeError"
         | "UnsupportedOperation"
         | "io.UnsupportedOperation" => "ValueError",
-        "BrokenBarrierError" | "concurrent.BrokenExecutor" => "RuntimeError",
+        "BrokenBarrierError" | "concurrent.BrokenExecutor" | "process.SubprocessError" => {
+            "RuntimeError"
+        }
         "concurrent.BrokenThreadPool" => "concurrent.BrokenExecutor",
+        // #2053: `TimeoutExpired` also has `TimeoutError` as a second base
+        // (`exception_is_subclass`).
+        "process.CalledProcessError" | "process.TimeoutExpired" => "process.SubprocessError",
         "ZeroDivisionError" | "OverflowError" => "ArithmeticError",
         _ => return None,
     })
@@ -4391,6 +4437,10 @@ impl Checker {
 
     /// Is exception class `sub` the class `sup` or one of its subclasses?
     fn exception_is_subclass(&self, sub: &str, sup: &str) -> bool {
+        // #2053: `process.TimeoutExpired` has a second base, `TimeoutError`.
+        if sub == "process.TimeoutExpired" && self.exception_is_subclass("TimeoutError", sup) {
+            return true;
+        }
         let mut cur = sub.to_string();
         // Bounded: a family cycle is reported separately (ZAP5138).
         for _ in 0..64 {
@@ -10312,11 +10362,7 @@ impl Checker {
                     if let Some(b) = &ex.binding {
                         let bound_ty = match &ex.ty {
                             Some(Type::Named { name, .. })
-                                if !ex.is_star
-                                    && matches!(
-                                        name.as_str(),
-                                        "json.JSONDecodeError" | "xml.ParseError"
-                                    ) =>
+                                if !ex.is_star && has_typed_exception_fields(name) =>
                             {
                                 Ty::Named(name.clone(), vec![])
                             }
@@ -12068,6 +12114,12 @@ impl Checker {
                         "msg" | "doc" => return Ty::Str,
                         "pos" | "lineno" | "colno" => return Ty::Int64,
                         _ => {}
+                    }
+                }
+                // #2053: the structured `process` failures.
+                if let Ty::Named(class, _) = &b {
+                    if let Some(ty) = subprocess_error_field(class, name) {
+                        return ty;
                     }
                 }
 
@@ -14272,7 +14324,101 @@ impl Checker {
         }
     }
 
+    /// `process.CalledProcessError(returncode, cmd, output=None, stderr=None)` /
+    /// `process.TimeoutExpired(cmd, timeout, output=None, stderr=None)` (#2053),
+    /// CPython's signatures (`stdout=` is accepted for `output=`). `cmd` is a
+    /// `list[str]`; the captured output is `bytes`, or `str` from a text-mode
+    /// run (stored as its UTF-8 bytes).
+    fn check_subprocess_error_constructor(&mut self, name: &str, args: &[Arg], span: Span) {
+        let called = name == "process.CalledProcessError";
+        let params: [&str; 4] = if called {
+            ["returncode", "cmd", "output", "stderr"]
+        } else {
+            ["cmd", "timeout", "output", "stderr"]
+        };
+        let mut bound: [Option<&Arg>; 4] = [None; 4];
+        let mut pos = 0;
+        for a in args {
+            let slot = match a.name.as_deref() {
+                None => {
+                    pos += 1;
+                    if pos > 4 {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            format!("{name}() takes at most 4 arguments"),
+                            span,
+                        );
+                        continue;
+                    }
+                    pos - 1
+                }
+                Some("stdout") => 2,
+                Some(k) => match params.iter().position(|p| *p == k) {
+                    Some(i) => i,
+                    None => {
+                        self.error(
+                            ErrorCode::ZAP4023,
+                            format!("{name}() has no parameter named '{k}'"),
+                            expr_span(&a.value),
+                        );
+                        continue;
+                    }
+                },
+            };
+            if bound[slot].is_some() {
+                self.error(
+                    ErrorCode::ZAP4025,
+                    format!("{name}() got multiple values for '{}'", params[slot]),
+                    expr_span(&a.value),
+                );
+                continue;
+            }
+            bound[slot] = Some(a);
+        }
+        for (i, p) in params.iter().enumerate().take(2) {
+            if bound[i].is_none() {
+                self.error(
+                    ErrorCode::ZAP4025,
+                    format!("{name}() missing required argument '{p}'"),
+                    span,
+                );
+            }
+        }
+        for (i, a) in bound.iter().enumerate() {
+            let Some(a) = a else { continue };
+            let actual = self.infer(&a.value);
+            let ok = match params[i] {
+                "returncode" => assignable(&actual, &Ty::Int64),
+                "timeout" => assignable(&actual, &Ty::Float64) || assignable(&actual, &Ty::Int64),
+                "cmd" => assignable(&actual, &Ty::List(Box::new(Ty::Str))),
+                // `T` of a generic `CompletedProcess[T]` is checked per use.
+                _ => matches!(actual, Ty::Bytes | Ty::Str | Ty::Unknown | Ty::Named(..)),
+            };
+            if !ok {
+                let want = match params[i] {
+                    "returncode" => "int64",
+                    "timeout" => "float64",
+                    "cmd" => "list[str]",
+                    _ => "bytes or str",
+                };
+                self.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "{name}() argument '{}' expected {want}, found {}",
+                        params[i],
+                        actual.display()
+                    ),
+                    expr_span(&a.value),
+                );
+            }
+        }
+    }
+
     fn check_builtin_exception_constructor(&mut self, name: &str, args: &[Arg], span: Span) {
+        if name == "process.CalledProcessError" || name == "process.TimeoutExpired" {
+            self.check_subprocess_error_constructor(name, args, span);
+            return;
+        }
         if name == "json.JSONDecodeError" {
             if args.len() != 3 || args.iter().any(|arg| arg.name.is_some()) {
                 self.error(
@@ -14324,6 +14470,30 @@ impl Checker {
         // ordinary generic-call type-check below runs on the bare name; the
         // monomorphizer applies the twin rewrite on the lowering path.
         let desugared = zapc_syntax::seam::desugar_seam_call_callee(callee, args);
+        // `process.run(..., text=flag)` (#2054 #2056): `text=` /
+        // `universal_newlines=` / `shell=` pick the prelude variant, and with it
+        // the result type, so they must be literals.
+        if let Some(Expr::Name(factory, _)) = &desugared {
+            if factory.starts_with("__process_") {
+                for a in args {
+                    let Some(k) = a.name.as_deref() else { continue };
+                    if zapc_syntax::seam::PROCESS_LITERAL_KWARGS.contains(&k)
+                        && !matches!(a.value, Expr::Bool(..))
+                    {
+                        let shown = zapc_syntax::seam::seam_source_callee_name(factory)
+                            .unwrap_or_else(|| "process".to_string());
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "argument '{k}' to '{shown}' must be the literal True or False: \
+                                 it selects the result type at compile time"
+                            ),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+        }
         if let (Some(factory), false) = (&desugared, args.is_empty()) {
             let base = match factory {
                 Expr::Index { base, .. } => base.as_ref(),

@@ -294,13 +294,20 @@ Native handles are opaque types, not `bytes`: an http response is an
 as data. Module internals (`zlib._…`, `http._pool_…`) are not callable from user
 code. See [opaque native handles](decisions/stdlib/2483-opaque-native-handles.md).
 
-`process.run`, `check_run` and `run_shell` return a `CompletedProcess`
-(`args`, `returncode`, `stdout`, `stderr`, `check_returncode()`), with `-N` for
-a child killed by signal N. Children see only fds 0, 1 and 2 and start with
-default signal handling, and every wait parks its coroutine, so a
-`scope(timeout=...)` can cancel it. `process.Popen` inherits each stream unless
-`stdin=` / `stdout=` / `stderr=True` pipes it. See
-[process runtime behaviour](decisions/stdlib/2058-process-runtime-correctness.md).
+`process` follows CPython's `subprocess`. `process.run` returns a
+`CompletedProcess` (`args`, `returncode`, `stdout`, `stderr`,
+`check_returncode()`) whose output is `bytes`, or `str` with `text=True`;
+`capture_output=True`, `process.PIPE` / `STDOUT` / `DEVNULL` or a descriptor
+place each stream. Failures raise `process.CalledProcessError` /
+`process.TimeoutExpired` with the return code, command and captured output; a
+given `env` replaces the environment. `process.Popen` has `communicate()`,
+`wait(timeout=)`, `send_signal()`, line reads and `with`, and `call`,
+`check_call`, `check_output`, `getoutput` and `getstatusoutput` are provided,
+with `shlex.quote` / `split` / `join` for shell commands. Children see only fds
+0, 1 and 2 (plus `pass_fds`) and start with default signal handling, and every
+wait parks its coroutine, so a `scope(timeout=...)` can cancel it. See
+[process runtime behaviour](decisions/stdlib/2058-process-runtime-correctness.md)
+and [the process API surface](decisions/stdlib/2058-process-api-surface.md).
 
 ### Exact decimal arithmetic
 

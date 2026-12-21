@@ -57,15 +57,15 @@ broken pipe again
 -3
 -12
 0
-b''
-b''
+stdout not piped
+False
 0
 b'hi\n'
 b''
 0
 b'e'
 b'oe'
-b''
+False
 0
 True
 0
