@@ -4238,6 +4238,41 @@ fn process_run_unknown_keyword_rejected() {
 }
 
 #[test]
+fn process_run_duplicate_value_rejected() {
+    // `cmd` supplied both positionally and by keyword (#2524): a located
+    // ZAP4020 naming the call the user wrote.
+    assert!(
+        messages("    auto r = process.run([\"/bin/echo\"], cmd=[\"/bin/x\"])\n")
+            .iter()
+            .any(|m| m.contains("'process.run' got multiple values for parameter 'cmd'"))
+    );
+    assert_code(
+        &prog("    auto r = process.run([\"/bin/echo\"], cmd=[\"/bin/x\"])\n"),
+        "ZAP4020",
+    );
+}
+
+#[test]
+fn process_run_missing_cmd_rejected() {
+    // Only keyword options and no `cmd` (#2524).
+    assert!(messages("    auto r = process.run(timeout=1.0)\n")
+        .iter()
+        .any(|m| m.contains("missing required argument 'cmd' to 'process.run'")));
+    assert_code(
+        &prog("    auto r = process.run_shell(input=\"x\")\n"),
+        "ZAP4020",
+    );
+}
+
+#[test]
+fn process_popen_close_and_close_underscore() {
+    // `close` is an ordinary name (#2525); `close_()` stays an alias.
+    assert_ok(&prog(
+        "    auto p = process.Popen([\"/bin/cat\"], stdin=True)\n    p.close()\n    p.close_()\n",
+    ));
+}
+
+#[test]
 fn process_run_too_many_positional_rejected() {
     assert!(!sema_errors(&prog(
         "    auto r = process.run([\"x\"], {}, \"\", 1.0, \"\", True, False, 9)\n"

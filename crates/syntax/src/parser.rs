@@ -1364,6 +1364,10 @@ struct LineReader:
     def readline(self, int64 size = -1) -> str:
         return io._reader_readline(self._h, size)
 
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
+
     def close_(self):
         io._reader_close(self._h)
 
@@ -1401,6 +1405,10 @@ struct Writer:
 
     def flush(self):
         io._writer_flush(self._h)
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         io._writer_close(self._h)
@@ -1506,6 +1514,10 @@ struct File:
 
     def flush(self):
         io._file_flush(self._h)
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         io._file_close(self._h)
@@ -1650,6 +1662,10 @@ struct StringIO:
     def flush(self):
         pass
 
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
+
     def close_(self):
         io._sio_close(self._h)
 
@@ -1751,6 +1767,10 @@ struct BytesIO:
 
     def flush(self):
         io._bio_check(self._h)
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         io._bio_close(self._h)
@@ -1876,6 +1896,10 @@ struct TempFile:
     def flush(self):
         io._file_flush(self._h)
 
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
+
     def close_(self):
         io._file_close(self._h)
         if self._delete:
@@ -1988,6 +2012,10 @@ struct SpooledTemporaryFile:
                 f.flush()
             case _:
                 pass
+
+    # Python's `close()` spelling (#2525); `close_()` remains an alias.
+    def close(self):
+        self.close_()
 
     def close_(self):
         match self._file:
@@ -5462,7 +5490,11 @@ struct Popen:
         return process._popen_pid(self._h)
 
     # Release every pipe still open to the child (unread output is dropped); the
-    # child is neither waited for nor signalled. (`close` is a keyword.)
+    # child is neither waited for nor signalled. `close_()` is the older
+    # spelling and remains an alias (#2525).
+    def close(self):
+        self.close_()
+
     def close_(self):
         process._popen_close(self._h)
 
@@ -12724,14 +12756,10 @@ impl Parser {
             }
             // Type/builtin keywords usable in value position (constructors,
             // conversions, built-in functions): list/dict/array/int64(...)/
-            // range/channel/close/... `close` is reserved (SPEC §16) but is an
-            // ordinary built-in function (design/0005-concurrency.md), so it
-            // reads as a callable name here.
+            // range/channel/... (`close` is no longer reserved, #2525: it lexes
+            // as an ordinary identifier naming the built-in function.)
             TokenKind::Keyword(k)
-                if k.is_type()
-                    || k == Keyword::Range
-                    || k == Keyword::Channel
-                    || k == Keyword::Close =>
+                if k.is_type() || k == Keyword::Range || k == Keyword::Channel =>
             {
                 self.bump();
                 Expr::Name(k.as_str().to_string(), span)
