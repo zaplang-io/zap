@@ -5054,149 +5054,6 @@ def new_concurrent_stack[T]() -> ConcurrentStack[T]:
     CStackNode[T] nil = None
     return ConcurrentStack(_head=Atomic[CStackNode[T]](nil))
 
-# xml (I#351, D-0085) — Experimental core XML DOM for the AWS rest-xml / query
-# protocols. `XmlElement`/`XmlAttr` are compiler-known reference structs (like
-# `JsonValue`); the tree build + serialize walk live in these prelude functions,
-# which drive the `xml._lex_*` C tokenizer and the `_esc_*`/`_join` C helpers, so
-# the runtime never depends on the DOM layout (design/0033-xml.md).
-struct XmlAttr:
-    str name
-    str value
-
-struct XmlElement:
-    str name
-    str namespace
-    str text
-    list[XmlAttr] attrs
-    list[XmlElement] children
-
-    def find(self, str name) -> Optional[XmlElement]:
-        for c in self.children:
-            if c.name == name:
-                return Optional.Some(c)
-        return Optional.None
-
-    def find_all(self, str name) -> list[XmlElement]:
-        list[XmlElement] out = []
-        for c in self.children:
-            if c.name == name:
-                out.append(c)
-        return out
-
-    def get_attr(self, str name) -> Optional[str]:
-        for a in self.attrs:
-            if a.name == name:
-                return Optional.Some(a.value)
-        return Optional.None
-
-    def get_text(self) -> str:
-        return self.text
-
-    def local_name(self) -> str:
-        auto i = self.name.find(\":\")
-        if i < 0:
-            return self.name
-        return self.name[i + 1:]
-
-    def set_text(self, str t) -> XmlElement:
-        self.text = t
-        return self
-
-    def set_attr(self, str name, str value) -> XmlElement:
-        for a in self.attrs:
-            if a.name == name:
-                a.value = value
-                return self
-        self.attrs.append(XmlAttr(name=name, value=value))
-        return self
-
-    def add_child(self, XmlElement c) -> XmlElement:
-        self.children.append(c)
-        return self
-
-# xml.element(name): a fresh empty element — the builder entry point.
-def __xml_element(str name) -> XmlElement:
-    list[XmlAttr] a = []
-    list[XmlElement] c = []
-    return XmlElement(name=name, namespace=\"\", text=\"\", attrs=a, children=c)
-
-# Resolve an element's namespace URI from its (possibly prefixed) name and the
-# in-scope default + prefix bindings.
-def __xml_resolve_ns(str nm, str cdef, dict[str, str] cpre) -> str:
-    auto i = nm.find(\":\")
-    if i < 0:
-        return cdef
-    auto p = nm[0:i]
-    return cpre.get(p).unwrap_or(\"\")
-
-# Build the element whose OPEN token the cursor currently sits on, recursing into
-# children. `pdef`/`ppre` are the inherited default namespace and prefix map.
-def __xml_build(bytes c, str pdef, dict[str, str] ppre) -> XmlElement:
-    str nm = xml._lex_name(c)
-    list[XmlAttr] at = []
-    auto k = xml._lex_next(c)
-    while k == 2:
-        at.append(XmlAttr(name=xml._lex_name(c), value=xml._lex_value(c)))
-        k = xml._lex_next(c)
-    str cdef = pdef
-    dict[str, str] cpre = ppre.copy()
-    for a in at:
-        if a.name == \"xmlns\":
-            cdef = a.value
-        elif a.name.startswith(\"xmlns:\"):
-            cpre[a.name[6:]] = a.value
-    str ns = __xml_resolve_ns(nm, cdef, cpre)
-    list[XmlElement] ch = []
-    list[str] tx = []
-    if k == 3:
-        k = xml._lex_next(c)
-        while k != 6 and k != 0:
-            if k == 5:
-                tx.append(xml._lex_value(c))
-            elif k == 1:
-                ch.append(__xml_build(c, cdef, cpre))
-            k = xml._lex_next(c)
-    return XmlElement(name=nm, namespace=ns, text=xml._join(tx), attrs=at, children=ch)
-
-# xml.parse(s): parse a document and return its root element.
-def __xml_parse(str s) -> XmlElement:
-    auto c = xml._lex_new(s)
-    dict[str, str] pre = {}
-    auto k = xml._lex_next(c)
-    while k == 5:
-        k = xml._lex_next(c)
-    if k == 1:
-        return __xml_build(c, \"\", pre)
-    return __xml_element(\"\")
-
-# Serialize one element (and its subtree) into the fragment list.
-def __xml_dump(XmlElement e, list[str] out):
-    out.append(\"<\")
-    out.append(e.name)
-    for a in e.attrs:
-        out.append(\" \")
-        out.append(a.name)
-        out.append(\"=\")
-        out.append(xml._esc_attr(a.value))
-    auto has_text = e.text != \"\"
-    if len(e.children) == 0 and not has_text:
-        out.append(\"/>\")
-        return
-    out.append(\">\")
-    if has_text:
-        out.append(xml._esc_text(e.text))
-    for ch in e.children:
-        __xml_dump(ch, out)
-    out.append(\"</\")
-    out.append(e.name)
-    out.append(\">\")
-
-# xml.dumps(e): deterministic serialization of an element tree.
-def __xml_dumps(XmlElement e) -> str:
-    list[str] parts = []
-    __xml_dump(e, parts)
-    return xml._join(parts)
-
 # arena — scope-bound, non-moving, bulk-freed region allocator (#553, D-0158;
 # docs/design/arena.md). A @scoped affine resource (D-0159): constructible only
 # as a `with` head, freed deterministically at block exit. Allocation is explicit
@@ -8398,7 +8255,7 @@ interface RCmp[L]:
 /// the user has already defined (so a program may still declare its own type of
 /// that name without a duplicate-definition error).
 pub fn prelude_items() -> Vec<crate::ast::Item> {
-    prelude_items_with_opts(true, true)
+    prelude_items_with_opts(true, true, true)
 }
 
 /// The type names the full prelude declares (computed once). A user type of one
@@ -8597,10 +8454,14 @@ fn build_process_prelude() -> String {
     src
 }
 
-fn prelude_items_with_opts(gzip: bool, stats: bool) -> Vec<crate::ast::Item> {
+fn prelude_items_with_opts(gzip: bool, stats: bool, xml: bool) -> Vec<crate::ast::Item> {
     let mut source = PRELUDE_SRC.to_string();
     source.push('\n');
     source.push_str(process_prelude_src());
+    if xml {
+        source.push('\n');
+        source.push_str(include_str!("xml_prelude.zap"));
+    }
     if gzip {
         source.push('\n');
         source.push_str(include_str!("gzip_file.zap"));
@@ -8748,7 +8609,7 @@ pub fn signal_is_reserved(number: i64) -> bool {
 /// or scope-option key) — `"gc"` matches `Name("gc")` but not `Name("gc_total")`.
 /// A rare false positive (e.g. a string literal `"gc"`) only injects two unused
 /// declarations, which emit no code; it never changes observable behaviour.
-fn references_prelude(module: &Module) -> (bool, bool, bool) {
+fn references_prelude(module: &Module) -> (bool, bool, bool, bool) {
     const NEEDLES: &[&str] = &[
         "\"Signal\"",
         "\"MemStats\"",
@@ -8925,12 +8786,6 @@ fn references_prelude(module: &Module) -> (bool, bool, bool) {
         "\"ConcurrentStack\"",
         "\"CStackNode\"",
         "\"new_concurrent_stack\"",
-        // The `xml` core DOM (I#351, D-0085): `XmlElement`/`XmlAttr` and the
-        // `__xml_*` build/serialize helpers ship in the prelude, injected for any
-        // program that names the module or one of these types.
-        "\"xml\"",
-        "\"XmlElement\"",
-        "\"XmlAttr\"",
         // The scope-bound `arena` region allocator (#553, D-0158): the `@scoped`
         // `arena` struct ships in the prelude, injected for any program that names
         // it (`with arena(...) as a:`).
@@ -9043,10 +8898,24 @@ fn references_prelude(module: &Module) -> (bool, bool, bool) {
     let stats = ["\"statistics\"", "\"NormalDist\"", "\"LinearRegression\""]
         .iter()
         .any(|needle| dbg.contains(needle));
+    let xml = [
+        "\"xml\"",
+        "\"XmlElement\"",
+        "\"XmlAttr\"",
+        "\"XmlPullParser\"",
+        "\"XmlFileIterator\"",
+        "\"XmlPathIterator\"",
+        "\"XmlTextIterator\"",
+        "\"XmlChildIterator\"",
+        "\"XmlElementIterator\"",
+    ]
+    .iter()
+    .any(|needle| dbg.contains(needle));
     (
-        gzip || stats || NEEDLES.iter().any(|n| dbg.contains(n)),
+        gzip || stats || xml || NEEDLES.iter().any(|n| dbg.contains(n)),
         gzip,
         stats,
+        xml,
     )
 }
 
@@ -9262,7 +9131,7 @@ pub fn with_prelude(module: &Module) -> Module {
     // its interface are present for sema/lowering. Inert while the prelude
     // registers no derivable (the default today).
     let wants_json_derive = references_prelude_derivable(module);
-    let (references_prelude, gzip, stats) = references_prelude(module);
+    let (references_prelude, gzip, stats, xml) = references_prelude(module);
     let full = references_prelude || wants_json_derive;
     // `dict.get(key) -> Optional[V]` produces an `Optional` without the program
     // ever naming it. `references_implicit_optional` catches a parsed `.get(...)`
@@ -9306,7 +9175,7 @@ pub fn with_prelude(module: &Module) -> Module {
             span: module.span,
         };
     }
-    let prelude = prelude_items_with_opts(gzip, stats);
+    let prelude = prelude_items_with_opts(gzip, stats, xml);
     // Prelude *type* names the user has redefined (#689). A user type of the same
     // name shadows the prelude's (handled by the `Some(n)` arm below), but a
     // prelude helper *function* that references the shadowed type — e.g.

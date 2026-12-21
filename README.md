@@ -645,6 +645,12 @@ replaces an existing compatible destination, and `os.makedirs` and `os.walk`
 accept Python-shaped options. See the [directory API decision](decisions/stdlib/1779-os-directory-surface.md)
 and [Python compatibility notes](docs/PYTHON_DIFFERENCES.md#os-environment-and-filesystem-1776).
 
+### XML
+
+`xml.fromstring` parses XML content with located `xml.ParseError` diagnostics.
+The module supports mixed content, namespace-aware ElementPath, deterministic
+serialization, and streaming start and end events. [XML usage guide](docs/XML.md)
+
 ## License
 
 Licensed under either of

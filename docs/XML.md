@@ -1,150 +1,154 @@
 # The `xml` module
 
-`xml` is Zap's core XML DOM: parse a document into a navigable tree, and
-serialize a tree back out with **stable, byte-deterministic** output. It is
-specced for the AWS **rest-xml** (S3) and **query** (STS/SNS/IAM/EC2) wire
-protocols, but it is a general, dependency-free XML library.
+Zap's dependency-free XML module handles document parsing, tree operations,
+ElementPath searches, and deterministic output. See the [XML design](../design/0033-xml.md)
+and [parity decision](../decisions/stdlib/2106-xml-parity.md).
 
-The module gives you the XML *primitives*. It knows nothing about AWS shapes —
-higher layers map shape traits (`xmlAttribute`, flattened lists, `locationName`,
-…) onto these primitives. The design rationale lives in
-[`design/0033-xml.md`](../design/0033-xml.md); this page is the usage guide.
-
-> **Status:** Experimental / additive (STABILITY §4.2). The module carries text
-> only — timestamp formatting, base64 blobs and percent-encoding are separate
-> codec concerns and are **not** here.
-
-## The DOM
-
-Two reference structs ship in the prelude:
+## Parse and navigate
 
 ```zap
-struct XmlAttr:
-    str name       # "xmlns", "xmlns:ns", "ns:attr" or a bare "attr"
-    str value      # entity-decoded
-
-struct XmlElement:
-    str name                    # tag as written (may be prefixed: "ns:Foo")
-    str namespace               # resolved namespace URI, "" if none
-    str text                    # concatenated direct text, entity-decoded
-    list[XmlAttr] attrs         # attributes in document order (incl. xmlns decls)
-    list[XmlElement] children   # child elements in document order
+auto root = xml.fromstring("<r xmlns:p='urn:example'><p:item id='1'>Book</p:item></r>")
+auto item = root.find("{urn:example}item").unwrap()
+print(item.get("id", default="unknown").unwrap())
+print(item.text)
 ```
 
-Each element has one `text` field and a list of child elements — the data model
-AWS protocols use. True mixed content (text interleaved *between* child elements
-with order significant) is flattened; this never arises in AWS payloads.
+`xml.parse(s)`, `xml.fromstring(text)`, and `xml.XML(text)` take document
+content as `str` or `bytes`. `fromstringlist(sequence)` joins string fragments.
+`parse_file(source)` opens a path in binary mode. `load(source)` reads from a
+caller-owned binary `File` at its current position.
 
-## Parsing and navigating
+The parser accepts one XML 1.0 root, optional comments and processing
+instructions, and an optional DOCTYPE before the root. It validates matching
+tags, names, attribute uniqueness, namespace bindings, and character references.
+It skips DTD declarations without resolving them or fetching external resources.
+Predefined and numeric references are decoded. Unknown references raise.
+Byte input supports UTF-8, UTF-16 (either byte order), US-ASCII, and ISO-8859-1.
+Input newlines and literal attribute whitespace follow XML 1.0 normalization.
+
+On malformed input, catch `xml.ParseError` (`ValueError`). The error
+exposes `position` as a `(line, column)` tuple, the same coordinates as
+`line` and `column` individually, an Expat-compatible category `code` for
+recognized syntax failures, `msg` for the diagnostic detail, and `message`
+for the detail and position together. Lines start at 1 and columns at 0.
+Documents deeper than 256 elements raise the same exception.
+
+An `XmlElement` exposes `name`, `namespace`, `text`, `tail`, `attrs`, and
+`children`. An `XmlAttr` exposes `name`, `value`, and `namespace`. The
+`name` fields keep the source spelling, including prefixes. `local_name()`
+returns an element's name without its prefix. For `<p>a<b>x</b>c</p>`,
+`p.text` is `"a"` and `b.tail` is `"c"`. Both fields default to `""`.
+
+| API | Result |
+| --- | --- |
+| `find(path, namespaces=None)` | First match as `Optional[XmlElement]` |
+| `find_all(path, namespaces=None)`, `findall(path, namespaces=None)` | Matches in document order |
+| `findtext(path, default=None, namespaces=None)` | Match's direct text or the optional default |
+| `iterfind(path, namespaces=None)` | Lazy iterator over matches |
+| `iter(tag="*")` | Depth-first traversal including the starting element |
+| `itertext()` | Nonempty text runs and descendant tails in document order |
+| `get_attr(name, namespaces=None)`, `get(key, default=None)` | Attribute value as `Optional[str]` |
+
+Relative ElementPath supports name steps, `*`, Clark names `{uri}local`
+and wildcards, self `.`, parent `..`, child `/`, descendant `//`,
+attribute existence and string comparisons, child existence and text
+comparisons, `[.='text']` and inequality, one-based positions, `[last()]`,
+and `[last()-n]`. Unsupported syntax raises `ValueError`. A namespace map
+can bind query prefixes and map unprefixed element steps through the empty key.
+By default bare names match raw spellings, preserving lookups on documents that
+use a default namespace. Use `{}tag` to require no namespace.
+
+## Build, modify, and copy trees
+
+`xml.element(name, attrib=None)` and `xml.Element` create an element.
+`xml.subelement(parent, name, attrib=None)` and `xml.SubElement` append
+a new child and return it. `xml.iselement(element)` tests the element type.
+Use Clark notation for new namespaced elements and attributes. The builder
+emits local bindings and uses the fixed URI for the `xml` prefix.
+
+Zap dicts have no fixed iteration order, so attributes passed together in
+`attrib` can be stored in any order. Call `set` or `set_attr` once per
+attribute when output order matters.
+
+`set_text`, `set_tail`, `set_attr`, and `add_child` return the receiver
+for chaining. `set`, `keys`, `items`, and `del_attr` follow attribute list
+order. `len(e)`, iteration, single-index access, assignment, and deletion
+operate on children. Use `e.children` for slices. `append`, `insert`,
+`extend`, `remove`, and `clear` mutate the tree. Removal selects the exact
+child object and raises `ValueError` for an absent child. `copy` copies the
+attribute records and child list, while `deepcopy` also copies descendants.
+
+## Serialize
+
+`xml.dumps(e)` returns compact Unicode text. Its options include
+`xml_declaration`, `short_empty_elements`, and `method` (`"xml"`,
+`"html"`, or `"text"`). Use `tostring(element, encoding=...)` for bytes,
+`tostringlist` for a list of fragments, `dump(elem)` for stdout, and
+`write(element, file=...)` to write a path. A literal `encoding="unicode"`
+selects `str` (or `list[str]` for `tostringlist`), and other encodings
+select bytes. A computed `"unicode"` value raises `ValueError` that points to
+`dumps`, which selects the Unicode API independently of a runtime encoding
+value. The byte APIs default to US-ASCII with numeric
+references for characters outside the encoding. `write(encoding="unicode")`
+writes UTF-8 to the path.
+
+`tostring`, `tostringlist`, and `write` accept `default_namespace`.
+Elements in that namespace serialize without a prefix. Attributes preserve
+their namespace prefixes. Unqualified names raise `ValueError` with this
+option, as in ElementTree.
+XML output preserves attribute list order. Empty elements use compact
+`<tag/>`; a false `short_empty_elements` selects paired tags.
+
+`indent(tree, space="  ", level=0)` mutates formatting whitespace.
+`Comment(text)` and `ProcessingInstruction(target, text)` (also `PI`) make
+explicit nodes. Serializing invalid delimiter content raises `ValueError`.
+`escape(data, entities=None)`, `unescape`, and `quoteattr` implement the
+basic SAX escaping helpers. XML serialization separately escapes attribute
+tabs and newlines and text CRs for value-preserving round-trips.
+Serialization raises `ValueError` for trees deeper than 256 elements, including
+cycles.
+
+## Process a stream
 
 ```zap
-auto doc = "<Root xmlns=\"urn:ex\"><Item id=\"1\"><Name>Alice</Name></Item></Root>"
-auto root = xml.parse(doc)
-
-print(root.name)                              # Root
-print(root.namespace)                         # urn:ex
-
-auto item = root.find("Item").unwrap()        # first child named "Item"
-print(item.get_attr("id").unwrap())           # 1
-print(item.namespace)                         # urn:ex  (inherited)
-print(item.find("Name").unwrap().get_text())  # Alice
+auto parser = xml.XMLPullParser(events=["start", "end"], retain_tree=False)
+parser.feed(b"<r><item")
+parser.feed(b"/>")
+for event, node in parser.read_events():
+    print(event, node.name)
+parser.feed(b"</r>")
+auto root = parser.close()
 ```
 
-Navigation methods on `XmlElement`:
+Pull parsers take UTF-8 bytes. `feed(data)` accepts arbitrary chunk boundaries.
+`read_events()` drains pending `(event, element)` pairs, defaulting to end
+events. Start events have attributes available. An element's tail can arrive
+after its end event. `close()` validates completion and returns the root.
+Truncation raises `xml.ParseError`. `iterparse(source, events, retain_tree)`
+reads a path lazily and exposes `root` at EOF. Call `close()` to release
+the file early.
 
-| method | returns | |
-|--------|---------|--|
-| `find(name)` | `Optional[XmlElement]` | first child with that tag name |
-| `find_all(name)` | `list[XmlElement]` | **all** children with that tag name |
-| `get_attr(name)` | `Optional[str]` | attribute value by name |
-| `get_text()` | `str` | the element's text content |
-| `local_name()` | `str` | `name` with any `prefix:` stripped |
+To stream with bounded retained tree memory, pass `retain_tree=False` and
+drain events after each feed. The builder detaches completed direct
+children of the document root. Their end events still expose their entire
+subtree, so a record handler can read nested fields before releasing it.
+Memory scales with the current chunk, outstanding events, the largest
+unfinished token, and the largest direct-child subtree.
 
-A missing child or attribute returns `Optional.None` — no crash:
+## Python differences
 
-```zap
-if root.find("Missing").is_none():
-    print("not present")
-```
+Zap uses optional return values for missing elements or attributes. It keeps
+raw names and ordered namespace declarations and uses local bindings in place
+of a process-wide namespace registry. `xml.ParseError` is a `ValueError`.
+Its diagnostics are generated by Zap, so wording and exact columns can
+differ from Expat. For example, Zap locates an unbound attribute prefix on
+the attribute itself. Zap limits parse and output depth to 256 elements and
+uses compact `<tag/>` where ElementTree emits `<tag />`.
+An `attrib` dict does not set attribute order, because Zap dicts are unordered.
+`parse` takes content and `parse_file` takes a path.
 
-`xml.parse` accepts `str` or `bytes` and returns the **root element**.
-
-## Building and serializing
-
-```zap
-auto cfg = xml.element("CreateBucketConfiguration")
-auto loc = xml.element("LocationConstraint")
-loc.set_text("us-west-2")
-cfg.add_child(loc)
-
-print(xml.dumps(cfg))
-# <CreateBucketConfiguration><LocationConstraint>us-west-2</LocationConstraint></CreateBucketConfiguration>
-```
-
-Builder helpers (each returns `self`, so calls chain):
-
-| method | |
-|--------|--|
-| `xml.element(name)` | a fresh empty element |
-| `set_text(t)` | set text content |
-| `set_attr(name, value)` | set/replace an attribute |
-| `add_child(c)` | append a child element |
-
-`xml.dumps` is **deterministic**: attributes and children serialize in list
-order, with no sorting pass — same tree, identical bytes, every run. An element
-with neither text nor children serializes self-closing (`<Name/>`). Round-trip:
-`dumps(parse(dumps(tree))) == dumps(tree)`.
-
-Escaping is automatic: text escapes `& < >`; attribute values escape `& < "`.
-Parsing decodes `&lt; &gt; &amp; &quot; &apos;` and numeric `&#DD;` / `&#xHH;`,
-and treats `<![CDATA[…]]>` as literal text.
-
-## Expressing AWS shape features
-
-Everything the AWS codegen layer needs maps onto the primitives above:
-
-```zap
-# member-as-attribute (xmlAttribute)
-auto o = xml.element("Object")
-o.set_attr("key", "photo.jpg")           # write; read with o.get_attr("key")
-
-# element renaming (locationName): just choose the tag name
-auto e = xml.element("WhateverTheModelSays")
-
-# wrapped list: <Items><Item/>..</Items>
-auto items = wrapper.find("Items").unwrap().find_all("Item")
-
-# flattened list: repeated <Item/> siblings, no wrapper
-auto flat = parent.find_all("Item")
-
-# namespaces: a declaration is just an attribute; a prefixed name just has a colon
-root.set_attr("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/")
-auto pfx = xml.element("ns:Thing")       # pfx.local_name() == "Thing"
-```
-
-### Navigating AWS error documents
-
-Both error shapes are plain navigation. The query-protocol wrapper:
-
-```zap
-auto r = xml.parse(body)                 # <ErrorResponse xmlns="…"><Error>…
-auto err = r.find("Error").unwrap()
-print(err.namespace)                     # inherited namespace URI
-auto code = err.find("Code").unwrap().get_text()
-auto msg = err.find("Message").unwrap().get_text()
-```
-
-The rest-xml bare variant, where the root *is* the error:
-
-```zap
-auto r = xml.parse(body)                 # <Error><Code>…</Code>…</Error>
-auto code = r.find("Code").unwrap().get_text()
-```
-
-## Limitations (v1)
-
-- Mixed content order (text interleaved between child elements) is not preserved.
-- A DOCTYPE internal subset (`<!DOCTYPE x [ … ]>`) is skipped naively to the next
-  `>` (AWS never emits one).
-- No streaming pull-parser yet — a DOM parse holds the whole document. A
-  streaming reader for very large S3 listings is a planned follow-up.
+Follow-up issues track [canonicalization](https://github.com/zaplang-io/zap/issues/2530),
+[parser targets and TreeBuilder](https://github.com/zaplang-io/zap/issues/2531),
+[ElementTree](https://github.com/zaplang-io/zap/issues/2532),
+[namespace, comment, and PI events](https://github.com/zaplang-io/zap/issues/2533),
+and [pull input encodings](https://github.com/zaplang-io/zap/issues/2534).

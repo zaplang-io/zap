@@ -1242,6 +1242,7 @@ const BUILTINS: &[&str] = &[
     "statistics.StatisticsError",
     "argparse.ArgumentError",
     "json.JSONDecodeError",
+    "xml.ParseError",
     // #2053: the `process` (CPython `subprocess`) failure types.
     // `process.SubprocessError` ⊂ RuntimeError; `CalledProcessError` and
     // `TimeoutExpired` ⊂ it, and `TimeoutExpired` is also a `TimeoutError`.
@@ -1435,6 +1436,7 @@ fn is_exception_type(name: &str) -> bool {
             | "statistics.StatisticsError"
             | "argparse.ArgumentError"
             | "json.JSONDecodeError"
+            | "xml.ParseError"
             // #2053: the `process` failure types.
             | "process.SubprocessError"
             | "process.CalledProcessError"
@@ -1465,7 +1467,10 @@ fn is_exception_type(name: &str) -> bool {
 fn has_typed_exception_fields(name: &str) -> bool {
     matches!(
         name,
-        "json.JSONDecodeError" | "process.CalledProcessError" | "process.TimeoutExpired"
+        "json.JSONDecodeError"
+            | "xml.ParseError"
+            | "process.CalledProcessError"
+            | "process.TimeoutExpired"
     )
 }
 
@@ -1540,6 +1545,7 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "statistics.StatisticsError"
         | "argparse.ArgumentError"
         | "json.JSONDecodeError"
+        | "xml.ParseError"
         | "UnicodeDecodeError"
         | "UnicodeEncodeError"
         | "UnsupportedOperation"
@@ -9970,9 +9976,21 @@ impl Checker {
                     // ticket #299): bind each name to the matching element-type
                     // field when the element is a statically-known tuple;
                     // otherwise (e.g. an `Unknown` element) fall back to loose.
-                    Expr::Tuple(elems, _) => {
+                    Expr::Tuple(elems, target_span) => {
                         let field_tys = match &elem {
                             Ty::Tuple(ts) if ts.len() == elems.len() => Some(ts.clone()),
+                            Ty::Tuple(ts) => {
+                                self.error(
+                                    ErrorCode::ZAP4024,
+                                    format!(
+                                        "tuple loop target expects {} variables, found {}",
+                                        ts.len(),
+                                        elems.len()
+                                    ),
+                                    *target_span,
+                                );
+                                None
+                            }
                             _ => None,
                         };
                         for (i, e) in elems.iter().enumerate() {
@@ -12075,6 +12093,22 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
+                if matches!(&b, Ty::Named(class, _) if class == "xml.ParseError") {
+                    match name.as_str() {
+                        "line" | "column" | "code" => return Ty::Int64,
+                        "message" | "msg" => return Ty::Str,
+                        "position" => return Ty::Tuple(vec![Ty::Int64, Ty::Int64]),
+                        "cause" | "exceptions" => {}
+                        _ => {
+                            self.error(
+                                ErrorCode::ZAP4065,
+                                format!("xml.ParseError has no attribute '{name}'"),
+                                *span,
+                            );
+                            return Ty::Unknown;
+                        }
+                    }
+                }
                 if matches!(&b, Ty::Named(class, _) if class == "json.JSONDecodeError") {
                     match name.as_str() {
                         "msg" | "doc" => return Ty::Str,

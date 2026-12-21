@@ -657,6 +657,10 @@ matching per-section tier; this table is the cross-surface source of truth.
 
 **Standard library (per module; `crates/sema/src/modules/`, D-0056).**
 
+The `xml` module remains Experimental, including strict parsing, ElementPath,
+and pull parsing. [XML parity decision](../decisions/stdlib/2106-xml-parity.md)
+
+
 | Surface | Tier |
 |---|---|
 | Built-ins (`print`/`len`/`range`/`assert`, scalar/container ctors, `heap[T]` (+ #978 ergonomics, D-0236: O(n) heapify `heap[T](xs)`, `h.replace`/`h.pushpop` = heapreplace/heappushpop, and the `heap.nlargest`/`heap.nsmallest(n, it[, key])` top-K helpers with an optional `fn(T) -> K` `key=`; max-heap stays the `cmp="max"` flag; [#1873 heap parity](../decisions/stdlib/1873-heap-parity.md) adds tuple ordering, priority snapshots, membership and mutation, top-K over iterables, and lazy `heap.merge`), `deque[T]`/`oset[T]` #983 (`oset` of any hashable element — struct, tuple, `Optional`, float — #2506), `set[T]()`/`set(iterable)` #609, `ord`/`chr`/`char`/`str`/`int` #284, `float`/`bool`/`format` #285, `bytes` type + `bytes(x)` #337, `bytes`/`bytearray(str, encoding, errors)` + `str.encode(encoding, errors) -> bytes` and `UnicodeEncodeError` ⊂ `ValueError` #2519 (**behaviour change:** `str.encode()` returned `list[int]`; [decision](../decisions/lang/2519-str-encode-bytes.md)), `str(bytes, encoding, errors)` with the same codec names, `LookupError` for an unknown codec or handler and `UnicodeDecodeError` for a strict failure #2523 (**behaviour change:** both were `ValueError`; [decision](../decisions/lang/2523-str-decode-cpython-errors.md)), `hash_combine(acc, h) -> int64` #1064 — folds a field hash for a hand-written `__hash__`, the same mixing `@derive(Hash)` uses; scalar/str/bytes `.__hash__() -> int64` #1064) | **S** |
