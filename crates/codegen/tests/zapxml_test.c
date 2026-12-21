@@ -71,7 +71,8 @@ static void zap_exception_set_payload(void *error, void *payload) {
 }
 static void *zap_exception_payload(void *error) { return ((TestError *)error)->payload; }
 static void *zap_exception_message(void *error) { return ((TestError *)error)->message; }
-static void zap_panic(void *error) { caught = error; }
+/* The runtime's `zap_panic` takes a message, so a typed exception must use this. */
+static void zap_raise(void *error) { caught = error; }
 
 #include "../src/runtime/xml.inc.c"
 

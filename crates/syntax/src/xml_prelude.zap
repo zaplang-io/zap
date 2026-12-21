@@ -873,6 +873,8 @@ def __xml_position(str number) -> int64:
         result = result * 10 + digit
     return result
 
+# Indexing a str yields a char, which never equals a str literal, so the path
+# scanners convert each character with str() before comparing it.
 def __xml_predicate(
     str expression,
     Optional[dict[str, str]] namespaces,
@@ -896,7 +898,7 @@ def __xml_predicate(
     int64 eq = 0
     bool in_uri = False
     while eq < len(expr):
-        auto ch = expr[eq]
+        auto ch = str(expr[eq])
         if ch == "{":
             in_uri = True
         elif ch == "}":
@@ -916,7 +918,7 @@ def __xml_predicate(
         if len(literal) < 2:
             raise ValueError("XML path comparison requires a quoted string")
         auto quote = str(literal[0])
-        if quote != "'" and quote != "\"" or literal[-1] != quote or literal[1:-1].contains(quote):
+        if quote != "'" and quote != "\"" or not literal.endswith(quote) or literal[1:-1].contains(quote):
             raise ValueError("invalid XML path string literal")
         value = literal[1:-1]
     if name == "." and op != "":
@@ -945,7 +947,7 @@ def __xml_path(str path, Optional[dict[str, str]] namespaces) -> list[XmlPathSte
         auto start = i
         bool uri = False
         while i < len(path):
-            auto ch = path[i]
+            auto ch = str(path[i])
             if ch == "{":
                 uri = True
             elif ch == "}":
@@ -962,7 +964,7 @@ def __xml_path(str path, Optional[dict[str, str]] namespaces) -> list[XmlPathSte
         else:
             name = __xml_path_name(name, namespaces, False)
         list[XmlPredicate] predicates = []
-        while i < len(path) and path[i] == "[":
+        while i < len(path) and str(path[i]) == "[":
             if direction == "self" or direction == "parent":
                 raise ValueError("XML predicates require a name step")
             i += 1
@@ -970,7 +972,7 @@ def __xml_path(str path, Optional[dict[str, str]] namespaces) -> list[XmlPathSte
             auto quote = ""
             uri = False
             while i < len(path):
-                auto ch = path[i]
+                auto ch = str(path[i])
                 if quote != "":
                     if ch == quote:
                         quote = ""
@@ -980,7 +982,7 @@ def __xml_path(str path, Optional[dict[str, str]] namespaces) -> list[XmlPathSte
                     uri = False
                 elif not uri:
                     if ch == "'" or ch == "\"":
-                        quote = str(ch)
+                        quote = ch
                     elif ch == "]":
                         break
                     elif ch == "[":
@@ -992,11 +994,11 @@ def __xml_path(str path, Optional[dict[str, str]] namespaces) -> list[XmlPathSte
             i += 1
         result.append(XmlPathStep(direction, name, predicates))
         if i < len(path):
-            if path[i] != "/":
+            if str(path[i]) != "/":
                 raise ValueError("expected '/' in XML path")
             i += 1
             axis = "child"
-            if i < len(path) and path[i] == "/":
+            if i < len(path) and str(path[i]) == "/":
                 axis = "descendant"
                 i += 1
             if i == len(path):

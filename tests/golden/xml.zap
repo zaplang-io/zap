@@ -460,6 +460,14 @@ def xml_paths():
     assert len(root.findall("g/b[last()]")) == 2
     assert len(root.findall("g/b[last()-1]")) == 1
     assert root.findtext("g/b/c").unwrap() == "t"
+    auto quoted = xml.parse(
+        "<r><g><b k='a/b'/><b k='x]y'/><b k='it[0]'/><b k='p=q'>q=r</b></g></r>",
+    )
+    for value in ["a/b", "x]y", "it[0]", "p=q"]:
+        auto hits = quoted.findall("g/b[@k='" + value + "']")
+        assert len(hits) == 1 and hits[0].get_attr("k").unwrap() == value
+        assert len(quoted.findall(".//b[@k!=\"" + value + "\"]")) == 3
+    assert len(quoted.findall(".//b[.='q=r']")) == 1
     assert root.findtext("missing").is_none()
     assert root.findtext("missing", default="fallback").unwrap() == "fallback"
     assert root.findtext("g/b[c]", default="fallback").unwrap() == ""
@@ -493,8 +501,15 @@ def xml_mutation():
     auto root = xml.element(attrib={"id": "1", "other": "x"}, name="r")
     assert xml.iselement(root)
     assert not xml.iselement("r")
-    assert ",".join(root.keys()) == "id,other"
+    # Dict iteration order is unspecified, so only `set` fixes attribute order.
+    assert ",".join(sorted(root.keys())) == "id,other"
     assert len(root.items()) == 2
+    auto ordered = xml.element("o")
+    ordered.set("z", "1")
+    ordered.set("a", "2")
+    ordered.set("z", "3")
+    assert ordered.keys() == ["z", "a"]
+    assert ordered.items() == [("z", "3"), ("a", "2")]
     assert root.get("missing", default="fallback").unwrap() == "fallback"
     root.del_attr("other")
     root.set("id", "2")

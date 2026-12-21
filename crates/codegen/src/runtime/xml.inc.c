@@ -850,7 +850,7 @@ void zap_xml_lex_fail(void *h, void *fallback, int64_t code, int64_t offset) {
     payload->column = column;
     payload->code = code;
     zap_exception_set_payload(exc, payload);
-    zap_panic(exc);
+    zap_raise(exc);
 }
 
 int64_t zap_xml_error_line(void *exc) {
