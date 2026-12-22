@@ -4512,19 +4512,11 @@ impl Checker {
                 }
             }
         }
-        // Function values: when BOTH sides are a concrete `Ty::Func`, require
-        // exact signature compatibility (`fn_sigs_compatible`) rather than the
-        // universally-permissive `assignable` rule. Two concrete function types
-        // that disagree on arity, a parameter type, or the return type are the
-        // exact miscompile the ZIR backstop (`check_fn_coercion`) rejects — the
-        // monomorphic `$fnval` thunk has a fixed ABI — so surfacing it here
-        // reports it at check time (B / D-0067 "full checking"). This NEVER
-        // over-rejects relative to the backstop: it fires only when both sides
-        // are known concrete functions, so a `lambda` (infers to `Unknown`), a
-        // signature-erased value read back from a collection (`Unknown`/`ptr`),
-        // a `py` handle, or any one-sided `Ty::Func` pairing all fall through to
-        // the permissive `assignable` path below, exactly as before.
-        if let (Ty::Func(a), Ty::Func(b)) = (from, to) {
+        // Check known callable signatures before `assignable` treats them as
+        // wildcards. An optional callable slot checks both a bare callback
+        // (which implicitly wraps) and the payload of an existing Optional.
+        // Unknown or erased signatures still reach the lowering backstop.
+        if let (Ty::Func(a), Ty::Func(b)) = Self::callable_coercion_types(from, to) {
             return fn_sigs_compatible(a, b);
         }
         if assignable(from, to) {
@@ -4659,6 +4651,19 @@ impl Checker {
         }
     }
 
+    fn callable_coercion_types<'t>(from: &'t Ty, to: &'t Ty) -> (&'t Ty, &'t Ty) {
+        match to {
+            Ty::Optional(expected) if matches!(expected.as_ref(), Ty::Func(_)) => {
+                let actual = match from {
+                    Ty::Optional(payload) => payload,
+                    _ => from,
+                };
+                (actual, expected)
+            }
+            _ => (from, to),
+        }
+    }
+
     /// Element-level compatibility for a **tuple-destructure slot** (#2193): the
     /// same tightening `coercible` applies at the scalar coercion sites, reduced
     /// to exactly the function-value case. When *both* the destructured value's
@@ -4702,7 +4707,7 @@ impl Checker {
     /// from one (D-0139/#806), e.g. "missing method '__eq__' (required by
     /// supertype 'Equatable')".
     fn conformance_detail(&self, from: &Ty, to: &Ty) -> String {
-        match (from, to) {
+        match Self::callable_coercion_types(from, to) {
             (Ty::Named(s, _), Ty::Named(i, _)) if self.is_interface(i) => {
                 if let Err(reasons) = self.conforms(s, i) {
                     return format!(" ({s} does not satisfy '{i}': {})", reasons.join("; "));
@@ -22079,8 +22084,17 @@ impl Checker {
         {
             Some(p) => {
                 if !self.coercible(at, &p.ty) {
+                    let code = if matches!(p.ty, Ty::Optional(_))
+                        && matches!(
+                            Self::callable_coercion_types(at, &p.ty),
+                            (Ty::Func(_), Ty::Func(_))
+                        ) {
+                        ErrorCode::ZAP4021
+                    } else {
+                        ErrorCode::ZAP4022
+                    };
                     self.error(
-                        ErrorCode::ZAP4022,
+                        code,
                         format!(
                             "keyword argument '{}' to '{}' has type {}, expected {}{}",
                             name,
@@ -22967,17 +22981,12 @@ impl Checker {
             );
         }
         let mut pos = 0usize;
-        // For the prelude `Optional[T]` enum (#1452), capture the first positional
-        // payload's inferred type so the result is the un-erased `Ty::Optional(T)`
-        // (the value side of the un-erasure). Defaulted so an untyped literal
-        // concretizes (`Optional.Some(5)` → `Optional[int64]`), exactly as mono
-        // monomorphizes the payload, keeping sema and lowering in lock-step.
+        // For the prelude `Optional[T]` enum (#1452), retain the inferred type
+        // of the `Some` field, including a payload provided by name. Default
+        // untyped literals as monomorphization does.
         let mut optional_payload: Option<Ty> = None;
         for a in args {
             let at = self.infer(&a.value);
-            if enum_name == "Optional" && variant == "Some" && a.name.is_none() && pos == 0 {
-                optional_payload = Some(default_type(at.clone()));
-            }
             let field = match &a.name {
                 Some(fname) => {
                     let f = v.fields.iter().find(|f| &f.name == fname);
@@ -22997,6 +23006,9 @@ impl Checker {
                 }
             };
             if let Some(field) = field {
+                if enum_name == "Optional" && variant == "Some" {
+                    optional_payload = Some(default_type(at.clone()));
+                }
                 if !assignable(&at, &field.ty) {
                     self.error(
                         ErrorCode::ZAP4064,
@@ -23012,7 +23024,7 @@ impl Checker {
             }
         }
         // `Optional` is un-erased (#1452): `Some(e)` carries the payload; `None`
-        // (and a malformed `Some` with no positional argument) carries `Unknown`,
+        // (and a malformed `Some` with no payload argument) carries `Unknown`,
         // a wildcard payload. Every other enum stays the opaque `Named` type.
         if enum_name == "Optional" {
             return Ty::Optional(Box::new(optional_payload.unwrap_or(Ty::Unknown)));

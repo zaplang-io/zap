@@ -98,6 +98,87 @@ fn optional_boxed_function_value_accepts_a_none_and_a_binding() {
     );
 }
 
+#[test]
+fn optional_callable_argument_checks_the_payload_signature() {
+    let declarations = r#"def arity(str a, str b) -> int64:
+    return 1
+
+def parameter(bytes a) -> int64:
+    return 2
+
+def result(str a) -> bytes:
+    return b"x"
+
+def take(Optional[fn(str) -> int64] cb = None):
+    pass
+"#;
+    for (callback, signature, detail) in [
+        (
+            "arity",
+            "fn(str, str) -> int64",
+            "takes 2 argument(s), but 1 argument(s) are expected",
+        ),
+        (
+            "parameter",
+            "fn(bytes) -> int64",
+            "parameter 1 is bytes, but str is expected",
+        ),
+        (
+            "result",
+            "fn(str) -> bytes",
+            "its return type bytes is not int64",
+        ),
+    ] {
+        let binding = format!("    auto boxed = Optional.Some({callback})\n");
+        for (setup, argument) in [
+            ("", callback.to_string()),
+            ("", format!("Optional.Some({callback})")),
+            ("", format!("Optional.Some(value={callback})")),
+            (binding.as_str(), "boxed".to_string()),
+        ] {
+            for prefix in ["", "cb="] {
+                let src =
+                    format!("{declarations}\ndef main():\n{setup}    take({prefix}{argument})\n");
+                let (errors, parse, lex) = check_str(&src);
+                assert!(parse.is_empty() && lex.is_empty(), "{parse:?} {lex:?}");
+                let [error] = errors.as_slice() else {
+                    panic!("take({prefix}{argument}): expected one diagnostic, got {errors:?}");
+                };
+                assert_eq!(error.code, zapc_diag::ErrorCode::ZAP4021, "{error:?}");
+                assert_eq!(
+                    &src[error.span.start as usize..error.span.end as usize],
+                    argument,
+                    "{error:?}"
+                );
+                for expected in [signature, "Optional[fn(str) -> int64]", detail] {
+                    assert!(error.message.contains(expected), "{error:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn optional_callable_argument_accepts_matching_signatures_and_absence() {
+    ok(r#"def callback(str s) -> int64:
+    return len(s)
+
+def take(Optional[fn(str) -> int64] cb = None):
+    pass
+
+def main():
+    fn(str) -> int64 bound = callback
+    Optional[fn(str) -> int64] boxed = Optional.Some(callback)
+    take(callback)
+    take(cb=bound)
+    take(boxed)
+    take(cb=Optional.Some(value=callback))
+    take(cb=lambda s: len(s))
+    take(cb=None)
+    take()
+"#);
+}
+
 // ---- callable(x) ------------------------------------------------------------
 
 #[test]

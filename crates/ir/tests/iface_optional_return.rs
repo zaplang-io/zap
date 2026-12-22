@@ -203,3 +203,64 @@ def replace_chained(Holder a, Holder b, Readable item):
         );
     }
 }
+
+#[test]
+fn explicit_some_owns_its_interface_pair() {
+    use zapc_ir::Inst;
+
+    let (ast, parse, lex) = parse_str(
+        r#"interface Readable:
+    def read(self) -> int64
+
+struct Source:
+    def read(self) -> int64:
+        return 42
+
+def from_coercion() -> Optional[Readable]:
+    Readable item = Source()
+    return Optional.Some(item)
+
+def from_parameter(Readable item) -> Optional[Readable]:
+    return Optional.Some(item)
+
+def from_reference(str item) -> Optional[str]:
+    return Optional.Some(item)
+"#,
+    );
+    assert!(parse.is_empty() && lex.is_empty(), "{parse:?} {lex:?}");
+    let errors = zapc_sema::check(&ast);
+    assert!(errors.is_empty(), "{errors:?}");
+    let (module, errors) = lower_module(&ast);
+    assert!(errors.is_empty(), "{errors:?}");
+    let fat_sid = module
+        .interfaces
+        .iter()
+        .find(|i| i.name == "Readable")
+        .unwrap()
+        .fat_sid;
+    for (name, expected_copies) in [
+        ("from_coercion", 1),
+        ("from_parameter", 1),
+        ("from_reference", 0),
+    ] {
+        let f = module.funcs.iter().find(|f| f.name == name).unwrap();
+        let insts = f.blocks.iter().flat_map(|b| &b.insts);
+        let allocations: Vec<_> = insts
+            .filter_map(|inst| match inst {
+                Inst::StructNew { sid, .. } => Some(*sid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            allocations.iter().filter(|&&sid| sid == fat_sid).count(),
+            expected_copies,
+            "{name} must copy stack-backed pairs to the heap"
+        );
+        if name == "from_reference" {
+            assert!(
+                allocations.is_empty(),
+                "plain references need no allocation"
+            );
+        }
+    }
+}

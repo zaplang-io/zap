@@ -9332,25 +9332,55 @@ impl<'a> FnLower<'a> {
     /// never passed by value), so a non-lvalue one needs no copy — matching
     /// [`copy_if_value`] and avoiding a redundant allocation. Reference structs
     /// and non-struct types pass through unchanged.
+    ///
+    /// An interface pair and an inline tuple are nullable references
+    /// (`Reading r = None` lowers to the null pointer), so their copy is guarded:
+    /// a null source stays null. That keeps a null interface field null and
+    /// keeps `Optional.Some(<null interface>)` and the implicit wrap of one on
+    /// the `None` niche (#2566), instead of reading fields through null. Value
+    /// structs are never null (D-0014) and are copied unconditionally.
     fn copy_field_value(&mut self, v: Value, ty: Ty, src: &ast::Expr) -> Value {
-        if let Ty::Struct(sid) = ty {
-            // Interface pairs are stack-backed at call boundaries and when a
-            // concrete value is coerced to an interface. A field owns a
-            // traced heap copy of the pair, retaining the same referent.
-            if self.ctx.iid_of_fat_sid(sid).is_some()
-                || (self.ctx.is_value_struct(sid)
-                    && (is_lvalue_read(src) || self.ctx.inline_eligible(sid)))
-            {
-                return self.copy_value_struct(v, sid);
-            }
-            // An inline tuple field (#2508): a by-value call result is a
-            // reused stack spill, so the field owns a heap copy unless the
-            // value is a tuple display this block just built on the heap.
-            if self.ctx.is_inline_tuple(sid) && !self.is_fresh_heap_struct(v) {
-                return self.copy_value_struct(v, sid);
-            }
+        match self.field_copy_sid(v, ty, src) {
+            Some(sid) if self.ctx.is_value_struct(sid) => self.copy_value_struct(v, sid),
+            Some(sid) => self.copy_nullable_struct(v, sid),
+            None => v,
         }
-        v
+    }
+
+    /// Heap-copy a nullable aggregate (an interface pair or an inline tuple),
+    /// returning null unchanged. The alloca is the merge point (phi) of the
+    /// null and copied paths.
+    fn copy_nullable_struct(&mut self, val: Value, sid: u32) -> Value {
+        let slot = self.alloca(Ty::Struct(sid));
+        self.store(slot, val);
+        let is_null = self.new_value(Ty::I1);
+        self.emit(Inst::IsNull { dest: is_null, val });
+        let copy = self.new_block();
+        let done = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: is_null,
+            then_bb: done,
+            else_bb: copy,
+        });
+        self.position(copy);
+        let owned = self.copy_value_struct(val, sid);
+        self.store(slot, owned);
+        self.set_term(Term::Br(done));
+        self.position(done);
+        self.load(slot, Ty::Struct(sid))
+    }
+
+    fn field_copy_sid(&self, v: Value, ty: Ty, src: &ast::Expr) -> Option<u32> {
+        let Ty::Struct(sid) = ty else {
+            return None;
+        };
+        // Interface pairs can be stack-backed. Inline tuples can live in a
+        // reused return spill unless this block just built them on the heap.
+        (self.ctx.iid_of_fat_sid(sid).is_some()
+            || (self.ctx.is_value_struct(sid)
+                && (is_lvalue_read(src) || self.ctx.inline_eligible(sid)))
+            || (self.ctx.is_inline_tuple(sid) && !self.is_fresh_heap_struct(v)))
+        .then_some(sid)
     }
 
     /// Like [`copy_if_value`], but for a value crossing a **by-value calling
