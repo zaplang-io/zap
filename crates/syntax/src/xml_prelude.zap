@@ -1401,6 +1401,26 @@ def __xml_parse_file(str source) -> XmlElement:
     with open(source, "rb") as stream:
         return __xml_load(stream)
 
+def __xml_write_data(
+    XmlElement element,
+    str encoding,
+    str method,
+    Optional[bool] xml_declaration,
+    bool short_empty_elements,
+    Optional[str] default_namespace,
+) -> bytes:
+    auto codec = "utf-8" if encoding.lower() == "unicode" else encoding
+    return __xml_tostring(element, codec, method, xml_declaration, short_empty_elements, default_namespace)
+
+def __xml_write_bytes(BinaryWriter stream, bytes data):
+    int64 position = 0
+    while position < len(data):
+        auto chunk = data[position:]
+        auto count = stream.write_bytes(chunk)
+        if count <= 0 or count > len(chunk):
+            raise OSError("XML output stream returned an invalid write count")
+        position += count
+
 def __xml_write(
     XmlElement element,
     str file,
@@ -1410,17 +1430,60 @@ def __xml_write(
     bool short_empty_elements = True,
     Optional[str] default_namespace = None,
 ):
-    auto codec = "utf-8" if encoding.lower() == "unicode" else encoding
-    auto data = __xml_tostring(
-        element,
-        codec,
-        method,
-        xml_declaration,
-        short_empty_elements,
-        default_namespace,
-    )
+    auto data = __xml_write_data(element, encoding, method, xml_declaration, short_empty_elements, default_namespace)
     with open(file, "wb") as stream:
-        stream.write_bytes(data)
+        __xml_write_bytes(stream, data)
+
+struct XmlElementTree:
+    Optional[XmlElement] _root = None
+
+    def getroot(self) -> Optional[XmlElement]:
+        return self._root
+
+    def parse(
+        self,
+        Optional[str] source = None,
+        *,
+        Optional[BinaryReader] stream = None,
+    ) -> XmlElement:
+        if source.is_some() == stream.is_some():
+            raise ValueError("ElementTree.parse requires one path or stream")
+        auto node = __xml_parse_file(source.unwrap()) if source.is_some() else xml.parse(stream.unwrap().read_bytes(-1))
+        self._root = Optional.Some(node)
+        return node
+
+    def write(
+        self,
+        Optional[str] file = None,
+        str encoding = "us-ascii",
+        str method = "xml",
+        Optional[bool] xml_declaration = None,
+        bool short_empty_elements = True,
+        Optional[str] default_namespace = None,
+        *,
+        Optional[BinaryWriter] stream = None,
+    ):
+        if file.is_some() == stream.is_some():
+            raise ValueError("ElementTree.write requires one path or stream")
+        if self._root.is_none():
+            raise ValueError("cannot write an empty ElementTree")
+        auto root = self._root.unwrap()
+        if file.is_some():
+            __xml_write(root, file.unwrap(), encoding, method, xml_declaration, short_empty_elements, default_namespace)
+        else:
+            auto data = __xml_write_data(root, encoding, method, xml_declaration, short_empty_elements, default_namespace)
+            __xml_write_bytes(stream.unwrap(), data)
+
+def __xml_element_tree(
+    Optional[XmlElement] element = None,
+    Optional[str] file = None,
+    *,
+    Optional[BinaryReader] stream = None,
+) -> XmlElementTree:
+    auto tree = XmlElementTree(_root=element)
+    if file.is_some() or stream.is_some():
+        tree.parse(file, stream=stream)
+    return tree
 
 struct XmlTreeFrame:
     XmlElement node

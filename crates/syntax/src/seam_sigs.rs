@@ -1506,6 +1506,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
             "default_namespace",
         ],
     ),
+    ("xml", "ElementTree", &["element", "file", "stream"]),
     ("xml", "XMLParser", &["target"]),
     (
         "xml",

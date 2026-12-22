@@ -861,7 +861,67 @@ def xml_parser_targets():
         truncated = error.code == 3
     assert truncated
 
+def xml_document_wrapper():
+    auto tree = xml.ElementTree()
+    assert tree.getroot().is_none()
+    auto output = io.BytesIO()
+    bool empty = False
+    try:
+        tree.write(stream=output)
+    except ValueError:
+        empty = True
+    assert empty
+    auto dir = fs.mkdtemp()
+    auto path = dir + "/tree.xml"
+    try:
+        auto root = xml.Element("{urn:document}r").set_text("café 🌍")
+        tree = xml.ElementTree(element=root)
+        assert tree.getroot().unwrap().text == "café 🌍"
+        tree.write(file=path, encoding="utf-16be", default_namespace="urn:document", xml_declaration=True)
+        auto readback = xml.ElementTree(file=path)
+        assert readback.getroot().unwrap().namespace == "urn:document"
+        assert readback.getroot().unwrap().text == root.text
+        tree.write(stream=output, encoding="utf-8", short_empty_elements=False)
+        output.seek(0)
+        assert tree.parse(stream=output).text == root.text
+        output.seek(0)
+        assert output.read_bytes(6) == b"<ns0:r"
+        auto borrowed = io.BytesIO(b"skip<new/>")
+        borrowed.seek(4)
+        assert tree.parse(stream=borrowed).name == "new"
+        assert borrowed.tell() == 10
+        bool malformed = False
+        try:
+            tree.parse(stream=io.BytesIO(b"<broken>"))
+        except xml.ParseError:
+            malformed = True
+        assert malformed and tree.getroot().unwrap().name == "new"
+        bool missing = False
+        try:
+            tree.parse(source=path + ".missing")
+        except FileNotFoundError:
+            missing = True
+        assert missing and tree.getroot().unwrap().name == "new"
+        bool invalid = False
+        try:
+            tree.write(file=path, stream=output)
+        except ValueError:
+            invalid = True
+        assert invalid
+        assert xml.ElementTree(file=path).getroot().unwrap().namespace == "urn:document"
+        with open(path, "rb") as readonly:
+            bool unwritable = False
+            try:
+                tree.write(stream=readonly)
+            except OSError:
+                unwritable = True
+            assert unwritable
+    finally:
+        os.remove(path)
+        os.rmdir(dir)
+
 def main():
+    xml_document_wrapper()
     xml_parser_targets()
     xml_extended_pull_events()
     xml_inherited_prefix_mutation()

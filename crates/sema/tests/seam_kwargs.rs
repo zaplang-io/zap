@@ -8663,3 +8663,19 @@ fn xml_parser_targets_bind_keywords_and_check_types() {
     assert_code(&prog("    xml.TreeBuilder(element_fatory=None)"), "ZAP4023");
     assert_code(&prog("    xml.TreeBuilder(insert_pis=42)"), "ZAP4022");
 }
+
+#[test]
+fn xml_element_tree_binds_keywords_and_checks_sources() {
+    assert_ok(&prog(
+        r#"    auto tree = xml.ElementTree(file="in.xml", element=xml.Element("initial"))
+    tree.parse(source="more.xml")
+    tree.write(encoding="utf-16", file="out.xml", xml_declaration=True)
+    auto stream = io.BytesIO(b"<root/>")
+    tree.parse(stream=stream)
+    tree.write(stream=stream)"#,
+    ));
+    assert_code(&prog("    xml.ElementTree(root=xml.Element(\"r\"))"), "ZAP4023");
+    assert_code(&prog("    xml.ElementTree(file=42)"), "ZAP4022");
+    assert_code(&prog("    xml.ElementTree().parse(stream=42)"), "ZAP4022");
+    assert_code(&prog("    xml.ElementTree().write(stream=42)"), "ZAP4022");
+}

@@ -152,6 +152,7 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
     ("xml", "load", "__xml_load", ""),
     ("xml", "write", "__xml_write", ""),
     ("xml", "fromstringlist", "__xml_fromstringlist", ""),
+    ("xml", "ElementTree", "__xml_element_tree", "XmlElementTree"),
     ("xml", "XMLParser", "__xml_parser", "XmlParser"),
     ("xml", "TreeBuilder", "__xml_tree_builder", "XmlTreeBuilder"),
     ("xml", "XMLPullParser", "__xml_pull_parser", "XmlPullParser"),
