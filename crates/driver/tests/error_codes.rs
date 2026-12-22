@@ -1046,3 +1046,18 @@ fn bytearray_codes() {
         "ZAP4080",
     );
 }
+
+#[test]
+fn match_literal_never_equal_code() {
+    // A `case` literal that can never equal the scrutinee is a dead arm (#2541):
+    // a non-one-codepoint string against a `char`, a `str` literal against a
+    // number.
+    assert_code(
+        "def main():\n    auto c = \"ab\"[0]\n    match c:\n        case \"ab\":\n            print(1)\n        case _:\n            print(0)\n",
+        "ZAP4099",
+    );
+    assert_code(
+        "def main():\n    int64 n = 1\n    match n:\n        case \"1\":\n            print(1)\n        case _:\n            print(0)\n",
+        "ZAP4099",
+    );
+}

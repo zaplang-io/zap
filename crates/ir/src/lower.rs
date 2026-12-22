@@ -20760,6 +20760,27 @@ impl<'a> FnLower<'a> {
     /// ZIR type is recovered via [`FnLower::elem_ty`], #625). Lowered entirely
     /// in-IR as a short-circuiting loop — no runtime entry point and no new ZIR
     /// `Inst` variant, so no new codegen surface. `!=` negates the result.
+    /// Element words read back from a `char`-element and a `str`-element
+    /// collection, retyped so the element comparison sees a `char` against a
+    /// `str` and compares them by value (#2541) instead of a bare `i64` word
+    /// against a pointer (which #2179 folds to "unequal"). Any other element
+    /// pair is returned unchanged.
+    fn text_elem_pair(
+        &mut self,
+        le: Value,
+        lelem: Elem,
+        lety: Ty,
+        re: Value,
+        relem: Elem,
+        rety: Ty,
+    ) -> (Value, Ty, Value, Ty) {
+        match (lelem, relem) {
+            (Elem::Char, Elem::Ptr) => (self.coerce(le, lety, Ty::Char), Ty::Char, re, rety),
+            (Elem::Ptr, Elem::Char) => (le, lety, self.coerce(re, rety, Ty::Char), Ty::Char),
+            _ => (le, lety, re, rety),
+        }
+    }
+
     fn list_cmp(
         &mut self,
         op: AstBin,
@@ -20854,6 +20875,7 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", relem.val_suffix()),
             args: vec![r, i],
         });
+        let (le, lety, re, rety) = self.text_elem_pair(le, lelem, lety, re, relem, rety);
         let (elem_eq, _) = self.binop(AstBin::Eq, le, lety, re, rety)?;
         self.set_term(Term::BrIf {
             cond: elem_eq,
@@ -21011,6 +21033,7 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", relem.val_suffix()),
             args: vec![r, i],
         });
+        let (le, lety, re, rety) = self.text_elem_pair(le, lelem, lety, re, relem, rety);
         let (lt_bit, _) = self.binop(AstBin::Lt, le, lety, re, rety)?;
         self.set_term(Term::BrIf {
             cond: lt_bit,
@@ -21590,6 +21613,7 @@ impl<'a> FnLower<'a> {
             func: format!("{get_fn}_{}", relem.val_suffix()),
             args: vec![r, i],
         });
+        let (le, lety, re, rety) = self.text_elem_pair(le, lelem, lety, re, relem, rety);
         let (elem_eq, _) = self.binop(AstBin::Eq, le, lety, re, rety)?;
         self.set_term(Term::BrIf {
             cond: elem_eq,
@@ -21924,6 +21948,7 @@ impl<'a> FnLower<'a> {
             func: format!("zap_deque_get_{}", relem.val_suffix()),
             args: vec![r, i],
         });
+        let (le, lety, re, rety) = self.text_elem_pair(le, lelem, lety, re, relem, rety);
         let (lt_bit, _) = self.binop(AstBin::Lt, le, lety, re, rety)?;
         self.set_term(Term::BrIf {
             cond: lt_bit,

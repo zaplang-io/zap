@@ -37,6 +37,11 @@ enum EqKind {
     Tuple,
 }
 
+/// A `char` and a `str` (in either order): the pair #2541 compares by value.
+fn is_text_pair(a: Ty, b: Ty) -> bool {
+    matches!((a, b), (Ty::Char, Ty::Ptr) | (Ty::Ptr, Ty::Char))
+}
+
 impl<'a> FnLower<'a> {
     /// The [`EqKind`] of a lowered operand type, or `None` when the type has no
     /// CPython value-equality kind here (a user struct, a borrowed view, a heap,
@@ -83,6 +88,159 @@ impl<'a> FnLower<'a> {
                 Some(EqKind::Tuple)
             }
             _ => None,
+        }
+    }
+
+    /// `!bit` for `!=`, `bit` for `==`.
+    fn negate_for_ne(&mut self, op: AstBin, bit: Value) -> (Value, Ty) {
+        if matches!(op, AstBin::Ne) {
+            let d = self.new_value(Ty::I1);
+            self.emit(Inst::Un {
+                dest: d,
+                op: UnOp::Not,
+                val: bit,
+            });
+            (d, Ty::I1)
+        } else {
+            (bit, Ty::I1)
+        }
+    }
+
+    /// A bare `str` / `char` operand brought to an `Optional`'s `char` / `str`
+    /// payload type by value (#2541), or `None` when `vt` is not the other
+    /// text type.
+    fn text_to_payload(&mut self, payload: Ty, v: Value, vt: Ty) -> Option<(Value, Ty)> {
+        match (payload, vt) {
+            (Ty::Char, Ty::Ptr) => Some((self.text_as_char(v), Ty::Char)),
+            (Ty::Ptr, Ty::Char) => Some((self.char_as_str(v), Ty::Ptr)),
+            _ => None,
+        }
+    }
+
+    /// The text of `v` when it is a string literal (`Inst::StrConst`) defined in
+    /// the function being lowered, for the #2541 literal fast path.
+    fn strconst_text(&self, v: Value) -> Option<String> {
+        self.func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| match i {
+                Inst::StrConst { dest, bytes } if *dest == v => {
+                    String::from_utf8(bytes.clone()).ok()
+                }
+                _ => None,
+            })
+    }
+
+    /// `str(c)`: the one-codepoint string a `char` renders to.
+    fn char_as_str(&mut self, c: Value) -> Value {
+        let d = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(d),
+            func: "zap_char_to_str".to_string(),
+            args: vec![c],
+        });
+        d
+    }
+
+    /// The `char` a `str` holds when it is exactly one codepoint, else a value
+    /// no `char` equals (#2541). A string literal folds at compile time; any
+    /// other string narrows with the non-allocating `zap_str_as_char`.
+    fn text_as_char(&mut self, s: Value) -> Value {
+        if let Some(text) = self.strconst_text(s) {
+            let mut it = text.chars();
+            let cp = match (it.next(), it.next()) {
+                (Some(ch), None) => ch as i64,
+                _ => -1,
+            };
+            return self.iconst(Ty::Char, cp);
+        }
+        let d = self.new_value(Ty::Char);
+        self.emit(Inst::Call {
+            dest: Some(d),
+            func: "zap_str_as_char".to_string(),
+            args: vec![s],
+        });
+        d
+    }
+
+    /// `char` vs `str` comparison and membership with Python value semantics
+    /// (#2541, decisions/lang/2541-char-str-value-comparison.md). A `char` is
+    /// the one-codepoint `str` it renders to:
+    ///
+    /// * `==` / `!=` narrow the `str` to a `char` (a literal folds to its
+    ///   codepoint, or to a constant when it is not one codepoint) and compare
+    ///   codepoints — no allocation;
+    /// * `< <= > >=` against a one-codepoint literal compare codepoints (the
+    ///   same order as the codepoint-lexicographic `str` order, D-0025);
+    ///   otherwise the `char` is widened to a `str` and the strings compared;
+    /// * `in`: a `char` in a `str` (or a `str` in a `char`) is a substring test;
+    ///   a `char` probing a `str`-element container is widened to a `str`, and a
+    ///   `str` probing a `char`-element container is narrowed to a `char`, so
+    ///   lists, tuples, sets, dicts, deques, heaps and osets all compare by value.
+    ///
+    /// Returns `Ok(None)` for any other operand pair. A `char` against an integer
+    /// is untouched: it stays a C-style codepoint comparison (the #2541
+    /// decision).
+    fn char_text_binop(
+        &mut self,
+        op: AstBin,
+        l: Value,
+        lt: Ty,
+        r: Value,
+        rt: Ty,
+    ) -> Result<Option<(Value, Ty)>, LowerError> {
+        use AstBin::*;
+        match op {
+            Eq | Ne | Lt | Le | Gt | Ge => {
+                let (c, s, char_left) = match (lt, rt) {
+                    (Ty::Char, Ty::Ptr) => (l, r, true),
+                    (Ty::Ptr, Ty::Char) => (r, l, false),
+                    _ => return Ok(None),
+                };
+                let one_cp = self.strconst_text(s).map(|t| t.chars().count() == 1);
+                if matches!(op, Eq | Ne) {
+                    if one_cp == Some(false) {
+                        return Ok(Some(self.const_eq_result(op)));
+                    }
+                } else if one_cp != Some(true) {
+                    let cs = self.char_as_str(c);
+                    let (a, b) = if char_left { (cs, s) } else { (s, cs) };
+                    return self.binop(op, a, Ty::Ptr, b, Ty::Ptr).map(Some);
+                }
+                let n = self.text_as_char(s);
+                let (a, b) = if char_left { (c, n) } else { (n, c) };
+                self.binop(op, a, Ty::Char, b, Ty::Char).map(Some)
+            }
+            In => {
+                let elem_is = |t: &Ty, want: Elem| match t {
+                    Ty::List(e)
+                    | Ty::Set(e)
+                    | Ty::OSet(e)
+                    | Ty::Deque(e)
+                    | Ty::Heap(e)
+                    | Ty::VarTuple(e)
+                    | Ty::Dict(e, _) => *e == want,
+                    _ => false,
+                };
+                match lt {
+                    Ty::Char if rt == Ty::Char => self.binop(Eq, l, lt, r, rt).map(Some),
+                    Ty::Char if rt == Ty::Ptr || elem_is(&rt, Elem::Ptr) => {
+                        let s = self.char_as_str(l);
+                        self.binop(In, s, Ty::Ptr, r, rt).map(Some)
+                    }
+                    Ty::Ptr if rt == Ty::Char => {
+                        let s = self.char_as_str(r);
+                        self.binop(In, l, lt, s, Ty::Ptr).map(Some)
+                    }
+                    Ty::Ptr if elem_is(&rt, Elem::Char) => {
+                        let n = self.text_as_char(l);
+                        self.binop(In, n, Ty::Char, r, rt).map(Some)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -158,6 +316,11 @@ impl<'a> FnLower<'a> {
                 if lo.sid == ro.sid {
                     // Same `Optional[T]`: the existing structural path (#1368).
                     Ok(Some(self.optional_binop(op, &lo, l, r, rt)?))
+                } else if is_text_pair(lo.payload_ty, ro.payload_ty) {
+                    // `Optional[char] == Optional[str]` (#2541): both `None`, or
+                    // both `Some` with payloads equal by value.
+                    let bit = self.optional_eq_pair(&lo, l, &ro, r)?;
+                    Ok(Some(self.negate_for_ne(op, bit)))
                 } else {
                     // `Optional[T] == Optional[U]`, `T != U`: equal iff both None.
                     Ok(Some(self.optional_both_none_eq(op, &lo, l, &ro, r)))
@@ -169,6 +332,11 @@ impl<'a> FnLower<'a> {
                 // payload kind (then compare the payload; a `None` receiver is
                 // unequal). A different value kind is never equal; a non-value
                 // kind (a user struct) is left to the existing dispatch.
+                // `Optional[char] == str` / `Optional[str] == char` (#2541):
+                // bring the bare operand to the payload type by value first.
+                if let Some((rv, rty)) = self.text_to_payload(lo.payload_ty, r, rt) {
+                    return Ok(Some(self.optional_binop(op, &lo, l, rv, rty)?));
+                }
                 match (self.eq_kind(&lo.payload_ty), self.eq_kind(&rt)) {
                     (Some(pk), Some(rk)) if pk == rk => {
                         Ok(Some(self.optional_binop(op, &lo, l, r, rt)?))
@@ -180,6 +348,9 @@ impl<'a> FnLower<'a> {
             (None, Some(ro)) => {
                 // Symmetric to the above; route with the `Optional` as receiver
                 // (`==` / `!=` are symmetric).
+                if let Some((lv, lty)) = self.text_to_payload(ro.payload_ty, l, lt) {
+                    return Ok(Some(self.optional_binop(op, &ro, r, lv, lty)?));
+                }
                 match (self.eq_kind(&ro.payload_ty), self.eq_kind(&lt)) {
                     (Some(pk), Some(lk)) if pk == lk => {
                         Ok(Some(self.optional_binop(op, &ro, r, l, lt)?))
@@ -493,8 +664,21 @@ impl<'a> FnLower<'a> {
         l: Value,
         r: Value,
     ) -> Result<Value, LowerError> {
-        let l_none = gen_opt_is_none(self, opt, l);
-        let r_none = gen_opt_is_none(self, opt, r);
+        self.optional_eq_pair(opt, l, opt, r)
+    }
+
+    /// [`Self::optional_eq`] over two `Optional` layouts whose payloads compare
+    /// with the ordinary `==` — the same layout, or an `Optional[char]` against
+    /// an `Optional[str]` (#2541).
+    fn optional_eq_pair(
+        &mut self,
+        lopt: &OptionalLayout,
+        l: Value,
+        ropt: &OptionalLayout,
+        r: Value,
+    ) -> Result<Value, LowerError> {
+        let l_none = gen_opt_is_none(self, lopt, l);
+        let r_none = gen_opt_is_none(self, ropt, r);
         let either = self.new_value(Ty::I1);
         self.emit(Inst::Bin {
             dest: either,
@@ -524,9 +708,9 @@ impl<'a> FnLower<'a> {
         self.set_term(Term::Br(end_bb));
         // Both are `Some`: compare the payloads with the ordinary `==`.
         self.position(some_bb);
-        let lp = gen_opt_payload(self, opt, l);
-        let rp = gen_opt_payload(self, opt, r);
-        let (pe, _) = self.binop(AstBin::Eq, lp, opt.payload_ty, rp, opt.payload_ty)?;
+        let lp = gen_opt_payload(self, lopt, l);
+        let rp = gen_opt_payload(self, ropt, r);
+        let (pe, _) = self.binop(AstBin::Eq, lp, lopt.payload_ty, rp, ropt.payload_ty)?;
         self.store(slot, pe);
         self.set_term(Term::Br(end_bb));
         self.position(end_bb);
@@ -776,6 +960,15 @@ impl<'a> FnLower<'a> {
                 rhs: r,
             });
             return Ok((d, Ty::I1));
+        }
+
+        // A `char` against a `str` compares by value (#2541): the `char` stands
+        // for the one-codepoint string it renders to, as in Python (which has no
+        // char type). Normalized here, ahead of the #2179 cross-type rule that
+        // would otherwise class the `char` as a number and fold the comparison
+        // to a constant.
+        if let Some(res) = self.char_text_binop(op, l, lt, r, rt)? {
+            return Ok(res);
         }
 
         // Exception values (#2070). Two exception values compare by identity

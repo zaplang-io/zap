@@ -1033,6 +1033,14 @@ if "World" in s:         # substring membership
 `ValueError`); `str(c)` → the one-codepoint string; `str(n)`/`str(x)` renders an
 int, float, bool, char or str.
 
+A `char` compares with a `str` **by value**, as the one-codepoint string it
+renders to (#2541, decisions/lang/2541-char-str-value-comparison.md), so ported
+Python behaves the same: `s[i] == "/"`, `"a" <= c <= "z"`, `c in "abc"`,
+`c in list_of_str`, `"/" in set_of_char` and `match c: case "/":` all compare by
+value (`c == "ab"` is `False`). A `char` against a number compares its codepoint
+(`c == 47`). A `match` literal that can never equal the scrutinee (`case "ab"`
+on a `char`, `case "1"` on an `int`) is a compile error (ZAP4099).
+
 Value ⇄ string conversion builtins (#285/#282, D-0026):
 
 | Builtin | Result | Notes |

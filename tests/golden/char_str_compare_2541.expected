@@ -1,0 +1,106 @@
+-- literal --
+[True, True, False, False, False, True]
+True
+False
+True
+-- non_literal --
+[True, True, False, False]
+[False, False, True, True]
+[False, False, True, True]
+[False, False, True, True]
+[False, False, True, True]
+-- multi_codepoint_literal --
+False
+False
+True
+True
+False
+-- iteration --
+4
+0
+0
+['a', 'b', 'c']
+[False, True, False]
+-- non_ascii --
+True
+False
+True
+True
+False
+True
+True
+True
+False
+-- ordering --
+True True True True
+False False False False
+True True True True
+True True True True
+True True True
+True True True True False False
+True True True
+-- chained --
+True
+False
+True
+True
+True
+True True True
+True False False
+-- in_str --
+True
+False
+True
+False
+True
+True
+False
+True False
+-- str_in_char --
+True
+True
+False
+False
+False
+True
+-- in_list --
+True False False
+True False
+True True False True
+False False False
+True False
+False
+-- in_tuple --
+True False True
+-- in_set --
+True False True True
+False True
+True True False False False
+True False
+-- in_dict --
+True True False True
+True False False False
+-- container_equality --
+True True False False False
+True True True
+True False
+-- optional --
+True False False True
+False True
+True False
+True True False False True
+True False True False False
+-- match --
+other
+slash
+bracket
+bracket
+equals
+e-acute
+emoji
+-- evaluation_order --
+True 1
+False 2
+-- char_vs_int_c_style --
+True False False True True True
+True True
