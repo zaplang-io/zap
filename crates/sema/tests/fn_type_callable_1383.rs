@@ -144,7 +144,14 @@ def take(Optional[fn(str) -> int64] cb = None):
                 let [error] = errors.as_slice() else {
                     panic!("take({prefix}{argument}): expected one diagnostic, got {errors:?}");
                 };
-                assert_eq!(error.code, zapc_diag::ErrorCode::ZAP4021, "{error:?}");
+                // A keyword argument reports ZAP4022, exactly like a keyword
+                // mismatch against a plain `fn(...)` parameter.
+                let want = if prefix.is_empty() {
+                    zapc_diag::ErrorCode::ZAP4021
+                } else {
+                    zapc_diag::ErrorCode::ZAP4022
+                };
+                assert_eq!(error.code, want, "{error:?}");
                 assert_eq!(
                     &src[error.span.start as usize..error.span.end as usize],
                     argument,
@@ -176,6 +183,240 @@ def main():
     take(cb=lambda s: len(s))
     take(cb=None)
     take()
+"#);
+}
+
+#[test]
+fn keyword_callable_mismatch_code_matches_plain_fn_parameter() {
+    // Plain and optional callable keyword mismatches share one code (ZAP4022).
+    let src = r#"def two(str a, str b) -> int64:
+    return 1
+
+def plain(fn(str) -> int64 f):
+    pass
+
+def optional(Optional[fn(str) -> int64] f = None):
+    pass
+
+def main():
+    plain(f=two)
+    optional(f=two)
+"#;
+    let e = errors(src);
+    assert_eq!(e.len(), 2, "{e:?}");
+    for (c, m) in &e {
+        assert_eq!(c, "ZAP4022", "{e:?}");
+        assert!(
+            m.contains("takes 2 argument(s), but 1 argument(s) are expected"),
+            "{m}"
+        );
+    }
+}
+
+/// Every non-call coercion site into an optional callable slot, each with the
+/// code, the located span text, and the signature detail it reports (#2554,
+/// #2561, #2567).
+#[test]
+fn optional_callable_mismatch_is_located_at_every_coercion_site() {
+    let decls = r#"def wrong(bytes value) -> int64:
+    return len(value)
+
+struct H:
+    Optional[fn(str) -> int64] cb = None
+
+    def on(self, Optional[fn(str) -> int64] cb = None):
+        pass
+
+def nested(Optional[Optional[fn(str) -> int64]] cb = None):
+    pass
+
+def ret_bare() -> Optional[fn(str) -> int64]:
+    return wrong
+
+def ret_some() -> Optional[fn(str) -> int64]:
+    return Optional.Some(wrong)
+"#;
+    // (statement, code, located text)
+    let cases = [
+        (
+            "    Optional[fn(str) -> int64] x = wrong",
+            "ZAP4001",
+            "wrong",
+        ),
+        (
+            "    Optional[fn(str) -> int64] x = Optional.Some(wrong)",
+            "ZAP4001",
+            "Optional.Some(wrong)",
+        ),
+        ("    auto h = H(cb=wrong)", "ZAP4064", "wrong"),
+        ("    auto h = H()\n    h.cb = wrong", "ZAP4001", "wrong"),
+        ("    H().on(wrong)", "ZAP4021", "wrong"),
+        ("    H().on(cb=wrong)", "ZAP4022", "wrong"),
+        ("    nested(wrong)", "ZAP4021", "wrong"),
+        (
+            "    nested(Optional.Some(wrong))",
+            "ZAP4021",
+            "Optional.Some(wrong)",
+        ),
+        ("    nested(cb=wrong)", "ZAP4022", "wrong"),
+        (
+            "    list[Optional[fn(str) -> int64]] xs = [wrong]",
+            "ZAP4001",
+            "[wrong]",
+        ),
+        (
+            "    list[Optional[fn(str) -> int64]] xs = [Optional.Some(wrong)]",
+            "ZAP4001",
+            "[Optional.Some(wrong)]",
+        ),
+        (
+            "    list[fn(str) -> int64] xs = [wrong]",
+            "ZAP4001",
+            "[wrong]",
+        ),
+        (
+            "    dict[str, Optional[fn(str) -> int64]] d = {\"a\": wrong}",
+            "ZAP4001",
+            "{\"a\": wrong}",
+        ),
+        (
+            "    (fn(str) -> int64, int64) t = (wrong, 1)",
+            "ZAP4001",
+            "(wrong, 1)",
+        ),
+        (
+            "    list[Optional[fn(str) -> int64]] xs = []\n    xs.append(wrong)",
+            "ZAP4024",
+            "wrong",
+        ),
+        (
+            "    list[fn(str) -> int64] xs = []\n    xs.insert(0, wrong)",
+            "ZAP4024",
+            "wrong",
+        ),
+        (
+            "    list[Optional[fn(str) -> int64]] xs = [None]\n    xs[0] = wrong",
+            "ZAP4001",
+            "wrong",
+        ),
+        (
+            "    dict[str, fn(str) -> int64] d = {}\n    d[\"a\"] = wrong",
+            "ZAP4001",
+            "wrong",
+        ),
+    ];
+    for (stmt, want, located) in cases {
+        let src = format!("{decls}\ndef main():\n{stmt}\n");
+        let (errs, perrs, lerrs) = check_str(&src);
+        assert!(perrs.is_empty() && lerrs.is_empty(), "{perrs:?} {lerrs:?}");
+        // The two `ret_*` declarations each report one ZAP4003; the statement
+        // under test adds exactly one more.
+        let rets: Vec<_> = errs
+            .iter()
+            .filter(|e| e.code.to_string() == "ZAP4003")
+            .collect();
+        assert_eq!(rets.len(), 2, "{stmt}: {errs:?}");
+        let rest: Vec<_> = errs
+            .iter()
+            .filter(|e| e.code.to_string() != "ZAP4003")
+            .collect();
+        let [e] = rest.as_slice() else {
+            panic!("{stmt}: expected one diagnostic, got {errs:?}");
+        };
+        assert_eq!(e.code.to_string(), want, "{stmt}: {e:?}");
+        assert_eq!(
+            &src[e.span.start as usize..e.span.end as usize],
+            located,
+            "{stmt}: {e:?}"
+        );
+        assert!(
+            e.message
+                .contains("parameter 1 is bytes, but str is expected"),
+            "{stmt}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn optional_callable_return_mismatch_is_located() {
+    let src = r#"def wrong(bytes value) -> int64:
+    return len(value)
+
+def ret_bare() -> Optional[fn(str) -> int64]:
+    return wrong
+
+def ret_some() -> Optional[fn(str) -> int64]:
+    return Optional.Some(wrong)
+"#;
+    let (errs, _, _) = check_str(src);
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    let located: Vec<_> = errs
+        .iter()
+        .map(|e| &src[e.span.start as usize..e.span.end as usize])
+        .collect();
+    assert_eq!(located, ["wrong", "Optional.Some(wrong)"], "{errs:?}");
+    for e in &errs {
+        assert_eq!(e.code.to_string(), "ZAP4003", "{e:?}");
+        assert!(
+            e.message
+                .contains("parameter 1 is bytes, but str is expected"),
+            "{e:?}"
+        );
+    }
+}
+
+#[test]
+fn optional_callable_slots_accept_compatible_values_everywhere() {
+    ok(r#"def good(str value) -> int64:
+    return len(value)
+
+struct H:
+    Optional[fn(str) -> int64] cb = None
+
+    def on(self, Optional[fn(str) -> int64] cb = None):
+        pass
+
+def nested(Optional[Optional[fn(str) -> int64]] cb = None):
+    pass
+
+def ret_bare() -> Optional[fn(str) -> int64]:
+    return good
+
+def ret_none() -> Optional[fn(str) -> int64]:
+    return None
+
+def generic[T](T v, Optional[fn(T) -> T] cb = None) -> T:
+    return v
+
+def inc(int64 x) -> int64:
+    return x + 1
+
+def main():
+    Optional[fn(str) -> int64] a = good
+    Optional[fn(str) -> int64] b = Optional.Some(good)
+    Optional[fn(str) -> int64] c = None
+    auto h = H(cb=good)
+    h.cb = Optional.Some(good)
+    h.cb = None
+    h.on(good)
+    h.on(cb=lambda s: len(s))
+    nested(None)
+    list[Optional[fn(str) -> int64]] xs = [good, None, Optional.Some(good)]
+    xs.append(good)
+    xs.append(None)
+    xs.append(Optional.Some(good))
+    xs.insert(0, good)
+    xs[0] = good
+    xs[1] = None
+    list[fn(str) -> int64] ys = []
+    ys.append(good)
+    ys.append(lambda s: len(s))
+    dict[str, Optional[fn(str) -> int64]] d = {"a": good, "b": None}
+    d["c"] = good
+    d["d"] = None
+    (fn(str) -> int64, int64) t = (good, 1)
+    print(generic(1, inc))
+    print(generic(2))
 "#);
 }
 

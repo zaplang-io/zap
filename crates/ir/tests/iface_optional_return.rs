@@ -180,13 +180,26 @@ def replace_chained(Holder a, Holder b, Readable item):
     for (function, expected) in [("wrap", 1), ("replace", 1), ("replace_chained", 2)] {
         let f = module.funcs.iter().find(|f| f.name == function).unwrap();
         let insts: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).collect();
-        let owned: Vec<_> = insts
+        let mut owned: Vec<_> = insts
             .iter()
             .filter_map(|inst| match inst {
                 Inst::StructNew { dest, sid } if *sid == fat_sid => Some(*dest),
                 _ => None,
             })
             .collect();
+        // The null-guarded copy (#2566) merges through a slot: a load of a slot
+        // that the heap copy was stored into is owned too.
+        let slots: Vec<_> = insts
+            .iter()
+            .filter_map(|inst| match inst {
+                Inst::Store { ptr, val } if owned.contains(val) => Some(*ptr),
+                _ => None,
+            })
+            .collect();
+        owned.extend(insts.iter().filter_map(|inst| match inst {
+            Inst::Load { dest, ptr } if slots.contains(ptr) => Some(*dest),
+            _ => None,
+        }));
         let stored: Vec<_> = insts
             .iter()
             .filter_map(|inst| match inst {
@@ -263,4 +276,169 @@ def from_reference(str item) -> Optional[str]:
             );
         }
     }
+}
+
+/// Per-function counts of `StructNew` (of `sid`, or of any struct when `None`)
+/// and `IsNull` in lowered `src`.
+fn copy_shape(src: &str, names: &[&str], sid_of: Option<&str>) -> Vec<(String, usize, usize)> {
+    use zapc_ir::Inst;
+    let (ast, parse, lex) = parse_str(src);
+    assert!(parse.is_empty() && lex.is_empty(), "{parse:?} {lex:?}");
+    let errors = zapc_sema::check(&ast);
+    assert!(errors.is_empty(), "{errors:?}");
+    let (module, errors) = lower_module(&ast);
+    assert!(errors.is_empty(), "{errors:?}");
+    let fat = sid_of.map(|iface| {
+        module
+            .interfaces
+            .iter()
+            .find(|i| i.name == iface)
+            .unwrap()
+            .fat_sid
+    });
+    names
+        .iter()
+        .map(|name| {
+            let f = module
+                .funcs
+                .iter()
+                .find(|f| f.name == *name)
+                .unwrap_or_else(|| panic!("no fn {name}"));
+            let insts: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).collect();
+            let news = insts
+                .iter()
+                .filter(
+                    |i| matches!(i, Inst::StructNew { sid, .. } if fat.map_or(true, |s| *sid == s)),
+                )
+                .count();
+            let nulls = insts
+                .iter()
+                .filter(|i| matches!(i, Inst::IsNull { .. }))
+                .count();
+            (name.to_string(), news, nulls)
+        })
+        .collect()
+}
+
+const NULLABLE_IFACE: &str = r#"interface Readable:
+    def read(self) -> int64
+
+struct Source:
+    def read(self) -> int64:
+        return 42
+
+struct Holder:
+    Readable item
+    Optional[Readable] maybe = None
+
+enum Maybe:
+    Just(Readable r)
+    Nothing
+
+def explicit_some(Readable item) -> Optional[Readable]:
+    return Optional.Some(item)
+
+def explicit_some_null() -> Optional[Readable]:
+    Readable item = None
+    return Optional.Some(item)
+
+def implicit_wrap(Readable item) -> Optional[Readable]:
+    return item
+
+def implicit_wrap_null() -> Optional[Readable]:
+    Readable item = None
+    return item
+
+def field_store(Readable item) -> Holder:
+    return Holder(item=item)
+
+def field_store_null() -> Holder:
+    Readable item = None
+    return Holder(item=item)
+
+def optional_field_store(Holder h, Readable item):
+    h.maybe = item
+
+def user_niche(Readable item) -> Maybe:
+    return Maybe.Just(item)
+
+def wrap[T](T x) -> Optional[T]:
+    return Optional.Some(x)
+
+def generic_wrap(Readable item) -> Optional[Readable]:
+    return wrap(item)
+"#;
+
+/// #2552/#2566: every heap copy of an interface pair is null-guarded, so a null
+/// interface stays null in a field and stays `None` in an Optional (explicit
+/// `Optional.Some`, implicit wrap, user niche enum, generic `T`).
+#[test]
+fn every_interface_pair_copy_is_null_guarded() {
+    let names = [
+        "explicit_some",
+        "explicit_some_null",
+        "implicit_wrap",
+        "implicit_wrap_null",
+        "field_store",
+        "field_store_null",
+        "optional_field_store",
+        "user_niche",
+        "wrap$Readable",
+    ];
+    for (name, copies, guards) in copy_shape(NULLABLE_IFACE, &names, Some("Readable")) {
+        assert_eq!(copies, 1, "{name}: one heap copy of the interface pair");
+        assert!(guards >= 1, "{name}: the copy must be null-guarded (#2566)");
+    }
+    // The generic caller passes the pair by value; `wrap$Readable` owns the copy.
+    let [(_, copies, _)] = copy_shape(NULLABLE_IFACE, &["generic_wrap"], Some("Readable"))[..]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        copies, 0,
+        "generic_wrap: the instantiation copies, not the caller"
+    );
+}
+
+/// An inline tuple returned by value lives in a reused spill, so a niche
+/// payload of one is copied (guarded: a tuple reference may be null). A value
+/// struct can never be null (D-0014), so its copy is unconditional, and a plain
+/// reference needs no copy at all.
+#[test]
+fn niche_payload_copy_by_kind() {
+    let src = r#"value struct Point:
+    int64 x
+    int64 y
+
+struct Ref:
+    int64 n = 0
+
+def pair() -> (int64, str):
+    return (1, "a")
+
+def pt() -> Point:
+    return Point(x=1, y=2)
+
+def tuple_payload() -> Optional[(int64, str)]:
+    return Optional.Some(pair())
+
+def value_payload() -> Optional[Point]:
+    Point p = pt()
+    return Optional.Some(p)
+
+def ref_payload(Ref r) -> Optional[Ref]:
+    return Optional.Some(r)
+"#;
+    let shape = copy_shape(
+        src,
+        &["tuple_payload", "value_payload", "ref_payload"],
+        None,
+    );
+    let [(_, tuple_new, tuple_null), (_, value_new, value_null), (_, ref_new, _)] = shape[..]
+    else {
+        unreachable!()
+    };
+    assert!(tuple_new >= 1 && tuple_null >= 1, "{shape:?}");
+    assert!(value_new >= 1 && value_null == 0, "{shape:?}");
+    assert_eq!(ref_new, 0, "{shape:?}");
 }
