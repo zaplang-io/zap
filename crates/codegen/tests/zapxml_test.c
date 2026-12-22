@@ -133,6 +133,101 @@ static void check_stream_bom(void) {
     reset_allocations();
 }
 
+/* Split at every byte boundary, including the BOM, declaration, CRLF,
+ * surrogate pair and lexical delimiters. Also exercise one-byte feeds. */
+static void check_stream_encoding(const char *doc, size_t len, const char *value,
+                                  int64_t error_code) {
+    ZapStr *chunk = zap_str_alloc((int64_t)len);
+    for (size_t split = 0; split <= len; split++) {
+        ZapXmlLex *cursor = zap_xml_stream_new();
+        size_t pos = 0;
+        int64_t token = ZAP_XTOK_NEED;
+        int saw_value = 0;
+        while (token == ZAP_XTOK_NEED && pos < len) {
+            size_t end = split == 0 ? pos + 1 : pos < split ? split : len;
+            memcpy(chunk->data, doc + pos, end - pos);
+            chunk->len = (int64_t)(end - pos);
+            zap_xml_stream_feed(cursor, chunk, 0);
+            pos = end;
+            while ((token = zap_xml_lex_next(cursor)) > 0 && token != ZAP_XTOK_NEED) {
+                if (token == ZAP_XTOK_TEXT && value) {
+                    ZapStr *text = zap_xml_lex_value(cursor);
+                    assert(text->len == (int64_t)strlen(value));
+                    assert(!memcmp(text->data, value, (size_t)text->len));
+                    saw_value++;
+                }
+            }
+        }
+        if (token == ZAP_XTOK_NEED) {
+            chunk->len = 0;
+            zap_xml_stream_feed(cursor, chunk, 1);
+            token = zap_xml_lex_next(cursor);
+        }
+        if (error_code) {
+            assert(token == ZAP_XTOK_ERR);
+            assert(cursor->error_code == error_code);
+        } else {
+            assert(token == ZAP_XTOK_END);
+            assert(saw_value == 1);
+        }
+        while (allocated > 1) free(allocations[--allocated]);
+    }
+    reset_allocations();
+}
+
+static size_t encode_utf16(char *out, const char *ascii, int big_endian, int bom) {
+    size_t n = 0;
+    if (bom) {
+        out[n++] = (char)(big_endian ? 0xfe : 0xff);
+        out[n++] = (char)(big_endian ? 0xff : 0xfe);
+    }
+    for (; *ascii; ascii++) {
+        uint16_t word = (unsigned char)*ascii;
+        if (*ascii == '@') {
+            out[n++] = (char)(big_endian ? 0xd8 : 0x3c);
+            out[n++] = (char)(big_endian ? 0x3c : 0xd8);
+            word = 0xdf0d;
+        }
+        out[n++] = (char)(big_endian ? word >> 8 : word);
+        out[n++] = (char)(big_endian ? word : word >> 8);
+    }
+    return n;
+}
+
+static void check_stream_encodings(void) {
+    const char latin[] = "<?xml version='1.0' encoding='ISO-8859-1'?><r>\xe9\r\nX</r>";
+    const char ascii[] = "<?xml version='1.0' encoding='US-ASCII'?><r>&#233;</r>";
+    const char bad_ascii[] = "<?xml version='1.0' encoding='ASCII'?><r>\xe9</r>";
+    const char bad_bom[] = "\xef\xbb\xbf<?xml version='1.0' encoding='ASCII'?><r/>";
+    const char unsupported[] = "<?xml version='1.0' encoding='utf-32'?><r/>";
+    const char broken_decl[] = "<?xml version='1.0' encoding='utf-8'";
+    check_stream_encoding(latin, sizeof latin - 1, "\xc3\xa9\nX", 0);
+    check_stream_encoding(ascii, sizeof ascii - 1, "\xc3\xa9", 0);
+    check_stream_encoding(bad_ascii, sizeof bad_ascii - 1, NULL, ZAP_XML_INVALID_TOKEN);
+    check_stream_encoding(bad_bom, sizeof bad_bom - 1, NULL, ZAP_XML_INCORRECT_ENCODING);
+    check_stream_encoding(unsupported, sizeof unsupported - 1, NULL, ZAP_XML_UNKNOWN_ENCODING);
+    check_stream_encoding(broken_decl, sizeof broken_decl - 1, NULL, ZAP_XML_INVALID_DECL);
+    check_stream_encoding("\xef\xbb", 2, NULL, ZAP_XML_INVALID_TOKEN);
+    check_stream_encoding("\xff", 1, NULL, ZAP_XML_INVALID_TOKEN);
+    for (int be = 0; be <= 1; be++) {
+        char wide[256];
+        const char *decl = be ? "<?xml version='1.0' encoding='UTF-16BE'?><r>@\r\nX</r>" :
+                                "<?xml version='1.0' encoding='UTF-16LE'?><r>@\r\nX</r>";
+        for (int bom = 0; bom <= 1; bom++) {
+            size_t len = encode_utf16(wide, decl, be, bom);
+            check_stream_encoding(wide, len, "\xf0\x9f\x8c\x8d\nX", 0);
+            check_stream_encoding(wide, len - 1, NULL, ZAP_XML_INVALID_TOKEN);
+        }
+        size_t len = encode_utf16(wide, "<r>@", be, 1);
+        check_stream_encoding(wide, len - 2, NULL, ZAP_XML_INVALID_TOKEN);
+        len = encode_utf16(wide, "<r>@x</r>", be, 1);
+        wide[2 + 2 * 3 + 2 + (be ? 0 : 1)] = 'a';
+        check_stream_encoding(wide, len, NULL, ZAP_XML_INVALID_TOKEN);
+        len = encode_utf16(wide, "<?xml version='1.0' encoding='UTF-8'?><r/>", be, 1);
+        check_stream_encoding(wide, len, NULL, ZAP_XML_INCORRECT_ENCODING);
+    }
+}
+
 static void check_encoded_values(void) {
     const char latin[] =
         "<?xml version='1.0' encoding='ISO-8859-1'?><a key='\xe9\r\n&#13;\t'>&#x0000000000041;</a>";
@@ -206,5 +301,6 @@ int main(void) {
     check_location();
     check_encoded_values();
     check_stream_bom();
+    check_stream_encodings();
     return 0;
 }

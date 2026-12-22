@@ -17,6 +17,10 @@
  * probe has found a complete lexical unit. See docs/XML.md.
  * ======================================================================== */
 
+typedef enum {
+    ZAP_XML_UTF8, ZAP_XML_UTF16LE, ZAP_XML_UTF16BE, ZAP_XML_LATIN1, ZAP_XML_ASCII
+} ZapXmlEncoding;
+
 enum {
     ZAP_XTOK_END = 0,    /* end of input                                      */
     ZAP_XTOK_OPEN = 1,   /* `<name`  — start-tag opened; name available        */
@@ -56,7 +60,11 @@ typedef struct {
     int64_t token_start, tag_start, error_code;
     const char *error; /* static diagnostic string */
     int stream, finished, first_unit, previous_cr;
-    int bom_seen, source_has_bom;
+    int source_has_bom;
+    ZapXmlEncoding encoding;
+    int stream_started, stream_bom, inspecting_decl;
+    int prefix_len;
+    char prefix[3];
     int pending_len, pending_need;
     char pending[4];
     int64_t ready, probe;
@@ -159,10 +167,6 @@ static int64_t zap_xml_reference_error(ZapXmlLex *lx, int64_t offset, int64_t co
                           "invalid entity reference";
     return zap_xml_bad_code(lx, offset, code, message);
 }
-
-typedef enum {
-    ZAP_XML_UTF8, ZAP_XML_UTF16LE, ZAP_XML_UTF16BE, ZAP_XML_LATIN1, ZAP_XML_ASCII
-} ZapXmlEncoding;
 
 static int zap_xml_char(uint32_t cp);
 static int64_t zap_xml_utf8(unsigned long cp, char *out);
@@ -593,31 +597,135 @@ static void zap_xml_advance_location(const char *d, int64_t count, int64_t *line
 void *zap_xml_stream_new(void) {
     ZapXmlLex *lx = zap_xml_lex_new(zap_str_new("", 0), 0);
     lx->stream = 1;
+    lx->inspecting_decl = 1;
     return lx;
 }
 
-/* Consume each chunk once, carrying at most four bytes of an unfinished UTF-8
- * scalar and one CR across calls. Compaction only drops tokens whose values
- * have already been consumed by the prelude builder. */
+/* An ASCII-compatible declaration can change the codec for the remainder of
+ * this same feed. Check for it as its scalars are written, before decoding
+ * any of the following bytes. The cursor still consumes it as a lexical unit. */
+static void zap_xml_stream_declaration(ZapXmlLex *lx) {
+    const char *d = lx->src->data;
+    const int64_t n = lx->len;
+    if (n <= 5) {
+        lx->inspecting_decl = memcmp(d, "<?xml", (size_t)n) == 0;
+        return;
+    }
+    if (!zap_xml_is_ws(d[5])) {
+        lx->inspecting_decl = 0;
+        return;
+    }
+    if (d[n - 2] != '?' || d[n - 1] != '>') return;
+    lx->inspecting_decl = 0;
+    int64_t offset = 0, size = 0;
+    if (zap_xml_declaration(d, n, 0, &offset, &size) < 0) {
+        zap_xml_bad_code(lx, 0, ZAP_XML_INVALID_DECL, "invalid XML declaration");
+    } else if (size && !zap_xml_encoding_is(d + offset, size, lx->encoding)) {
+        if (lx->encoding == ZAP_XML_UTF8 && !lx->stream_bom &&
+            zap_xml_encoding_is(d + offset, size, ZAP_XML_LATIN1)) {
+            lx->encoding = ZAP_XML_LATIN1;
+        } else if (lx->encoding == ZAP_XML_UTF8 && !lx->stream_bom &&
+                   zap_xml_encoding_is(d + offset, size, ZAP_XML_ASCII)) {
+            lx->encoding = ZAP_XML_ASCII;
+        } else {
+            int known = zap_xml_encoding_is(d + offset, size, ZAP_XML_UTF8) ||
+                        zap_xml_encoding_is(d + offset, size, ZAP_XML_UTF16LE) ||
+                        zap_xml_encoding_is(d + offset, size, ZAP_XML_UTF16BE) ||
+                        zap_xml_encoding_is(d + offset, size, ZAP_XML_LATIN1) ||
+                        zap_xml_encoding_is(d + offset, size, ZAP_XML_ASCII);
+            zap_xml_bad_code(lx, offset, known ? ZAP_XML_INCORRECT_ENCODING : ZAP_XML_UNKNOWN_ENCODING,
+                             "unsupported or conflicting XML stream encoding");
+        }
+    }
+}
+
+static void zap_xml_stream_byte(ZapXmlLex *lx, unsigned char ch) {
+    uint32_t cp = ch;
+    ZapXmlEncoding enc = lx->encoding;
+    if (enc == ZAP_XML_UTF8 || enc == ZAP_XML_UTF16LE || enc == ZAP_XML_UTF16BE) {
+        if (lx->pending_len == 0) {
+            lx->pending_need = enc != ZAP_XML_UTF8 ? 2 :
+                               ch < 128 ? 1 : ch < 0xe0 ? 2 : ch < 0xf0 ? 3 : 4;
+            if (enc == ZAP_XML_UTF8 && ch >= 128 && (ch < 0xc2 || ch > 0xf4)) {
+                zap_xml_bad(lx, lx->len, "invalid XML stream UTF-8");
+                return;
+            }
+        } else if (enc == ZAP_XML_UTF8 && (ch & 0xc0) != 0x80) {
+            zap_xml_bad(lx, lx->len, "invalid XML stream UTF-8");
+            return;
+        }
+        lx->pending[lx->pending_len++] = (char)ch;
+        if (lx->pending_len < lx->pending_need) return;
+        if (enc != ZAP_XML_UTF8 && lx->pending_len == 2) {
+            uint32_t word = zap_xml_word(lx->pending, enc);
+            if (word >= 0xd800 && word <= 0xdbff) {
+                lx->pending_need = 4;
+                return;
+            }
+        }
+        int64_t end = enc == ZAP_XML_UTF8 ?
+            zap_xml_read_utf8(lx->pending, lx->pending_len, 0, &cp) :
+            zap_xml_read_utf16(lx->pending, lx->pending_len, 0, enc, &cp);
+        if (end < 0) {
+            zap_xml_bad(lx, lx->len, "invalid XML stream byte sequence");
+            return;
+        }
+        lx->pending_len = 0;
+    }
+    if (!zap_xml_char(cp) || (enc == ZAP_XML_ASCII && cp > 127)) {
+        zap_xml_bad(lx, lx->len, "invalid XML stream character");
+        return;
+    }
+    if (!(lx->previous_cr && cp == '\n')) {
+        lx->len += zap_xml_utf8(cp == '\r' ? '\n' : cp, lx->src->data + lx->len);
+        if (lx->inspecting_decl) zap_xml_stream_declaration(lx);
+    }
+    lx->previous_cr = cp == '\r';
+}
+
+static void zap_xml_stream_start(ZapXmlLex *lx, int finished) {
+    unsigned char a = (unsigned char)lx->prefix[0];
+    unsigned char b = (unsigned char)lx->prefix[1];
+    int skip = 0;
+    if (!finished && (lx->prefix_len < 2 ||
+                      (a == 0xef && b == 0xbb && lx->prefix_len < 3))) return;
+    if (lx->prefix_len >= 2) {
+        if ((a == 0xff && b == 0xfe) || (a == '<' && b == 0)) {
+            lx->encoding = ZAP_XML_UTF16LE;
+            skip = a == 0xff ? 2 : 0;
+        } else if ((a == 0xfe && b == 0xff) || (a == 0 && b == '<')) {
+            lx->encoding = ZAP_XML_UTF16BE;
+            skip = a == 0xfe ? 2 : 0;
+        } else if (lx->prefix_len == 3 && a == 0xef && b == 0xbb &&
+                   (unsigned char)lx->prefix[2] == 0xbf) {
+            skip = 3;
+        }
+    }
+    lx->stream_started = 1;
+    lx->stream_bom = skip != 0;
+    for (int i = skip; i < lx->prefix_len && lx->kind != ZAP_XTOK_ERR; i++)
+        zap_xml_stream_byte(lx, (unsigned char)lx->prefix[i]);
+}
+
+/* Keep only unconsumed UTF-8 tokens, up to three bytes for encoding detection,
+ * up to four bytes of a scalar, and the cross-chunk CRLF state. */
 void zap_xml_stream_feed(void *h, void *chunk, int64_t finished) {
     ZapXmlLex *lx = h;
     ZapStr *bytes = chunk;
     if (lx->finished || lx->kind == ZAP_XTOK_ERR) return;
     if (lx->pos > 0) {
-        int64_t start = lx->source_has_bom ? 3 : 0;
-        zap_xml_advance_location(lx->src->data + start, lx->pos - start, &lx->base_line, &lx->base_column);
-        lx->source_has_bom = 0;
+        zap_xml_advance_location(lx->src->data, lx->pos, &lx->base_line, &lx->base_column);
         lx->len -= lx->pos;
         memmove(lx->src->data, lx->src->data + lx->pos, (size_t)lx->len);
         lx->ready = lx->ready > lx->pos ? lx->ready - lx->pos : 0;
         lx->probe = lx->probe > lx->pos ? lx->probe - lx->pos : 0;
         lx->pos = 0;
     }
-    if (bytes->len > INT64_MAX - lx->len - 4) {
+    if (bytes->len > (INT64_MAX - lx->len - 8) / 2) {
         zap_xml_bad(lx, lx->len, "XML token is too large");
         return;
     }
-    int64_t need = lx->len + bytes->len + 4;
+    int64_t need = lx->len + bytes->len * 2 + 8;
     if (need > lx->src->len) {
         int64_t cap = lx->src->len > 1024 ? lx->src->len : 1024;
         while (cap < need && cap <= (INT64_MAX - (int64_t)sizeof(ZapStr)) / 2) cap *= 2;
@@ -629,33 +737,18 @@ void zap_xml_stream_feed(void *h, void *chunk, int64_t finished) {
         memcpy(buf->data, lx->src->data, (size_t)lx->len);
         lx->src = buf;
     }
-    for (int64_t i = 0; i < bytes->len; i++) {
-        unsigned char ch = (unsigned char)bytes->data[i];
-        if (!lx->pending_len) {
-            lx->pending_need = ch < 128 ? 1 : ch < 0xe0 ? 2 : ch < 0xf0 ? 3 : 4;
-            if (ch >= 128 && (ch < 0xc2 || ch > 0xf4)) {
-                zap_xml_bad(lx, lx->len, "invalid XML stream UTF-8");
-                return;
-            }
-        } else if ((ch & 0xc0) != 0x80) {
-            zap_xml_bad(lx, lx->len, "invalid XML stream UTF-8");
-            return;
+    for (int64_t i = 0; i < bytes->len && lx->kind != ZAP_XTOK_ERR; i++) {
+        if (lx->stream_started) {
+            zap_xml_stream_byte(lx, (unsigned char)bytes->data[i]);
+        } else {
+            lx->prefix[lx->prefix_len++] = bytes->data[i];
+            zap_xml_stream_start(lx, 0);
         }
-        lx->pending[lx->pending_len++] = (char)ch;
-        if (lx->pending_len < lx->pending_need) continue;
-        uint32_t cp;
-        if (zap_xml_read_utf8(lx->pending, lx->pending_len, 0, &cp) < 0 || !zap_xml_char(cp)) {
-            zap_xml_bad(lx, lx->len, "invalid XML stream character");
-            return;
-        }
-        if (!(lx->previous_cr && cp == '\n')) {
-            lx->len += zap_xml_utf8(cp == '\r' ? '\n' : cp, lx->src->data + lx->len);
-        }
-        lx->previous_cr = cp == '\r';
-        lx->pending_len = 0;
     }
     lx->finished = finished != 0;
-    if (lx->finished && lx->pending_len) zap_xml_bad(lx, lx->len, "incomplete XML stream UTF-8");
+    if (lx->finished && !lx->stream_started) zap_xml_stream_start(lx, 1);
+    if (lx->finished && lx->pending_len && lx->kind != ZAP_XTOK_ERR)
+        zap_xml_bad(lx, lx->len, "incomplete XML stream byte sequence");
 }
 
 /* Advance to and classify the next token; returns (and stores) its kind. `d` is
@@ -711,22 +804,12 @@ int64_t zap_xml_lex_next(void *h) {
 
     for (;;) {
         int64_t i = lx->pos;
-        if (lx->stream && lx->first_unit && !lx->bom_seen &&
-            zap_xml_match(d, n, i, "\xef\xbb\xbf")) {
-            lx->bom_seen = 1;
-            lx->source_has_bom = 1;
-            lx->pos += 3;
-            if (lx->pos == n && !lx->finished) return ZAP_XTOK_NEED;
-            i = lx->pos;
-        }
         if (lx->stream && !zap_xml_probe(lx, d, n)) return ZAP_XTOK_NEED;
         lx->token_start = i;
         if (lx->stream && lx->first_unit) {
             int64_t encoding = 0, size = 0;
             int64_t start = zap_xml_declaration(d, n, i, &encoding, &size);
             if (start < 0) return zap_xml_bad_code(lx, i, ZAP_XML_INVALID_DECL, "invalid XML declaration");
-            if (size && !zap_xml_encoding_is(d + encoding, size, ZAP_XML_UTF8))
-                return zap_xml_bad_code(lx, encoding, ZAP_XML_INCORRECT_ENCODING, "XML pull parsing requires UTF-8");
             lx->first_unit = 0;
             if (start != i) {
                 lx->pos = start;
