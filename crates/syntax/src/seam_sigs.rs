@@ -1506,6 +1506,12 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
             "default_namespace",
         ],
     ),
+    ("xml", "XMLParser", &["target"]),
+    (
+        "xml",
+        "TreeBuilder",
+        &["element_factory", "insert_comments", "insert_pis"],
+    ),
     ("xml", "XMLPullParser", &["events", "retain_tree"]),
     ("xml", "iterparse", &["source", "events", "retain_tree"]),
     (

@@ -8652,3 +8652,14 @@ fn xml_parse_error_attributes_and_iterator_arity_have_located_diagnostics() {
         );
     }
 }
+
+#[test]
+fn xml_parser_targets_bind_keywords_and_check_types() {
+    assert_ok(&prog(
+        r#"    auto builder = xml.TreeBuilder(insert_pis=True, insert_comments=True)
+    xml.XMLParser(target=builder).feed(data=b"<r/>")"#,
+    ));
+    assert_code(&prog("    xml.XMLParser(target=42)"), "ZAP4022");
+    assert_code(&prog("    xml.TreeBuilder(element_fatory=None)"), "ZAP4023");
+    assert_code(&prog("    xml.TreeBuilder(insert_pis=42)"), "ZAP4022");
+}

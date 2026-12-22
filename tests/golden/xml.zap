@@ -782,7 +782,87 @@ def xml_extended_pull_events():
         os.remove(path)
         os.rmdir(dir)
 
+struct XmlGoldenTarget:
+    list[str] calls
+    bool fail = False
+
+    def start(self, XmlElement element):
+        self.calls.append("start:" + element.name)
+        if self.fail:
+            raise KeyError(element.name)
+
+    def data(self, str text):
+        self.calls.append("data:" + text)
+
+    def end(self, str name):
+        self.calls.append("end:" + name)
+
+    def comment(self, str text):
+        self.calls.append("comment:" + text)
+
+    def pi(self, str target, str text):
+        self.calls.append("pi:" + target + ":" + text)
+
+    def close(self) -> XmlElement:
+        self.calls.append("close")
+        return xml.Element("result")
+
+def xml_target_factory(XmlElement node) -> XmlElement:
+    node.set_attr("factory", "yes")
+    return node
+
+def xml_parser_targets():
+    auto target = XmlGoldenTarget(calls=[])
+    auto parser = xml.XMLParser(target=target)
+    parser.feed(b"<!--before--><r>ab")
+    parser.feed(b"<![CDATA[cd]]><?go now?><c/>ef</r><!--after-->")
+    assert parser.close().name == "result"
+    assert target.calls == [
+        "comment:before", "start:r", "data:ab", "data:cd", "pi:go:now",
+        "start:c", "end:c", "data:ef", "end:r", "comment:after", "close",
+    ]
+    bool closed = False
+    try:
+        parser.feed(b"")
+    except ValueError:
+        closed = True
+    assert closed
+    auto tree = xml.TreeBuilder(element_factory=xml_target_factory, insert_comments=True, insert_pis=True)
+    auto builder_parser = xml.XMLParser(target=tree)
+    builder_parser.feed(b"<!--outside--><r>A<!--kept-->B<?go now?>C<c/>D</r><?outside?>")
+    auto root = builder_parser.close()
+    assert len(root) == 3 and root.text == "A"
+    assert root.children[0].text == "kept" and root.children[0].tail == "B"
+    assert root.children[1].name == "go" and root.children[1].tail == "C"
+    assert root.children[2].get("factory").unwrap() == "yes" and root.children[2].tail == "D"
+    assert root.get("factory").unwrap() == "yes"
+    auto regular = xml.XMLParser()
+    regular.feed(b"<r>A<!--dropped-->B<?dropped?>C</r>")
+    assert regular.close().text == "ABC"
+    auto failed = xml.XMLParser(target=XmlGoldenTarget(calls=[], fail=True))
+    bool callback_error = False
+    try:
+        failed.feed(b"<root/>")
+    except KeyError:
+        callback_error = True
+    assert callback_error
+    bool failed_closed = False
+    try:
+        failed.close()
+    except ValueError:
+        failed_closed = True
+    assert failed_closed
+    auto missing = xml.XMLParser()
+    missing.feed(b"<a>")
+    bool truncated = False
+    try:
+        missing.close()
+    except xml.ParseError as error:
+        truncated = error.code == 3
+    assert truncated
+
 def main():
+    xml_parser_targets()
     xml_extended_pull_events()
     xml_inherited_prefix_mutation()
     xml_review_errors()

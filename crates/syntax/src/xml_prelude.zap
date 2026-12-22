@@ -392,6 +392,24 @@ def __xml_next(xml.Cursor c) -> int64:
         xml._lex_fail(c, "invalid XML", 2, -1)
     return kind
 
+interface XmlParserTarget:
+    def start(self, XmlElement element)
+    def data(self, str text)
+    def end(self, str name)
+    def comment(self, str text)
+    def pi(self, str target, str text)
+    def close(self) -> XmlElement
+
+def __xml_finish_text(XmlElement node, Optional[XmlElement] last_child, list[str] parts):
+    if len(parts) == 0:
+        return
+    auto text = xml._join(parts)
+    if last_child.is_none():
+        node.text = text
+    else:
+        last_child.unwrap().tail = text
+    parts.clear()
+
 struct XmlBuildFrame:
     XmlElement node
     dict[str, str] prefixes
@@ -404,14 +422,7 @@ struct XmlBuildFrame:
     list[XmlNamespaceBinding] namespaces = []
 
     def finish_text(self):
-        if len(self.text) == 0:
-            return
-        auto text = xml._join(self.text)
-        if self.last_child.is_none():
-            self.node.text = text
-        else:
-            self.last_child.unwrap().tail = text
-        self.text.clear()
+        __xml_finish_text(self.node, self.last_child, self.text)
 
     def bind(self, xml.Cursor cursor):
         bool copied = False
@@ -489,6 +500,7 @@ struct XmlBuildState:
     bool retain_tree = True
     Optional[list[str]] events = None
     Optional[list[(str, XmlElement)]] queue = None
+    Optional[XmlParserTarget] target = None
 
     def emit(self, str event, XmlElement node):
         if self.events.is_some() and event in self.events.unwrap():
@@ -517,17 +529,25 @@ struct XmlBuildState:
             self.emit(event, payload)
 
     def end(self, XmlBuildFrame frame):
+        if self.target.is_some():
+            self.target.unwrap().end(frame.node.name)
         self.emit("end", frame.node)
         self.emit_namespaces("end-ns", frame, True)
         self.frames.pop()
         # Keep an entire record available through its end event. Only completed
         # direct children of the document root are released.
-        if not self.retain_tree and len(self.frames) == 1:
+        if self.target.is_none() and not self.retain_tree and len(self.frames) == 1:
             self.frames[0].node.children.pop()
 
     def accept(self, xml.Cursor c, int64 kind):
         if kind == 11 or kind == 12:
             auto event = "comment" if kind == 11 else "pi"
+            if self.target.is_some():
+                auto target = self.target.unwrap()
+                if kind == 11:
+                    target.comment(xml._lex_value(c))
+                else:
+                    target.pi(xml._lex_name(c), xml._lex_value(c))
             if self.events.is_some() and event in self.events.unwrap():
                 auto node = __xml_raw_element("" if kind == 11 else xml._lex_name(c))
                 node._kind = event
@@ -574,6 +594,8 @@ struct XmlBuildState:
             frame.node.attrs.append(XmlAttr(name=name, value=xml._lex_value(c)))
         elif kind == 3 or kind == 4:
             frame.bind(c)
+            if self.target.is_some():
+                self.target.unwrap().start(__xml_copy_fields(frame.node))
             self.save_namespaces(frame)
             self.emit_namespaces("start-ns", frame, False)
             self.emit("start", frame.node)
@@ -584,8 +606,9 @@ struct XmlBuildState:
                 xml._lex_fail(c, "XML exceeds the maximum depth of 256 elements", 2, -1)
             frame.finish_text()
             auto child = __xml_raw_element(xml._lex_name(c))
-            frame.node.children.append(child)
-            frame.last_child = Optional.Some(child)
+            if self.target.is_none():
+                frame.node.children.append(child)
+                frame.last_child = Optional.Some(child)
             self.frames.append(
                 XmlBuildFrame(
                     child,
@@ -597,7 +620,11 @@ struct XmlBuildState:
                 ),
             )
         elif kind == 5 or kind == 7 or kind == 9:
-            frame.text.append(xml._lex_value(c))
+            auto text = xml._lex_value(c)
+            if self.target.is_some():
+                self.target.unwrap().data(text)
+            else:
+                frame.text.append(text)
         elif kind == 6:
             if xml._lex_name(c) != frame.node.name:
                 xml._lex_fail(c, "mismatched closing tag", 7, -1)
@@ -1395,15 +1422,92 @@ def __xml_write(
     with open(file, "wb") as stream:
         stream.write_bytes(data)
 
+struct XmlTreeFrame:
+    XmlElement node
+    list[str] parts = []
+    Optional[XmlElement] last_child = None
+
+    def add(self, XmlElement child):
+        self.finish()
+        self.node.children.append(child)
+        self.last_child = Optional.Some(child)
+
+    def finish(self):
+        __xml_finish_text(self.node, self.last_child, self.parts)
+
+struct XmlTreeBuilder:
+    list[XmlTreeFrame] _frames
+    Optional[fn(XmlElement) -> XmlElement] _element_factory
+    bool _insert_comments
+    bool _insert_pis
+    Optional[XmlElement] _root = None
+    bool _closed = False
+
+    def start(self, XmlElement element):
+        if self._closed or (len(self._frames) == 0 and self._root.is_some()):
+            raise ValueError("TreeBuilder requires exactly one document element")
+        auto node = element
+        if self._element_factory.is_some():
+            fn(XmlElement) -> XmlElement factory = self._element_factory.unwrap()
+            node = factory(element)
+        if len(self._frames) == 0:
+            self._root = Optional.Some(node)
+        else:
+            self._frames[-1].add(node)
+        self._frames.append(XmlTreeFrame(node=node))
+
+    def data(self, str text):
+        if self._closed or len(self._frames) == 0:
+            raise ValueError("TreeBuilder data requires an open element")
+        self._frames[-1].parts.append(text)
+
+    def end(self, str name):
+        if self._closed or len(self._frames) == 0:
+            raise ValueError("TreeBuilder end requires an open element")
+        # A factory may rename an element. The XML parser validates source
+        # closing names before delivering this callback.
+        self._frames[-1].finish()
+        self._frames.pop()
+
+    def comment(self, str text):
+        if self._insert_comments and len(self._frames) > 0:
+            self._frames[-1].add(__xml_comment(text))
+
+    def pi(self, str target, str text):
+        if self._insert_pis and len(self._frames) > 0:
+            self._frames[-1].add(__xml_pi(target, text))
+
+    def close(self) -> XmlElement:
+        if self._closed or len(self._frames) != 0 or self._root.is_none():
+            raise ValueError("TreeBuilder requires a complete document")
+        self._closed = True
+        return self._root.unwrap()
+
+def __xml_tree_builder(
+    Optional[fn(XmlElement) -> XmlElement] element_factory = None,
+    bool insert_comments = False,
+    bool insert_pis = False,
+) -> XmlTreeBuilder:
+    return XmlTreeBuilder(
+        _frames=[],
+        _element_factory=element_factory,
+        _insert_comments=insert_comments,
+        _insert_pis=insert_pis,
+    )
+
 struct XmlPullParser:
     xml.Cursor _cursor
     XmlBuildState _state
     bool _closed = False
     bool _failed = False
+    bool _pumping = False
 
     def _pump(self, bytes data, bool finished):
         if self._closed or self._failed:
             raise ValueError("XML pull parser is closed")
+        if self._pumping:
+            raise ValueError("XML parser cannot be fed from a callback")
+        self._pumping = True
         try:
             xml._stream_feed(self._cursor, data, 1 if finished else 0)
             auto kind = __xml_next(self._cursor)
@@ -1413,9 +1517,11 @@ struct XmlPullParser:
                     self._closed = True
                     return
                 kind = __xml_next(self._cursor)
-        except xml.ParseError as error:
+        except Exception as error:
             self._failed = True
             raise error
+        finally:
+            self._pumping = False
 
     def feed(self, bytes data):
         self._pump(data, False)
@@ -1446,6 +1552,27 @@ def __xml_pull_parser(
         queue=Optional.Some(queue),
     )
     return XmlPullParser(_cursor=xml._stream_new(), _state=state)
+
+struct XmlParser:
+    XmlPullParser _parser
+    XmlParserTarget _target
+
+    def feed(self, bytes data):
+        self._parser.feed(data)
+
+    def close(self) -> XmlElement:
+        self._parser._pump(b"", True)
+        return self._target.close()
+
+def __xml_parser(Optional[XmlParserTarget] target = None) -> XmlParser:
+    XmlParserTarget selected = __xml_tree_builder()
+    if target.is_some():
+        selected = target.unwrap()
+    auto state = XmlBuildState(frames=[], target=Optional.Some(selected))
+    return XmlParser(
+        _parser=XmlPullParser(_cursor=xml._stream_new(), _state=state),
+        _target=selected,
+    )
 
 struct XmlFileIterator:
     File _file
