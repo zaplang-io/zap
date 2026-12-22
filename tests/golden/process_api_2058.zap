@@ -240,6 +240,32 @@ def bytes_and_text():
     print(lim.stdout.readlines())  # [b'gh']
     lim.wait()
 
+    # The child waits for stdin after the CR. Any LF arrives through
+    # communicate, which must continue the same universal-newline translation.
+    for command in ["printf 'ready\\r'; read -r gate; printf '\\nrest'", "printf 'ready\\r'; read -r gate; printf 'rest'"]:
+        with process.Popen(["/bin/sh", "-c", command], stdin=process.PIPE, stdout=process.PIPE, text=True) as boundary:
+            assert boundary.stdout.readline() == "ready\n"
+            auto tail, err = boundary.communicate("go\n")
+            assert tail == "rest"
+            assert err == ""
+
+    with process.Popen(["/bin/sh", "-c", "printf 'ready\\r'; read -r gate; printf '\\nrest'"], stdin=process.PIPE, stdout=process.PIPE) as raw_boundary:
+        assert raw_boundary.stdout.read(6) == b"ready\r"
+        auto tail, err = raw_boundary.communicate(b"go\n")
+        assert tail == b"\nrest"
+        assert err == b""
+
+    with process.Popen(["/bin/sh", "-c", "printf 'ready\\r'; read -r gate; sleep 0.3; printf '\\nrest'"], stdin=process.PIPE, stdout=process.PIPE, text=True) as retry_boundary:
+        assert retry_boundary.stdout.readline() == "ready\n"
+        try:
+            retry_boundary.communicate("go\n", timeout=0.01)
+            assert False
+        except process.TimeoutExpired:
+            pass
+        auto tail, err = retry_boundary.communicate(timeout=10.0)
+        assert tail == "rest"
+        assert err == ""
+
 
 # --- #2050: communicate, wait(timeout), send_signal, with, args --------------
 

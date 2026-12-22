@@ -6042,6 +6042,24 @@ static size_t zap_popen_translate(ZapPopen *h, int i, char *p, size_t n) {
     return o;
 }
 
+/* communicate collects raw bytes for the prelude's universal-newline decoder.
+ * Only a LF still owed to a CR translated by the stream reader needs special
+ * handling here. Keep that state until the pump actually collects a byte. */
+static void zap_popen_comm_boundary(ZapPopen *h, const size_t before[3]) {
+    ZapProcSink *sinks[3] = {NULL, &h->cout, &h->cerr};
+    for (int i = 1; i < 3; i++) {
+        ZapProcSink *s = sinks[i];
+        if (h->skip_lf[i] && s->len > before[i]) {
+            char *first = s->buf + before[i];
+            if (*first == '\n') {
+                s->len--;
+                memmove(first, first + 1, s->len - before[i]);
+            }
+            h->skip_lf[i] = 0;
+        }
+    }
+}
+
 /* Read once from output stream `i` into its read-ahead buffer, parking until
  * data arrives. Returns the bytes appended (after text translation, which may
  * be 0 for a lone dropped '\n'), or -1 at end-of-file. Raises on a read error
@@ -6578,7 +6596,9 @@ int64_t zap_popen_communicate(int64_t h_, void *input, int64_t has_input, double
     ZapProcPump pump = {in_fd, out_fd, err_fd, &h->pidfd, h->cin_buf, h->cin_len, &h->cin_off,
                         &h->cout, &h->cerr, (pid_t)h->pid, &reaped, &status};
     int64_t deadline = has_timeout ? zap_proc_deadline(timeout_s) : 0;
+    size_t before[3] = {0, h->cout.len, h->cerr.len};
     int pr = zap_proc_pump(&pump, deadline, &io_err);
+    zap_popen_comm_boundary(h, before);
     if (reaped && !h->reaped) {
         zap_popen_set_reaped(h, status);
     }
