@@ -147,7 +147,9 @@ pub enum Keyword {
     While,
     For,
     In,
-    Range,
+    // `range` is not reserved either (#2525): it is the built-in `range(...)`
+    // function and the `range` type, both ordinary names resolved by sema, so
+    // a method, field, parameter or keyword argument can be named `range`.
     // NOTE: the soft (contextual) keywords are absent from this table — lexed as
     // `Ident` (like `m`/`s`/`default`) and recognized by the parser only in
     // their slot. Tier 1 (#1405/#1411, epic #1413): `match`/`case` (the
@@ -250,7 +252,6 @@ impl Keyword {
             "while" => While,
             "for" => For,
             "in" => In,
-            "range" => Range,
             // soft keywords lexed as idents: `do`/`when` (#1412), `match`/`case`
             // (#1411).
             "comptime" => Comptime,
@@ -359,7 +360,6 @@ impl Keyword {
                 | Set
                 | Heap
                 | Array
-                | Range
                 | Channel
         )
     }
@@ -376,7 +376,6 @@ impl Keyword {
             While => "while",
             For => "for",
             In => "in",
-            Range => "range",
             Comptime => "comptime",
             Break => "break",
             Continue => "continue",
