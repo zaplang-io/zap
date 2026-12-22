@@ -9775,24 +9775,11 @@ impl Parser {
         name
     }
 
-    /// A (possibly dotted) decorator name. Identical to [`Self::dotted_name`]
-    /// except the leading segment may be the `range` keyword: the built-in
-    /// `@range(...)` field decorator (D-0036) collides with the `range` keyword,
-    /// so it would otherwise fail to parse. Only this one keyword is accepted as
-    /// a decorator name; every other keyword stays reserved.
+    /// A (possibly dotted) decorator name. The built-in `@range(...)` field
+    /// decorator (D-0036) needs no special case: `range` is an ordinary
+    /// identifier (#2525).
     fn decorator_name(&mut self) -> String {
-        let mut name = if self.is_kw(Keyword::Range) {
-            self.bump();
-            "range".to_string()
-        } else {
-            self.ident("name")
-        };
-        while self.is(&TokenKind::Dot) {
-            self.bump();
-            name.push('.');
-            name.push_str(&self.ident("name"));
-        }
-        name
+        self.dotted_name()
     }
 
     fn parse_generics(&mut self) -> Vec<TypeParam> {
@@ -12922,11 +12909,9 @@ impl Parser {
             }
             // Type/builtin keywords usable in value position (constructors,
             // conversions, built-in functions): list/dict/array/int64(...)/
-            // range/channel/... (`close` is no longer reserved, #2525: it lexes
-            // as an ordinary identifier naming the built-in function.)
-            TokenKind::Keyword(k)
-                if k.is_type() || k == Keyword::Range || k == Keyword::Channel =>
-            {
+            // channel/... (`close` and `range` are no longer reserved, #2525:
+            // they lex as ordinary identifiers naming the built-ins.)
+            TokenKind::Keyword(k) if k.is_type() || k == Keyword::Channel => {
                 self.bump();
                 Expr::Name(k.as_str().to_string(), span)
             }
