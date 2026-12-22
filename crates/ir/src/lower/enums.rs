@@ -100,6 +100,11 @@ impl<'a> FnLower<'a> {
                 // generic `ZAP6001` on a typeless `self.expr(None)`.
                 let val =
                     self.expr_coerced(&args[0].value, payload, zapc_diag::ErrorCode::ZAP4001)?;
+                // The niche value IS the payload pointer, so it is stored exactly
+                // like a tagged payload field: an interface pair or inline value
+                // aggregate in a stack slot gets a heap copy, or the `Optional`
+                // dangles once this frame returns (#2552).
+                let val = self.copy_field_value(val, payload, &args[0].value);
                 return Ok((val, Ty::Struct(sid)));
             }
         }
