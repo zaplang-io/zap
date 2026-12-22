@@ -128,11 +128,27 @@ adding a third corpus shard is a one-line matrix change.
   `$ZAP_CORPUS_TESTS`. It runs without LLVM, so it fails on the PR's `host`
   gate.
 
+## Hidden test-order dependence the split exposed
+
+The first queue run of this change failed `perf.rs::perf_bench_suite` on both
+gc-immix `unit` legs (`array_matmul_floor` at 775k macs/s, floor 1M). Its timed
+window includes `zapc run`, so a cold compiled-runtime-object cache entry
+(`$ZAP_RT_CACHE`, D-0157; keyed per backend gate, so the array program needs its
+own entry) adds a multi-second `-O2` runtime compile. On the old single leg,
+`golden.rs` (which sorts before `perf.rs`) always warmed every variant first. Now
+the bench compiles each program once, untimed, before it starts timing, so it no
+longer depends on another test binary having run. The same run also hit the
+known, pre-existing boehm hang of `gc_collect_preempt_stress` (#2510) on
+aarch64. That one is unrelated to sharding: the fixture runs in the same
+conservative lane at the same width as before.
+
 ## Expected effect
 
 - Queue wall time: `changes` (~0.3 min) → `unit` (≈ 22 min on x86, ≈ 21 min on
   arm64, counting container + cache + build) → `CI gate`, so **≈ 24 min**, down
-  from 54–61. The critical path is now the non-corpus `unit` part.
+  from 54–61. The first real queue run (51054122540) took 21 min from `changes`
+  to `CI gate`: x86 `unit` 16.5 min, arm64 `unit` 20 min, corpus parts 4–14.5
+  min. The critical path is now the non-corpus `unit` part.
 - Runner minutes per queue run are about the same (≈ +10): three parts per
   collector each pay container/cache/build overhead (~2–3 min), while ~25
   runner-min of in-queue `host` + pre-flight disappear.
