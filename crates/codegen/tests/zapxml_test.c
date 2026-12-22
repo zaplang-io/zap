@@ -135,11 +135,15 @@ static void check_stream_bom(void) {
 
 /* Split at every byte boundary, including the BOM, declaration, CRLF,
  * surrogate pair and lexical delimiters. Also exercise one-byte feeds. */
+/* The caller-selected codec for check_stream_encoding (0 detects). */
+static int64_t forced_mode;
+
 static void check_stream_encoding(const char *doc, size_t len, const char *value,
                                   int64_t error_code) {
     ZapStr *chunk = zap_str_alloc((int64_t)len);
     for (size_t split = 0; split <= len; split++) {
         ZapXmlLex *cursor = zap_xml_stream_new();
+        if (forced_mode) zap_xml_stream_encoding(cursor, forced_mode);
         size_t pos = 0;
         int64_t token = ZAP_XTOK_NEED;
         int saw_value = 0;
@@ -288,6 +292,62 @@ static void check_encoding_aliases_and_errors(void) {
     }
 }
 
+/* A caller-selected codec ignores the declared encoding and strips only its
+ * own byte order mark, at every split point and with one-byte feeds. */
+static void check_forced_encodings(void) {
+    const char latin[] = "<?xml version='1.0' encoding='utf-8'?><r>\xe9</r>";
+    const char text[] = "<?xml version='1.0' encoding='utf-16'?><r>\xc3\xa9</r>";
+    const char unknown[] = "<?xml version='1.0' encoding='cp1252'?><r>\xe9</r>";
+    const char utf8_bom[] = "\xef\xbb\xbf<?xml version='1.0' encoding='latin1'?><r>\xc3\xa9</r>";
+    const char ascii[] = "<?xml version='1.0' encoding='latin1'?><r>\xe9</r>";
+    forced_mode = ZAP_XML_FORCE_LATIN1;
+    check_stream_encoding(latin, sizeof latin - 1, "\xc3\xa9", 0);
+    check_stream_encoding(unknown, sizeof unknown - 1, "\xc3\xa9", 0);
+    /* A Latin-1 override keeps UTF-8 BOM bytes as text: the builder then
+     * rejects content before the root, as CPython does. */
+    ZapXmlLex *bom = zap_xml_stream_new();
+    zap_xml_stream_encoding(bom, ZAP_XML_FORCE_LATIN1);
+    zap_xml_stream_feed(bom, zap_str_new("\xef\xbb\xbf<r/>", 7), 1);
+    assert(zap_xml_lex_next(bom) == ZAP_XTOK_TEXT);
+    assert(((ZapStr *)zap_xml_lex_value(bom))->len == 6);
+    reset_allocations();
+    forced_mode = ZAP_XML_FORCE_TEXT;
+    check_stream_encoding(text, sizeof text - 1, "\xc3\xa9", 0);
+    check_stream_encoding(latin, sizeof latin - 1, NULL, ZAP_XML_INVALID_TOKEN);
+    forced_mode = ZAP_XML_FORCE_UTF8;
+    check_stream_encoding(utf8_bom, sizeof utf8_bom - 1, "\xc3\xa9", 0);
+    forced_mode = ZAP_XML_FORCE_ASCII;
+    check_stream_encoding(ascii, sizeof ascii - 1, NULL, ZAP_XML_INVALID_TOKEN);
+    char wide[256];
+    const char *decl = "<?xml version='1.0' encoding='latin1'?><r>@</r>";
+    for (int be = 0; be <= 1; be++) {
+        for (int bom = 0; bom <= 1; bom++) {
+            size_t len = encode_utf16(wide, decl, be, bom);
+            forced_mode = ZAP_XML_FORCE_UTF16;
+            check_stream_encoding(wide, len, "\xf0\x9f\x8c\x8d", 0);
+            forced_mode = be ? ZAP_XML_FORCE_UTF16BE : ZAP_XML_FORCE_UTF16LE;
+            check_stream_encoding(wide, len, "\xf0\x9f\x8c\x8d", 0);
+            if (bom) {
+                /* The opposite byte order reads the BOM as U+FFFE. */
+                forced_mode = be ? ZAP_XML_FORCE_UTF16LE : ZAP_XML_FORCE_UTF16BE;
+                check_stream_encoding(wide, len, NULL, ZAP_XML_INVALID_TOKEN);
+            }
+        }
+    }
+    forced_mode = 0;
+
+    /* Selection is fixed once input arrives, and invalid modes are ignored. */
+    ZapXmlLex *cursor = zap_xml_stream_new();
+    zap_xml_stream_feed(cursor, zap_str_new("<", 1), 0);
+    zap_xml_stream_encoding(cursor, ZAP_XML_FORCE_LATIN1);
+    assert(cursor->forced == 0);
+    cursor = zap_xml_stream_new();
+    zap_xml_stream_encoding(cursor, 0);
+    zap_xml_stream_encoding(cursor, ZAP_XML_FORCE_ASCII + 1);
+    assert(cursor->forced == 0 && cursor->inspecting_decl);
+    reset_allocations();
+}
+
 static void check_encoded_values(void) {
     const char latin[] =
         "<?xml version='1.0' encoding='ISO-8859-1'?><a key='\xe9\r\n&#13;\t'>&#x0000000000041;</a>";
@@ -402,6 +462,7 @@ int main(void) {
     check_stream_bom();
     check_stream_encodings();
     check_encoding_aliases_and_errors();
+    check_forced_encodings();
     check_misc_tokens();
     return 0;
 }

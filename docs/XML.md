@@ -144,7 +144,16 @@ The positional arguments to `tree.write` are `file`, `encoding`,
 `xml_declaration`, `default_namespace`, and `method`, in that order.
 `short_empty_elements` and the alternative destination `stream` are
 keyword-only. Borrowed binary streams, such as `File` and `io.BytesIO`,
-remain open and are read or written at their current position.
+remain open and are read or written at their current position. Writing to a
+read-only `File` raises `io.UnsupportedOperation`, which Zap places under
+`ValueError`.
+
+`tree.iter(tag="*")`, `find`, `findall`, `findtext`, and `iterfind` delegate
+to the root with the same `namespaces=` maps, optional results, and lazy
+iterators as the `XmlElement` methods. A path that starts with `/` is resolved
+from the root, so `tree.find("/a")` finds the root's `a` child, as in CPython
+(without CPython's `FutureWarning`). On an empty tree these methods raise
+`ValueError`. A failed parse keeps searching the previous root.
 
 ## Canonicalize an XML document
 
@@ -215,13 +224,38 @@ unfinished token, and the largest direct-child subtree.
 
 ## Push events to a target
 
-`xml.XMLParser()` accepts byte chunks and returns the root from `close()`.
+`xml.XMLParser(target=None, *, encoding=None, namespace_target=None)`
+accepts byte chunks through `feed(data)` or decoded text through
+`feed_text(text)`, and returns the target's result from `close()`. The
+default target is a `TreeBuilder`, so `close()` returns the root.
+
+- **Byte input** detects its encoding from the byte order mark and the XML
+  declaration, as whole-document parsing does.
+- **`encoding=`** overrides the declaration for byte input. It accepts the
+  names in the encoding table above plus `utf_8`, `utf-16-le`, `utf-16-be`,
+  and the underscore spellings. A codec strips only its own byte order mark,
+  and `utf-16` picks the byte order from a BOM, or from `<` in either byte
+  position, defaulting to little-endian. An unknown name raises `LookupError`
+  when the parser is created.
+- **`feed_text`** parses decoded text, which ignores the encoding named by
+  any XML declaration, as CPython does for `str` input. `XMLPullParser` also
+  has `feed_text`.
+
+A parser reads either bytes or text. Feeding the other kind raises
+`ValueError` without failing the parser, and `feed_text` on a parser created
+with `encoding=` also raises `ValueError`.
+
 Pass `target=xml.TreeBuilder(insert_comments=True, insert_pis=True)` to keep
 comments and processing instructions inside the root. Text before a retained
 node stays with its parent or previous sibling. Text after the node becomes
 its tail. An optional `element_factory` receives a fresh validated
 `XmlElement` for each start tag and returns the element to put in the tree.
-`insert_comments` and `insert_pis` are keyword-only. When driving
+`comment_factory(text)` and `pi_factory(target, text)` build each retained
+comment or processing-instruction node. They run only for nodes that will be
+inserted, that is, inside the root with the matching `insert_*` flag. An
+exception from a factory propagates and fails the parser. A factory result
+that is a namespace event payload raises `ValueError`. The factory and
+`insert_*` arguments after `element_factory` are keyword-only. When driving
 `TreeBuilder` directly, pair each `start` with an `end`, call `data` within
 an open element, and call `close` once the single root is complete.
 
@@ -238,6 +272,15 @@ close calls with `ValueError`. Calling `feed` or `close` from inside a
 target callback also raises `ValueError`. If it propagates out of the
 callback, the parser enters its failed state.
 
+To receive namespace declarations, pass an object implementing the
+`XmlNamespaceTarget` interface as `namespace_target=`. It is separate from
+`target`, so existing targets need no new methods. Pass the same object to
+both if it implements both interfaces. `start_ns(prefix, uri)` runs for each
+declaration, in source order, before the element's `start`. `end_ns(prefix)`
+runs after the element's `end`, in reverse declaration order, matching the
+`start-ns` and `end-ns` pull events and CPython's target callbacks. An empty
+prefix is a default namespace, and an empty URI undeclares it.
+
 ## Python differences
 
 Zap uses optional return values for missing elements or attributes. It keeps
@@ -250,20 +293,21 @@ uses compact `<tag/>` where ElementTree emits `<tag />`.
 An `attrib` dict does not set attribute order, because Zap dicts are unordered.
 `parse` takes content and `parse_file` takes a path.
 
-- `ElementTree.getroot()` returns an optional root. Call `iter`, `find`,
-  `findall`, `findtext`, and `iterfind` on that root. Document-level
-  delegation is tracked in [#2549](https://github.com/zaplang-io/zap/issues/2549).
+- `ElementTree.getroot()` returns an optional root. The search delegates
+  raise `ValueError` on an empty tree, where CPython raises `AttributeError`.
   The document methods use a path or an explicit borrowed `stream=` argument.
-- `XMLParser.feed` takes bytes. The parser uses the byte signature and
-  declaration to determine encoding. Whole-document `fromstring` also accepts
-  decoded text. `XMLParser` has no `encoding=` override.
+- `XMLParser.feed` takes bytes and `feed_text` takes decoded text, where
+  CPython's `feed` accepts either. A parser does not mix the two. An unknown
+  `encoding=` raises `LookupError` when the parser is created rather than at
+  the first feed. Zap also accepts `utf-16-le` and `utf-16-be` overrides,
+  which CPython rejects.
 - A typed parser target receives an element snapshot at start and returns an
-  `XmlElement` at close. Pull events expose namespace declarations and
-  withdrawals, including their binding in `end-ns`. Custom targets lack
-  `start_ns` and `end_ns` callbacks. `TreeBuilder` uses built-in comment and
-  PI factories. Text feeds, encoding overrides, namespace callbacks, and
-  custom comment and PI factories are tracked in
-  [#2548](https://github.com/zaplang-io/zap/issues/2548).
+  `XmlElement` at close. Namespace callbacks come from a separate
+  `namespace_target=` object, because Zap targets are typed interfaces rather
+  than objects probed for optional methods. Pull events expose namespace
+  declarations and withdrawals, including their binding in `end-ns`.
+  `TreeBuilder` calls `comment_factory` and `pi_factory` only for retained
+  nodes. CPython also calls them for comments and PIs it then drops.
 - `XMLPullParser.close()` returns the root. `canonicalize` always returns
   text, and its optional `out` must implement `TextWriter`.
 - Canonicalization preserves the original prefix by default and preserves

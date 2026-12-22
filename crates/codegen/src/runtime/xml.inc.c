@@ -66,6 +66,7 @@ typedef struct {
     int source_has_bom;
     ZapXmlEncoding encoding;
     int stream_started, stream_bom, inspecting_decl;
+    int forced; /* ZAP_XML_FORCE_* chosen by the caller, or 0 to detect */
     int prefix_len;
     char prefix[3];
     int pending_len, pending_need;
@@ -687,13 +688,56 @@ static void zap_xml_stream_byte(ZapXmlLex *lx, unsigned char ch) {
     lx->previous_cr = cp == '\r';
 }
 
+/* Caller-selected stream codecs. The values are shared with the prelude's
+ * `__xml_stream_mode`. Decoded text arrives as UTF-8 and has no BOM. */
+enum {
+    ZAP_XML_FORCE_TEXT = 1, ZAP_XML_FORCE_UTF8 = 2, ZAP_XML_FORCE_UTF16 = 3,
+    ZAP_XML_FORCE_UTF16LE = 4, ZAP_XML_FORCE_UTF16BE = 5,
+    ZAP_XML_FORCE_LATIN1 = 6, ZAP_XML_FORCE_ASCII = 7
+};
+
+/* Select the stream codec before the first feed. A caller-selected codec
+ * ignores the encoding named by an XML declaration and strips only a byte
+ * order mark that belongs to that codec. */
+void zap_xml_stream_encoding(void *h, int64_t mode) {
+    ZapXmlLex *lx = h;
+    if (lx->stream_started || lx->prefix_len || mode < ZAP_XML_FORCE_TEXT ||
+        mode > ZAP_XML_FORCE_ASCII) return;
+    lx->forced = (int)mode;
+    lx->inspecting_decl = 0;
+}
+
+static int zap_xml_forced_start(ZapXmlLex *lx, unsigned char a, unsigned char b) {
+    int two = lx->prefix_len >= 2;
+    switch (lx->forced) {
+        case ZAP_XML_FORCE_UTF8:
+            return lx->prefix_len == 3 && a == 0xef && b == 0xbb &&
+                   (unsigned char)lx->prefix[2] == 0xbf ? 3 : 0;
+        case ZAP_XML_FORCE_UTF16:
+            lx->encoding = two && ((a == 0xfe && b == 0xff) || (a == 0 && b != 0)) ?
+                ZAP_XML_UTF16BE : ZAP_XML_UTF16LE;
+            return two && ((a == 0xff && b == 0xfe) || (a == 0xfe && b == 0xff)) ? 2 : 0;
+        case ZAP_XML_FORCE_UTF16LE:
+            lx->encoding = ZAP_XML_UTF16LE;
+            return two && a == 0xff && b == 0xfe ? 2 : 0;
+        case ZAP_XML_FORCE_UTF16BE:
+            lx->encoding = ZAP_XML_UTF16BE;
+            return two && a == 0xfe && b == 0xff ? 2 : 0;
+        case ZAP_XML_FORCE_LATIN1: lx->encoding = ZAP_XML_LATIN1; return 0;
+        case ZAP_XML_FORCE_ASCII: lx->encoding = ZAP_XML_ASCII; return 0;
+        default: return 0;
+    }
+}
+
 static void zap_xml_stream_start(ZapXmlLex *lx, int finished) {
     unsigned char a = (unsigned char)lx->prefix[0];
     unsigned char b = (unsigned char)lx->prefix[1];
     int skip = 0;
     if (!finished && (lx->prefix_len < 2 ||
                       (a == 0xef && b == 0xbb && lx->prefix_len < 3))) return;
-    if (lx->prefix_len >= 2) {
+    if (lx->forced) {
+        skip = zap_xml_forced_start(lx, a, b);
+    } else if (lx->prefix_len >= 2) {
         if ((a == 0xff && b == 0xfe) || (a == '<' && b == 0)) {
             lx->encoding = ZAP_XML_UTF16LE;
             skip = a == 0xff ? 2 : 0;

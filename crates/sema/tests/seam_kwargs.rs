@@ -8709,6 +8709,67 @@ fn xml_parser_targets_bind_keywords_and_check_types() {
     assert_code(&prog("    xml.TreeBuilder(None, True)"), "ZAP4029");
 }
 
+/// #2548: explicit encodings, namespace hooks and comment/PI factories bind by
+/// keyword only and check their types.
+#[test]
+fn xml_parser_extensions_bind_keyword_only_and_check_types() {
+    let hooks = r#"struct Hooks:
+    list[str] seen
+
+    def start_ns(self, str prefix, str uri):
+        self.seen.append(prefix)
+
+    def end_ns(self, str prefix):
+        self.seen.append(prefix)
+
+def note(str text) -> XmlElement:
+    return xml.Comment(text)
+
+def instruction(str target, str text) -> XmlElement:
+    return xml.PI(target, text)
+
+"#;
+    let with_hooks = |body: &str| format!("{hooks}{}", prog(body));
+    assert_ok(&with_hooks(
+        r#"    auto parser = xml.XMLParser(namespace_target=Hooks(seen=[]), encoding="latin-1")
+    parser.feed(data=b"<r/>")
+    auto text = xml.XMLParser(target=xml.TreeBuilder(pi_factory=instruction, comment_factory=note, insert_comments=True))
+    text.feed_text(text="<r/>")
+    xml.XMLPullParser().feed_text("<r/>")"#,
+    ));
+    assert_code(&prog("    xml.XMLParser(None, \"utf-8\")"), "ZAP4029");
+    assert_code(&prog("    xml.XMLParser(encoding=8)"), "ZAP4022");
+    assert_code(&prog("    xml.XMLParser(namespace_target=42)"), "ZAP4022");
+    assert_code(&prog("    xml.XMLParser(namespaces=None)"), "ZAP4023");
+    assert_code(&with_hooks("    xml.TreeBuilder(None, note)"), "ZAP4029");
+    // A mismatched factory signature is rejected at lowering; sema does not
+    // check `Optional[fn]` payloads yet (#2554).
+    assert_code(&prog("    xml.XMLParser().feed_text(b\"<r/>\")"), "ZAP4021");
+    assert_code(&prog("    xml.XMLParser().feed(\"<r/>\")"), "ZAP4021");
+}
+
+/// #2549: ElementTree search delegates take the Element keyword names.
+#[test]
+fn xml_element_tree_search_delegates_bind_keywords() {
+    assert_ok(&prog(
+        r#"    auto tree = xml.ElementTree(element=xml.Element("r"))
+    dict[str, str] ns = {"p": "urn:p"}
+    Optional[XmlElement] one = tree.find(path="p:a", namespaces=ns)
+    list[XmlElement] many = tree.findall(namespaces=ns, path="a")
+    Optional[str] text = tree.findtext("a", default="none", namespaces=ns)
+    for hit in tree.iterfind(path="a"):
+        print(hit.name)
+    for node in tree.iter(tag="a"):
+        print(node.name)"#,
+    ));
+    assert_code(&prog("    xml.ElementTree().find(42)"), "ZAP4021");
+    assert_code(
+        &prog("    xml.ElementTree().findtext(\"a\", default=1)"),
+        "ZAP4022",
+    );
+    assert_code(&prog("    xml.ElementTree().iter(name=\"a\")"), "ZAP4023");
+}
+
 #[test]
 fn xml_element_tree_binds_keywords_and_checks_sources() {
     assert_ok(&prog(

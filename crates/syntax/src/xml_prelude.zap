@@ -409,6 +409,13 @@ interface XmlParserTarget:
     def pi(self, str target, str text)
     def close(self) -> XmlElement
 
+# Optional namespace hooks, supplied as `XMLParser(namespace_target=...)`.
+# start_ns precedes the element's start; end_ns follows its end in reverse
+# declaration order, as the pull events do.
+interface XmlNamespaceTarget:
+    def start_ns(self, str prefix, str uri)
+    def end_ns(self, str prefix)
+
 def __xml_finish_text(XmlElement node, Optional[XmlElement] last_child, list[str] parts):
     if len(parts) == 0:
         return
@@ -510,17 +517,19 @@ struct XmlBuildState:
     Optional[list[str]] events = None
     Optional[list[(str, XmlElement)]] queue = None
     Optional[XmlParserTarget] target = None
+    Optional[XmlNamespaceTarget] namespace_target = None
 
     def emit(self, str event, XmlElement node):
         if self.events.is_some() and event in self.events.unwrap():
             self.queue.unwrap().append((event, node))
 
     def save_namespaces(self, XmlBuildFrame frame):
-        if self.events.is_none():
-            return
-        auto events = self.events.unwrap()
-        if "start-ns" not in events and "end-ns" not in events:
-            return
+        if self.namespace_target.is_none():
+            if self.events.is_none():
+                return
+            auto events = self.events.unwrap()
+            if "start-ns" not in events and "end-ns" not in events:
+                return
         for attr in frame.node.attrs:
             if attr.namespace == "http://www.w3.org/2000/xmlns/":
                 auto prefix = "" if attr.name == "xmlns" else attr.name[6:]
@@ -540,6 +549,11 @@ struct XmlBuildState:
     def end(self, XmlBuildFrame frame):
         if self.target.is_some():
             self.target.unwrap().end(frame.node.name)
+        if self.namespace_target.is_some():
+            auto hooks = self.namespace_target.unwrap()
+            auto definitions = frame.namespaces
+            for i in range(len(definitions)):
+                hooks.end_ns(definitions[len(definitions) - i - 1].prefix)
         self.emit("end", frame.node)
         self.emit_namespaces("end-ns", frame, True)
         self.frames.pop()
@@ -603,9 +617,13 @@ struct XmlBuildState:
             frame.node.attrs.append(XmlAttr(name=name, value=xml._lex_value(c)))
         elif kind == 3 or kind == 4:
             frame.bind(c)
+            self.save_namespaces(frame)
+            if self.namespace_target.is_some():
+                auto hooks = self.namespace_target.unwrap()
+                for binding in frame.namespaces:
+                    hooks.start_ns(binding.prefix, binding.uri)
             if self.target.is_some():
                 self.target.unwrap().start(__xml_copy_fields(frame.node))
-            self.save_namespaces(frame)
             self.emit_namespaces("start-ns", frame, False)
             self.emit("start", frame.node)
             if kind == 4:
@@ -1453,6 +1471,48 @@ struct XmlElementTree:
     def getroot(self) -> Optional[XmlElement]:
         return self._root
 
+    def _search_root(self) -> XmlElement:
+        if self._root.is_none():
+            raise ValueError("ElementTree has no root element")
+        return self._root.unwrap()
+
+    # ElementTree resolves a document-absolute path from the root, as
+    # CPython does (without its FutureWarning).
+    def _document_path(self, str path) -> str:
+        return "." + path if path.startswith("/") else path
+
+    def iter(self, str tag = "*") -> XmlElementIterator:
+        return self._search_root().iter(tag)
+
+    def find(
+        self,
+        str path,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> Optional[XmlElement]:
+        return self._search_root().find(self._document_path(path), namespaces)
+
+    def findall(
+        self,
+        str path,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> list[XmlElement]:
+        return self._search_root().findall(self._document_path(path), namespaces)
+
+    def findtext(
+        self,
+        str path,
+        Optional[str] default = None,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> Optional[str]:
+        return self._search_root().findtext(self._document_path(path), default, namespaces)
+
+    def iterfind(
+        self,
+        str path,
+        Optional[dict[str, str]] namespaces = None,
+    ) -> XmlPathIterator:
+        return self._search_root().iterfind(self._document_path(path), namespaces)
+
     def parse(
         self,
         Optional[str] source = None,
@@ -1505,7 +1565,7 @@ struct XmlTreeFrame:
 
     def add(self, XmlElement child):
         self.finish()
-        self.node.children.append(child)
+        self.node.append(child)
         self.last_child = Optional.Some(child)
 
     def finish(self):
@@ -1516,6 +1576,8 @@ struct XmlTreeBuilder:
     Optional[fn(XmlElement) -> XmlElement] _element_factory
     bool _insert_comments
     bool _insert_pis
+    Optional[fn(str) -> XmlElement] _comment_factory = None
+    Optional[fn(str, str) -> XmlElement] _pi_factory = None
     Optional[XmlElement] _root = None
     bool _closed = False
 
@@ -1526,6 +1588,7 @@ struct XmlTreeBuilder:
         if self._element_factory.is_some():
             fn(XmlElement) -> XmlElement factory = self._element_factory.unwrap()
             node = factory(element)
+        node._check_markup()
         if len(self._frames) == 0:
             self._root = Optional.Some(node)
         else:
@@ -1545,13 +1608,25 @@ struct XmlTreeBuilder:
         self._frames[-1].finish()
         self._frames.pop()
 
+    # Comments and PIs outside the root are never retained, so their factories
+    # run only for nodes that will be inserted.
     def comment(self, str text):
-        if self._insert_comments and len(self._frames) > 0:
-            self._frames[-1].add(__xml_comment(text))
+        if self._closed or not self._insert_comments or len(self._frames) == 0:
+            return
+        auto node = __xml_comment(text)
+        if self._comment_factory.is_some():
+            fn(str) -> XmlElement factory = self._comment_factory.unwrap()
+            node = factory(text)
+        self._frames[-1].add(node)
 
     def pi(self, str target, str text):
-        if self._insert_pis and len(self._frames) > 0:
-            self._frames[-1].add(__xml_pi(target, text))
+        if self._closed or not self._insert_pis or len(self._frames) == 0:
+            return
+        auto node = __xml_pi(target, text)
+        if self._pi_factory.is_some():
+            fn(str, str) -> XmlElement factory = self._pi_factory.unwrap()
+            node = factory(target, text)
+        self._frames[-1].add(node)
 
     def close(self) -> XmlElement:
         if self._closed or len(self._frames) != 0 or self._root.is_none():
@@ -1562,6 +1637,8 @@ struct XmlTreeBuilder:
 def __xml_tree_builder(
     Optional[fn(XmlElement) -> XmlElement] element_factory = None,
     *,
+    Optional[fn(str) -> XmlElement] comment_factory = None,
+    Optional[fn(str, str) -> XmlElement] pi_factory = None,
     bool insert_comments = False,
     bool insert_pis = False,
 ) -> XmlTreeBuilder:
@@ -1570,6 +1647,8 @@ def __xml_tree_builder(
         _element_factory=element_factory,
         _insert_comments=insert_comments,
         _insert_pis=insert_pis,
+        _comment_factory=comment_factory,
+        _pi_factory=pi_factory,
     )
 
 struct XmlPullParser:
@@ -1578,6 +1657,21 @@ struct XmlPullParser:
     bool _closed = False
     bool _failed = False
     bool _pumping = False
+    # "" until the first feed, then "bytes" or "text". The two never mix.
+    str _input = ""
+    bool _explicit_encoding = False
+
+    def _accept_input(self, str kind):
+        if self._closed or self._failed:
+            raise ValueError("XML pull parser is closed")
+        if self._input == "":
+            if kind == "text":
+                if self._explicit_encoding:
+                    raise ValueError("decoded XML text cannot use an explicit encoding")
+                xml._stream_encoding(self._cursor, 1)
+            self._input = kind
+        elif self._input != kind:
+            raise ValueError("XML parser input cannot mix bytes and text")
 
     def _pump(self, bytes data, bool finished):
         if self._closed or self._failed:
@@ -1601,7 +1695,13 @@ struct XmlPullParser:
             self._pumping = False
 
     def feed(self, bytes data):
+        self._accept_input("bytes")
         self._pump(data, False)
+
+    # Decoded text is parsed as UTF-8 whatever its XML declaration names.
+    def feed_text(self, str text):
+        self._accept_input("text")
+        self._pump(bytes(text), False)
 
     def read_events(self) -> list[(str, XmlElement)]:
         auto pending = self._state.queue.unwrap()
@@ -1637,17 +1737,53 @@ struct XmlParser:
     def feed(self, bytes data):
         self._parser.feed(data)
 
+    def feed_text(self, str text):
+        self._parser.feed_text(text)
+
     def close(self) -> XmlElement:
         self._parser._pump(b"", True)
         return self._target.close()
 
-def __xml_parser(Optional[XmlParserTarget] target = None) -> XmlParser:
+# Codec modes shared with xml.inc.c (ZAP_XML_FORCE_*). Mode 1 is decoded text.
+def __xml_stream_mode(str encoding) -> int64:
+    auto name = encoding.lower()
+    if name in {"utf-8", "utf8", "utf_8"}:
+        return 2
+    if name in {"utf-16", "utf16", "utf_16"}:
+        return 3
+    if name in {"utf-16le", "utf-16-le", "utf_16_le"}:
+        return 4
+    if name in {"utf-16be", "utf-16-be", "utf_16_be"}:
+        return 5
+    if name in {"latin1", "latin-1", "iso-8859-1", "iso8859-1", "iso_8859_1", "l1"}:
+        return 6
+    if name in {"ascii", "us-ascii", "us_ascii", "646"}:
+        return 7
+    raise LookupError("unknown XML encoding: " + encoding)
+
+def __xml_parser(
+    Optional[XmlParserTarget] target = None,
+    *,
+    Optional[str] encoding = None,
+    Optional[XmlNamespaceTarget] namespace_target = None,
+) -> XmlParser:
     XmlParserTarget selected = __xml_tree_builder()
     if target.is_some():
         selected = target.unwrap()
-    auto state = XmlBuildState(frames=[], target=Optional.Some(selected))
+    auto cursor = xml._stream_new()
+    if encoding.is_some():
+        xml._stream_encoding(cursor, __xml_stream_mode(encoding.unwrap()))
+    auto state = XmlBuildState(
+        frames=[],
+        target=Optional.Some(selected),
+        namespace_target=namespace_target,
+    )
     return XmlParser(
-        _parser=XmlPullParser(_cursor=xml._stream_new(), _state=state),
+        _parser=XmlPullParser(
+            _cursor=cursor,
+            _state=state,
+            _explicit_encoding=encoding.is_some(),
+        ),
         _target=selected,
     )
 

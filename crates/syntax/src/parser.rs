@@ -9060,6 +9060,7 @@ fn references_prelude(module: &Module) -> (bool, bool, bool, bool) {
         "\"XmlAttr\"",
         "\"XmlNamespaceBinding\"",
         "\"XmlParserTarget\"",
+        "\"XmlNamespaceTarget\"",
         "\"XmlElementTree\"",
         "\"XmlParser\"",
         "\"XmlTreeBuilder\"",

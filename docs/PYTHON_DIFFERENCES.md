@@ -1980,12 +1980,15 @@ their end events still carry complete records.
 Zap's wording and exact locations can differ from Expat. A literal
 `encoding="unicode"` selects text for `tostring` and `tostringlist`.
 
-`ElementTree` exposes search and traversal through its optional root. Parse
-and write use `stream=` for borrowed binary objects. `XMLParser.feed` takes
-bytes, with encoding inferred from the input. A typed target receives an
-element snapshot at start and returns an element at close. Namespace callbacks
-and custom comment and PI factories are tracked parity work. Pull namespace
-end events carry the binding.
+`ElementTree` search and traversal delegate to its optional root and raise
+`ValueError` on an empty tree. Parse and write use `stream=` for borrowed
+binary objects. `XMLParser.feed` takes bytes and `feed_text` takes decoded
+text, and one parser never mixes them. `encoding=` overrides the declared
+codec, and an unknown name raises `LookupError` at construction. A typed
+target receives an element snapshot at start and returns an element at close.
+Namespace callbacks come from a separate `namespace_target=` object.
+`TreeBuilder` calls comment and PI factories only for retained nodes. Pull
+namespace end events carry the binding.
 
 `canonicalize` returns a string even when writing to its optional
 `TextWriter`. It preserves literal markup characters in comment and PI data

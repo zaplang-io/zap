@@ -880,6 +880,303 @@ def xml_target_failures():
         assert rejected and target.calls == ["start:root"]
         xml_assert_parser_terminal(parser)
 
+struct XmlNamespaceRecorder:
+    list[str] calls
+    str fail_on = ""
+
+    def start(self, XmlElement element):
+        self.calls.append("start:" + element.name)
+
+    def data(self, str text):
+        self.calls.append("data:" + text)
+
+    def end(self, str name):
+        self.calls.append("end:" + name)
+
+    def comment(self, str text):
+        self.calls.append("comment:" + text)
+
+    def pi(self, str target, str text):
+        self.calls.append("pi:" + target)
+
+    def close(self) -> XmlElement:
+        return xml.Element("done")
+
+    def start_ns(self, str prefix, str uri):
+        self.calls.append("start_ns:" + prefix + "=" + uri)
+        if self.fail_on == "start_ns":
+            raise KeyError("start_ns")
+
+    def end_ns(self, str prefix):
+        self.calls.append("end_ns:" + prefix)
+        if self.fail_on == "end_ns":
+            raise KeyError("end_ns")
+
+def xml_namespace_callbacks():
+    auto doc = b"<a xmlns:p='urn:p' xmlns='urn:d'><p:b xmlns:p='urn:q' xmlns=''/><c/></a>"
+    # Same order as CPython's target start_ns/end_ns, for every chunking.
+    list[str] expected = [
+        "start_ns:p=urn:p",
+        "start_ns:=urn:d",
+        "start:a",
+        "start_ns:p=urn:q",
+        "start_ns:=",
+        "start:p:b",
+        "end:p:b",
+        "end_ns:",
+        "end_ns:p",
+        "start:c",
+        "end:c",
+        "end:a",
+        "end_ns:",
+        "end_ns:p",
+    ]
+    for step in [1, 2, 7, len(doc)]:
+        auto recorder = XmlNamespaceRecorder(calls=[])
+        auto parser = xml.XMLParser(target=recorder, namespace_target=recorder)
+        int64 pos = 0
+        while pos < len(doc):
+            parser.feed(doc[pos:pos + step])
+            pos += step
+        assert parser.close().name == "done"
+        assert recorder.calls == expected
+    # Without namespace_target the target sees only element callbacks.
+    auto plain = XmlNamespaceRecorder(calls=[])
+    auto plain_parser = xml.XMLParser(target=plain)
+    plain_parser.feed(doc)
+    plain_parser.close()
+    assert plain.calls == ["start:a", "start:p:b", "end:p:b", "start:c", "end:c", "end:a"]
+    # A separate hook object works with the default TreeBuilder target.
+    auto hooks = XmlNamespaceRecorder(calls=[])
+    auto tree_parser = xml.XMLParser(namespace_target=hooks)
+    tree_parser.feed(doc)
+    auto root = tree_parser.close()
+    assert root.namespace == "urn:d" and len(root) == 2
+    assert hooks.calls == ["start_ns:p=urn:p", "start_ns:=urn:d", "start_ns:p=urn:q", "start_ns:=", "end_ns:", "end_ns:p", "end_ns:", "end_ns:p"]
+    for hook in ["start_ns", "end_ns"]:
+        auto failing = XmlNamespaceRecorder(calls=[], fail_on=hook)
+        auto failing_parser = xml.XMLParser(target=failing, namespace_target=failing)
+        bool raised = False
+        try:
+            failing_parser.feed(doc)
+            failing_parser.close()
+        except KeyError:
+            raised = True
+        assert raised and failing.calls[-1].startswith(hook)
+        xml_assert_parser_terminal(failing_parser)
+
+def xml_parser_text_and_encoding():
+    # Decoded text ignores the declared encoding, as with CPython's str feeds.
+    auto text_parser = xml.XMLParser()
+    auto text = "<?xml version='1.0' encoding='latin-1'?><r>café 🌍</r>"
+    for i in range(len(text)):
+        text_parser.feed_text(text[i:i + 1])
+    assert text_parser.close().text == "café 🌍"
+    auto wide_decl = xml.XMLParser()
+    wide_decl.feed_text("<?xml version='1.0' encoding='utf-16'?><r>x</r>")
+    assert wide_decl.close().text == "x"
+    auto pull = xml.XMLPullParser(events=["start"])
+    pull.feed_text("<r a='é'>")
+    assert pull.read_events()[0][1].get("a").unwrap() == "é"
+    pull.feed_text("</r>")
+    assert pull.close().get("a").unwrap() == "é"
+    # An explicit encoding overrides the declaration for every chunking.
+    auto latin = b"<?xml version='1.0' encoding='utf-8'?><r>caf\xe9</r>"
+    for step in [1, 3, len(latin)]:
+        auto override = xml.XMLParser(encoding="Latin-1")
+        int64 pos = 0
+        while pos < len(latin):
+            override.feed(latin[pos:pos + step])
+            pos += step
+        assert override.close().text == "café"
+    auto root = xml.Element("r").set_text("é🌍")
+    for name in ["utf-16", "UTF-16LE", "utf-16-be"]:
+        auto raw = xml.tostring(
+            root,
+            encoding=name.lower().replace("-be", "be").replace("-le", "le"),
+        )
+        auto wide = xml.XMLParser(encoding=name)
+        for i in range(len(raw)):
+            wide.feed(raw[i:i + 1])
+        assert wide.close().text == "é🌍"
+    auto utf8 = xml.XMLParser(encoding="utf8")
+    utf8.feed(b"\xef\xbb\xbf<?xml version='1.0' encoding='latin-1'?><r>\xc3\xa9</r>")
+    assert utf8.close().text == "é"
+    # A codec strips only its own byte order mark.
+    auto latin_bom = xml.XMLParser(encoding="latin1")
+    bool bom_text = False
+    try:
+        latin_bom.feed(b"\xef\xbb\xbf<r/>")
+        latin_bom.close()
+    except xml.ParseError:
+        bom_text = True
+    assert bom_text
+    auto ascii = xml.XMLParser(encoding="us-ascii")
+    bool not_ascii = False
+    try:
+        ascii.feed(b"<r>\xe9</r>")
+    except xml.ParseError as error:
+        not_ascii = error.code == 4
+    assert not_ascii
+    bool unknown = False
+    try:
+        xml.XMLParser(encoding="cp1252")
+    except LookupError as error:
+        unknown = str(error).contains("cp1252")
+    assert unknown
+    # Inputs never mix, and the rejection does not fail the parser.
+    auto mixed = xml.XMLParser()
+    mixed.feed(b"<r>")
+    bool mixed_text = False
+    try:
+        mixed.feed_text("x")
+    except ValueError as error:
+        mixed_text = str(error).contains("mix")
+    assert mixed_text
+    mixed.feed(b"</r>")
+    assert mixed.close().name == "r"
+    auto mixed_bytes = xml.XMLPullParser()
+    mixed_bytes.feed_text("<r>")
+    bool mixed_raw = False
+    try:
+        mixed_bytes.feed(b"</r>")
+    except ValueError:
+        mixed_raw = True
+    assert mixed_raw
+    mixed_bytes.feed_text("</r>")
+    assert mixed_bytes.close().name == "r"
+    auto explicit = xml.XMLParser(encoding="latin-1")
+    bool explicit_text = False
+    try:
+        explicit.feed_text("<r/>")
+    except ValueError as error:
+        explicit_text = str(error).contains("explicit encoding")
+    assert explicit_text
+    explicit.feed(b"<r/>")
+    assert explicit.close().name == "r"
+
+def xml_comment_upper(str text) -> XmlElement:
+    return xml.Element("note").set_text(text.upper())
+
+def xml_pi_record(str target, str text) -> XmlElement:
+    return xml.Element("pi", {"target": target}).set_text(text)
+
+def xml_factory_failure(str text) -> XmlElement:
+    raise KeyError("factory:" + text)
+
+def xml_namespace_payload(XmlElement element) -> XmlElement:
+    auto pull = xml.XMLPullParser(events=["start-ns"])
+    pull.feed(b"<r xmlns:p='urn:p'/>")
+    return pull.read_events()[0][1]
+
+def xml_tree_builder_factories():
+    auto builder = xml.TreeBuilder(
+        comment_factory=xml_comment_upper,
+        pi_factory=xml_pi_record,
+        insert_comments=True,
+        insert_pis=True,
+    )
+    auto parser = xml.XMLParser(target=builder)
+    parser.feed(b"<!--outside--><r>a<!--c-->b<?t d?>e</r><?outside?>")
+    auto root = parser.close()
+    assert root.text == "a" and len(root) == 2
+    assert root.children[0].name == "note" and root.children[0].text == "C"
+    assert root.children[0].tail == "b"
+    assert root.children[1].name == "pi" and root.children[1].get("target").unwrap() == "t"
+    assert root.children[1].text == "d" and root.children[1].tail == "e"
+    # Factories run only for retained nodes.
+    auto dropped = xml.TreeBuilder(comment_factory=xml_factory_failure)
+    auto quiet = xml.XMLParser(target=dropped)
+    quiet.feed(b"<r><!--x--></r>")
+    assert len(quiet.close()) == 0
+    auto failing = xml.XMLParser(
+        target=xml.TreeBuilder(
+            comment_factory=xml_factory_failure,
+            insert_comments=True,
+        ),
+    )
+    bool factory_error = False
+    try:
+        failing.feed(b"<r><!--boom--></r>")
+    except KeyError as error:
+        factory_error = str(error).contains("factory:boom")
+    assert factory_error
+    xml_assert_parser_terminal(failing)
+    # A factory cannot insert a namespace event payload as markup.
+    auto bad = xml.XMLParser(
+        target=xml.TreeBuilder(element_factory=xml_namespace_payload),
+    )
+    bool rejected = False
+    try:
+        bad.feed(b"<r/>")
+    except ValueError as error:
+        rejected = str(error).contains("namespace")
+    assert rejected
+
+def xml_document_search():
+    auto empty = xml.ElementTree()
+    for operation in ["iter", "find", "findall", "findtext", "iterfind"]:
+        bool no_root = False
+        try:
+            if operation == "iter":
+                empty.iter()
+            elif operation == "find":
+                empty.find("a")
+            elif operation == "findall":
+                empty.findall("a")
+            elif operation == "findtext":
+                empty.findtext("a")
+            else:
+                empty.iterfind("a")
+        except ValueError as error:
+            no_root = str(error).contains("no root")
+        assert no_root
+    auto tree = xml.ElementTree(
+        element=xml.fromstring(
+            "<r xmlns:n='urn:n'><a>1</a><b><a>2</a><n:c>3</n:c></b></r>",
+        ),
+    )
+    list[str] tags = []
+    for node in tree.iter():
+        tags.append(node.name)
+    assert tags == ["r", "a", "b", "a", "n:c"]
+    list[str] only_a = []
+    for node in tree.iter("a"):
+        only_a.append(node.text)
+    assert only_a == ["1", "2"]
+    assert tree.find("a").unwrap().text == "1"
+    assert tree.find("missing").is_none()
+    # A document-absolute path starts at the root, as in CPython.
+    assert tree.find("/a").unwrap().text == "1"
+    assert tree.findtext("/b/a").unwrap() == "2"
+    list[str] all_a = []
+    for node in tree.findall(".//a"):
+        all_a.append(node.text)
+    assert all_a == ["1", "2"]
+    dict[str, str] ns = {"x": "urn:n"}
+    assert tree.findtext("b/x:c", namespaces=ns).unwrap() == "3"
+    assert tree.findtext("b/{urn:n}c").unwrap() == "3"
+    assert tree.findtext("nothing", default="fallback").unwrap() == "fallback"
+    assert tree.findtext("nothing").is_none()
+    assert len(tree.findall("b/missing")) == 0
+    # iterfind and iter are lazy: they see mutations made before they advance.
+    auto lazy = tree.iterfind("b/a")
+    tree.find("b").unwrap().append(xml.Element("a").set_text("late"))
+    list[str] seen = []
+    for node in lazy:
+        seen.append(node.text)
+    assert seen == ["2", "late"]
+    # A failed replacement parse keeps searching the previous root.
+    bool failed = False
+    try:
+        tree.parse(stream=io.BytesIO(b"<broken>"))
+    except xml.ParseError:
+        failed = True
+    assert failed and tree.findtext("a").unwrap() == "1"
+    tree.parse(stream=io.BytesIO(b"<new><a>fresh</a></new>"))
+    assert tree.findtext("a").unwrap() == "fresh"
+    assert tree.find("b").is_none()
+
 def xml_tree_builder_direct():
     auto builder = xml.TreeBuilder(insert_comments=True, insert_pis=True)
     bool data_without_element = False
@@ -1035,7 +1332,7 @@ def xml_document_wrapper():
             bool unwritable = False
             try:
                 tree.write(stream=readonly)
-            except OSError:
+            except io.UnsupportedOperation:
                 unwritable = True
             assert unwritable
     finally:
@@ -1190,6 +1487,10 @@ def main():
     xml_parser_targets()
     xml_target_failures()
     xml_tree_builder_direct()
+    xml_namespace_callbacks()
+    xml_parser_text_and_encoding()
+    xml_tree_builder_factories()
+    xml_document_search()
     xml_extended_pull_events()
     xml_inherited_prefix_mutation()
     xml_review_errors()

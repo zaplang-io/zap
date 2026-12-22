@@ -139,6 +139,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Unit)
         }
+        // xml._stream_encoding(cursor, mode) selects a caller-chosen codec.
+        "_stream_encoding" => {
+            if args.len() != 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "xml._stream_encoding() takes 2 arguments",
+                    span,
+                );
+            }
+            for arg in args {
+                checker.infer(&arg.value);
+            }
+            Some(Ty::Unit)
+        }
         // Serializer helpers: text/attribute escaping and fragment join.
         "_esc_text" | "_esc_attr" | "_join" => {
             expect_one(checker, method, args, span);

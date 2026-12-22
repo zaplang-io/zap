@@ -9,7 +9,7 @@ domain: stdlib
 # XML document, parser target, pull event and canonical output APIs
 
 This decision extends [the XML parity decision](2106-xml-parity.md)
-for issues #2530 through #2534 and #2546.
+for issues #2530 through #2534, #2546, #2548 and #2549.
 
 - The pull cursor detects UTF-8 and both UTF-16 byte orders at the source
   boundary and reads XML declarations to select US-ASCII or ISO-8859-1
@@ -30,18 +30,29 @@ for issues #2530 through #2534 and #2546.
   start. `XMLParser` calls the target's close only after a complete document,
   returns its element, and stops accepting input on a parse or callback error.
   `TreeBuilder` supports element factories and independent, keyword-only
-  retention flags for interior comments and processing instructions. Targets
-  consume byte feeds using the document's encoding. Text feeds, encoding
-  overrides, namespace callbacks, and comment and PI factories are tracked
-  in [#2548](https://github.com/zaplang-io/zap/issues/2548). DTD policy
-  applies to every parser entry point.
+  retention flags for interior comments and processing instructions. DTD
+  policy applies to every parser entry point.
+- (#2548) A parser reads either bytes (`feed`) or decoded text (`feed_text`),
+  never both. Text ignores the declared encoding. `XMLParser(encoding=)`
+  selects a byte codec that overrides the declaration and strips only its
+  own byte order mark; the runtime cursor receives the choice before the
+  first byte through `xml._stream_encoding`. An unknown codec raises
+  `LookupError` at construction. Namespace callbacks use a separate typed
+  `XmlNamespaceTarget` passed as `namespace_target=`. Zap has no
+  optional-method probing on interface values, so a second interface keeps
+  existing `XmlParserTarget` implementations source-compatible. They follow
+  the pull-event order. `TreeBuilder(comment_factory=, pi_factory=)` build
+  retained nodes only, and factory results are validated as markup.
 - `ElementTree` stores an optional root. Its methods own path-based file
   handles for their duration and borrow caller-supplied binary streams.
   Parsing replaces the root after success. Writing applies the same encoding,
   namespace and serialization options as module-level `write`, in Python's
-  positional order with keyword-only `short_empty_elements`. Search and
-  traversal use the root. Document-level delegation is tracked in
-  [#2549](https://github.com/zaplang-io/zap/issues/2549).
+  positional order with keyword-only `short_empty_elements`.
+- (#2549) `iter`, `find`, `findall`, `findtext`, and `iterfind` delegate to the
+  root with the element signatures and lazy iterators. A leading `/` resolves
+  from the root, as in CPython. An empty tree raises `ValueError` rather than
+  returning empty results, so a missing parse is not mistaken for a missing
+  path.
 - Implement C14N 2.0 for whole documents over the supported XML input profile,
   with comment inclusion, whitespace trimming and sequential prefix
   rewriting. Keep source prefixes by default and order emitted namespace

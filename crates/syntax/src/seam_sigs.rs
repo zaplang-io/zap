@@ -1526,11 +1526,21 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("xml", "ElementTree", &["element", "file", "stream"]),
-    ("xml", "XMLParser", &["target"]),
+    (
+        "xml",
+        "XMLParser",
+        &["target", "encoding", "namespace_target"],
+    ),
     (
         "xml",
         "TreeBuilder",
-        &["element_factory", "insert_comments", "insert_pis"],
+        &[
+            "element_factory",
+            "comment_factory",
+            "pi_factory",
+            "insert_comments",
+            "insert_pis",
+        ],
     ),
     ("xml", "XMLPullParser", &["events", "retain_tree"]),
     ("xml", "iterparse", &["source", "events", "retain_tree"]),
