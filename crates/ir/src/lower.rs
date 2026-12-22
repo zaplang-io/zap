@@ -21033,8 +21033,10 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", relem.val_suffix()),
             args: vec![r, i],
         });
-        let (le, lety, re, rety) = self.text_elem_pair(le, lelem, lety, re, relem, rety);
-        let (lt_bit, _) = self.binop(AstBin::Lt, le, lety, re, rety)?;
+        // Keep the physical read types: the `>` re-read below must declare its
+        // values with them, not the retyped `char` (#2541).
+        let (le, lt_ty, re, rt_ty) = self.text_elem_pair(le, lelem, lety, re, relem, rety);
+        let (lt_bit, _) = self.binop(AstBin::Lt, le, lt_ty, re, rt_ty)?;
         self.set_term(Term::BrIf {
             cond: lt_bit,
             then_bb: set_neg_bb,
@@ -21060,7 +21062,8 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", relem.val_suffix()),
             args: vec![r, i2],
         });
-        let (gt_bit, _) = self.binop(AstBin::Gt, le2, lety, re2, rety)?;
+        let (le2, gt_lty, re2, gt_rty) = self.text_elem_pair(le2, lelem, lety, re2, relem, rety);
+        let (gt_bit, _) = self.binop(AstBin::Gt, le2, gt_lty, re2, gt_rty)?;
         self.set_term(Term::BrIf {
             cond: gt_bit,
             then_bb: set_pos_bb,
@@ -21948,8 +21951,10 @@ impl<'a> FnLower<'a> {
             func: format!("zap_deque_get_{}", relem.val_suffix()),
             args: vec![r, i],
         });
-        let (le, lety, re, rety) = self.text_elem_pair(le, lelem, lety, re, relem, rety);
-        let (lt_bit, _) = self.binop(AstBin::Lt, le, lety, re, rety)?;
+        // Keep the physical read types: the `>` re-read below must declare its
+        // values with them, not the retyped `char` (#2541).
+        let (le, lt_ty, re, rt_ty) = self.text_elem_pair(le, lelem, lety, re, relem, rety);
+        let (lt_bit, _) = self.binop(AstBin::Lt, le, lt_ty, re, rt_ty)?;
         self.set_term(Term::BrIf {
             cond: lt_bit,
             then_bb: set_neg_bb,
@@ -21978,7 +21983,8 @@ impl<'a> FnLower<'a> {
             func: format!("zap_deque_get_{}", relem.val_suffix()),
             args: vec![r, i2],
         });
-        let (gt_bit, _) = self.binop(AstBin::Gt, le2, lety, re2, rety)?;
+        let (le2, gt_lty, re2, gt_rty) = self.text_elem_pair(le2, lelem, lety, re2, relem, rety);
+        let (gt_bit, _) = self.binop(AstBin::Gt, le2, gt_lty, re2, gt_rty)?;
         self.set_term(Term::BrIf {
             cond: gt_bit,
             then_bb: set_pos_bb,

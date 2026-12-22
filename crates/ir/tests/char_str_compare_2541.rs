@@ -303,3 +303,88 @@ fn char_against_an_integer_is_a_codepoint_icmp() {
         );
     }
 }
+
+// ---- collection ordering: element re-reads keep the char narrowing --------
+
+/// Every `zap_char_to_str` argument defined directly by a physical `i64`
+/// collection read (`zap_list_get_i64`, `zap_deque_get_i64`, ...). The
+/// runtime takes an `i32` codepoint, so such a value must pass through the
+/// `i64 -> char` truncation first; otherwise the module is invalid LLVM
+/// ("Call parameter type does not match function signature"), which only the
+/// LLVM merge-queue legs report. The ordering compares read each element
+/// twice (once for `<`, again for `>`), and the second read once skipped the
+/// narrowing (#2541 merge-queue failure).
+fn char_to_str_fed_raw_i64(m: &Module) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in &m.funcs {
+        let mut defs = std::collections::HashMap::new();
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Inst::Call {
+                    dest: Some(d),
+                    func,
+                    ..
+                }
+                | Inst::Invoke {
+                    dest: Some(d),
+                    func,
+                    ..
+                } = inst
+                {
+                    defs.insert(*d, func.clone());
+                }
+            }
+        }
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Inst::Call { func, args, .. } | Inst::Invoke { func, args, .. } = inst {
+                    if func == "zap_char_to_str" {
+                        if let Some(src) = args.first().and_then(|a| defs.get(a)) {
+                            if src.ends_with("_get_i64") {
+                                out.push(format!("{}: {src} -> zap_char_to_str", f.name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_golden_never_passes_a_raw_i64_read_to_zap_char_to_str() {
+    let m = lower_ok(include_str!(
+        "../../../tests/golden/char_str_compare_2541.zap"
+    ));
+    assert_eq!(char_to_str_fed_raw_i64(&m), Vec::<String>::new());
+}
+
+#[test]
+fn list_and_deque_ordering_narrow_both_element_reads() {
+    for (params, expr) in [
+        ("list[char] a, list[str] b", "a < b"),
+        ("list[char] a, list[str] b", "a > b"),
+        ("list[char] a, list[str] b", "a <= b"),
+        ("list[char] a, list[str] b", "a >= b"),
+        ("list[str] a, list[char] b", "a < b"),
+        ("list[str] a, list[char] b", "a >= b"),
+        ("deque[char] a, deque[str] b", "a < b"),
+        ("deque[char] a, deque[str] b", "a > b"),
+        ("deque[str] a, deque[char] b", "a <= b"),
+        ("deque[str] a, deque[char] b", "a >= b"),
+    ] {
+        let m = probe(params, expr);
+        let f = func(&m, "probe");
+        assert!(
+            calls(f).iter().any(|c| c == "zap_char_to_str"),
+            "{params}: `{expr}` should widen the char elements: {:?}",
+            calls(f)
+        );
+        assert_eq!(
+            char_to_str_fed_raw_i64(&m),
+            Vec::<String>::new(),
+            "{params}: `{expr}`"
+        );
+    }
+}
