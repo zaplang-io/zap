@@ -78,22 +78,28 @@ only as the last step before you push.
 CI is split into two gates plus a fail-fast pre-flight, aggregated by the single
 **`CI gate`** status check (so a PR is mergeable only when that is green):
 
-- **Fast PR gate** — runs on `pull_request`: the `host` job (front-end crates, no
-  LLVM — build + test + `cargo fmt` + clippy + `zap fmt`) and the Node extension
-  (`.github/workflows/ci.yml`). Quick feedback on every push.
+- **Fast PR gate** — runs on `pull_request` (and `push` to `main`): the `host`
+  job (front-end crates, no LLVM — build + test + `cargo fmt` + clippy + `zap fmt`)
+  and the Node extension (`.github/workflows/ci.yml`). Quick feedback on every push.
 - **Changed-surface pre-flight** (#2399) — a cheap no-LLVM job that maps the files
   your PR changes to their host-safe tests (`cargo test -p` for a touched crate,
   `zap fmt --check` + `zap ir` for changed `.zap` fixtures) and runs only those,
-  first. It is the **gate for the full matrix**: the heavy legs only spin up once
-  it is green, so a typo in your changed surface reds in ~1-2 min instead of
-  burning the whole matrix. It reduces no coverage and fails safe to the full
-  suite on anything it cannot map (`scripts/ci-preflight.sh`; classifier tested by
+  first. It runs on `pull_request` and on `push` to `main`, where it gates the full
+  matrix. It reduces no coverage and fails safe to the full suite on anything it
+  cannot map (`scripts/ci-preflight.sh`; classifier tested by
   `scripts/tests/ci-preflight.test.sh`).
 - **Full matrix** — runs on the `merge_group` candidate and on `push` to `main`,
-  **not** on `pull_request`, and only once the pre-flight is green: LLVM 18 +
-  codegen under **both** collectors, aarch64 Linux, the Windows UCRT64 jobs, and
-  the ASan FFI-goldens lane. The merge queue therefore tests your PR rebased on
-  `main` plus the PRs ahead of it.
+  **not** on `pull_request`: LLVM 18 + codegen under **both** collectors, aarch64
+  Linux, the Windows UCRT64 jobs, and the ASan FFI-goldens lane. The merge queue
+  therefore tests your PR rebased on `main` plus the PRs ahead of it.
+- **In the merge queue** (#2564, decisions/tooling/2564-merge-queue-speedup.md)
+  `host` and the pre-flight do not run again (your PR already passed both). A small
+  `lint` job (`cargo fmt --check`, `zap fmt --check`, no-LLVM clippy) runs instead,
+  and the heavy legs start immediately. Each `full`/`arm64` collector leg is split
+  into a `unit` part (clippy + every non-corpus test) and two `corpus-k` parts that
+  each run half of the golden / project / race / conformance / diff corpora. To
+  reproduce one half locally, set `ZAP_GOLDEN_SHARDS=2 ZAP_GOLDEN_SHARD=<0|1>`;
+  `ZAP_GOLDEN_SHARD=none` skips the corpora. With neither set, everything runs.
 
 Two fast host-only process checks also run on every PR:
 [`process-checks.yml`](.github/workflows/process-checks.yml) (per-file ADR

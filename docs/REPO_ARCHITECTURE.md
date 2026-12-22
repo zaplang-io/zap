@@ -467,8 +467,14 @@ Build, collector, and CI-gate mechanics (dev container, `make` targets, the two
 `scripts/ci-preflight.sh`, decisions/tooling/2399-ci-failfast-changed-surface.md)
 sits in front of the heavy matrix: it maps a PR's changed files to their
 host-safe tests, runs only those first, and gates the LLVM/aarch64/Windows legs
-on the result — a reorder + early gate that reduces no coverage and fails safe to
-the full suite on anything it cannot map.
+on the result on `push` — a reorder + early gate that reduces no coverage and fails
+safe to the full suite on anything it cannot map. In the merge queue (#2564,
+decisions/tooling/2564-merge-queue-speedup.md) the pre-flight and `host` are not
+re-run; a small `lint` job keeps the fmt / `zap fmt` / no-LLVM clippy checks, and
+each `full`/`arm64` collector leg runs as three parallel parts: `unit` (every
+non-corpus test) plus two `corpus-k` shards. The end-to-end corpora are split by
+`ZAP_GOLDEN_SHARD`/`ZAP_GOLDEN_SHARDS` (sorted index mod N, in
+`crates/driver/tests/common/mod.rs`, proven a partition by its unit tests).
 
 ---
 

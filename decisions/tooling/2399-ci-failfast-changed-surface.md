@@ -13,6 +13,10 @@ superseded-by:
 
 **Status:** Accepted
 
+> **Amended by [2564](2564-merge-queue-speedup.md):** the pre-flight no longer
+> runs on `merge_group` (every queued PR already passed it on `pull_request`).
+> It still runs on `pull_request` and gates the heavy legs on `push` to `main`.
+
 ## Context
 
 CI failures cluster in the code a PR actually changes and rarely in unrelated

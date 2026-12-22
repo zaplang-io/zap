@@ -95,6 +95,36 @@ fn run_timed_opts(name: &str, src: &str, lto: Option<(&str, &str, &str)>) -> (St
     (stdout, elapsed)
 }
 
+/// Compile `src` once, untimed, so the compiled-runtime-object cache
+/// (`$ZAP_RT_CACHE`, `runtime_cache.rs`, D-0157) holds this bench's runtime
+/// variant before [`run_timed`] starts its clock. The cache key includes the
+/// backend gates a program pulls in (e.g. the array runtime for
+/// `array_matmul_floor`). A cold entry adds a multi-second `-O2` runtime compile
+/// to the first timed run that needs it, which can sink a floor on a loaded
+/// runner. Without this warm-up the floors silently depended on some other test
+/// binary (the golden corpus, which sorts first) having warmed the cache in the
+/// same job. That stopped being true when CI split the corpus onto its own
+/// runners (zaplang-io/zap#2564).
+fn warm_runtime_cache(name: &str, src: &str) {
+    let dir = std::env::temp_dir().join(format!("zapperf-warm-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.zap"));
+    std::fs::write(&path, src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zapc"))
+        .arg("build")
+        .arg(&path)
+        .arg("-o")
+        .arg(dir.join(name))
+        .output()
+        .expect("spawn zapc build");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "bench `{name}` must compile (warm-up build); stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// One benchmark: source, the exact stdout it must print, the logical work count
 /// (calls or iterations) for the throughput figure, and its unit label.
 struct Bench {
@@ -289,6 +319,12 @@ fn perf_bench_suite() {
 
     let mut fib_ns_per_call = None;
     let mut loop_ns_per_iter = None;
+
+    // Untimed warm-up: the timed numbers measure the bench, not a one-time cold
+    // runtime compile (see `warm_runtime_cache`).
+    for b in benches() {
+        warm_runtime_cache(b.name, b.src);
+    }
 
     for b in benches() {
         let (out, dur) = run_timed(b.name, b.src);

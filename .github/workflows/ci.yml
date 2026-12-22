@@ -3,22 +3,34 @@ name: CI
 # Two gates (Epic #1088 / Discussion #1087, Workstream 2) + a fail-fast pre-flight
 # (issue #2399):
 #
-#   * FAST PR gate — runs on `pull_request`: the host build (front-end crates, no
-#     LLVM: fmt/clippy/test/zap-fmt) and the Node extension. Quick contributor
-#     feedback, cheap to run on every push.
+#   * FAST PR gate — runs on `pull_request` (and `push` to main): the host build
+#     (front-end crates, no LLVM: fmt/clippy/test/zap-fmt) and the Node extension.
+#     Quick contributor feedback, cheap to run on every push.
 #   * CHANGED-SURFACE PRE-FLIGHT (#2399) — a cheap no-LLVM job that maps the files
-#     a PR changed to their host-safe tests and runs ONLY those, first. It is the
-#     GATE for the full matrix: the heavy legs `needs: [changes, preflight]`, so a
-#     typo burns ~1-2 min here instead of the whole LLVM/aarch64/Windows matrix.
-#     It never reduces coverage (the host job still runs the full no-LLVM suite and
-#     the matrix still runs everything, after the gate) and FAILS SAFE to the full
-#     suite on anything it cannot map (scripts/ci-preflight.sh).
+#     a PR changed to their host-safe tests and runs ONLY those, first. It runs on
+#     `pull_request` and `push`, and on `push` it GATES the full matrix. It never
+#     reduces coverage and FAILS SAFE to the full suite on anything it cannot map
+#     (scripts/ci-preflight.sh).
 #   * FULL gate — the LLVM 18 matrix (both collectors) + aarch64 + the Windows
-#     jobs. These NO LONGER run on `pull_request`. They run on the `merge_group`
+#     jobs. These do NOT run on `pull_request`. They run on the `merge_group`
 #     candidate (so the merge queue tests each PR rebased on main + the PRs ahead
-#     of it) and on `push` to `main` (post-merge), and only once the pre-flight is
-#     green. This ends the matrix-on-every-push CI waste while keeping "main always
-#     builds, tested-as-rebased".
+#     of it) and on `push` to `main` (post-merge). This ends the matrix-on-every-
+#     push CI waste while keeping "main always builds, tested-as-rebased".
+#
+# MERGE-QUEUE SPEEDUP (#2564, decisions/tooling/2564-merge-queue-speedup.md). The
+# queue has a ~60 min check timeout, so its wall time is budgeted:
+#   * `preflight` and `host` do NOT run on `merge_group`. Every PR already passed
+#     both on `pull_request`, and `full` runs a superset of `host`'s tests with
+#     LLVM. In the queue the heavy legs start right after `changes`.
+#   * The small `lint` job keeps what only `host` checked in the queue:
+#     `cargo fmt --check`, `zap fmt --check` over the corpora, and a no-LLVM
+#     `cargo clippy --all-targets` (the default members still build without LLVM).
+#   * Each `full`/`arm64` collector leg is split three ways: `unit` (clippy + every
+#     non-corpus test, corpus skipped with ZAP_GOLDEN_SHARD=none) and `corpus-0` /
+#     `corpus-1` (the golden/project/race/conformance/diff corpora, split by
+#     sorted index mod 2 via ZAP_GOLDEN_SHARD/ZAP_GOLDEN_SHARDS). Every fixture
+#     runs exactly once per collector; crates/driver/tests/common/mod.rs proves
+#     the split is a partition.
 #
 # The single `CI gate` aggregate (bottom) is the required status check on both
 # events: green on a PR when the fast jobs pass, green in the queue when the full
@@ -45,6 +57,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The integration-test targets that hold the end-to-end corpora (every caller
+  # of `common::run_e2e_parallel`). The `corpus-k` parts of `full`/`arm64` run
+  # exactly these; the `unit` part runs everything with ZAP_GOLDEN_SHARD=none.
+  # crates/driver/tests/golden.rs `corpus_test_targets_match_ci` fails if a new
+  # corpus runner is added without being listed here (#2564).
+  ZAP_CORPUS_TESTS: --test golden --test conformance --test diff_cpython
 
 jobs:
   # Change detection + affected-target selection. Cheap, always-run, no LLVM.
@@ -167,8 +185,11 @@ jobs:
   host:
     name: host (no LLVM)
     needs: changes
-    # Fast PR gate: runs on pull_request, merge_group and push when Rust changed.
-    if: needs.changes.outputs.rust == 'true'
+    # Fast PR gate: runs on pull_request and push when Rust changed. NOT on
+    # merge_group (#2564): the PR already passed it, `full` runs a superset of
+    # its tests with LLVM, and the `lint` job keeps its unique checks (fmt,
+    # zap fmt, no-LLVM clippy) in the queue.
+    if: needs.changes.outputs.rust == 'true' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -213,9 +234,8 @@ jobs:
   # PR actually changes: map the changed files to their host-safe tests and run
   # ONLY those, first — so a typo surfaces in ~1-2 min here instead of after the
   # whole expensive LLVM/aarch64/Windows matrix has spun up. This job is the GATE
-  # for the heavy legs: `full`/`arm64`/`ffi-asan`/the four `windows-*` jobs all
-  # `needs: [changes, preflight]`, so in the merge queue they only start once this
-  # is green (where the CI-minute saving is).
+  # for the heavy legs on `push`: `full`/`arm64`/`ffi-asan`/the `windows-*` jobs
+  # all `needs: [changes, preflight]`. It does not run in the merge queue (#2564).
   #
   # It NEVER reduces coverage. It is a reorder + an early gate only: the `host` job
   # still runs the FULL no-LLVM suite (for complete signal), and the gated matrix
@@ -232,9 +252,12 @@ jobs:
   preflight:
     name: changed-surface pre-flight (no LLVM)
     needs: changes
-    # Runs on every event where Rust changed: on a PR for ~1-2 min contributor
-    # feedback, and on merge_group/push as the gate for the heavy matrix.
-    if: needs.changes.outputs.rust == 'true'
+    # Runs where Rust changed on a PR (fast contributor feedback) and on push to
+    # main (as the gate for the heavy matrix). NOT on merge_group (#2564): the PR
+    # already passed it, and running it there serialized 10-15 min in front of
+    # every heavy leg. The heavy legs accept a skipped pre-flight only on
+    # merge_group.
+    if: needs.changes.outputs.rust == 'true' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     env:
       # Mirror the base/ref inputs the `changes` job uses; ci-preflight.sh resolves
@@ -261,6 +284,43 @@ jobs:
 
       - name: Run the changed-surface pre-flight
         run: scripts/ci-preflight.sh run
+
+  # Merge-queue lint (#2564). `host` does not run on merge_group; this keeps
+  # the checks only `host` did in the queue: rustfmt, the `zap fmt` canonical-form
+  # gate over the corpora (D-0037), and a no-LLVM clippy over the default members.
+  # The clippy run compiles every default-member target WITHOUT the `codegen`
+  # feature, so the `cfg(not(feature = "codegen"))` paths still build. `full`
+  # only builds with LLVM. A few minutes, off the critical path: it runs in
+  # parallel with the heavy legs.
+  lint:
+    name: lint (fmt + zap fmt + no-LLVM clippy)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' && github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup component add clippy rustfmt
+
+      # Reuse the `host` job's cache (saved on push to main). Restore only, so
+      # this job never replaces it with a smaller target dir.
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: host
+          save-if: false
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default members, no LLVM)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Zap fmt check
+        run: cargo run -q --bin zap -- fmt --check tests/golden tests/diff tests/conformance
 
   # VS Code extension (ticket #231, tooling epic #157 / Area B). The editor
   # client is Node/TypeScript and lives entirely outside the Cargo workspace
@@ -313,12 +373,13 @@ jobs:
   # leg builds its own feature set from a warm cache instead of flipping the
   # `zapc/gc-*` feature in one checkout and recompiling. Clippy for a leg's own
   # collector rides that leg, preserving clippy coverage of BOTH feature sets
-  # (fmt is already gated by the `host` job, so it is not repeated here).
+  # (fmt is gated by `host` on PRs and by `lint` in the queue, so it is not
+  # repeated here).
   #
   # The job id stays `full`: `ci-gate`'s `needs: [full]` waits for ALL legs and
   # is green only if every leg succeeds, so the required "CI gate" status check
-  # is unchanged (the per-leg check runs just gain a `(gc-immix)`/`(gc-boehm)`
-  # suffix).
+  # is unchanged (the per-leg check runs gain a `(gc-immix, unit)`-style
+  # suffix: one per collector x part, #2564).
   #
   # Runs INSIDE the prebuilt CI toolchain image (ghcr.io/zaplang-io/zap-ci,
   # issue #854 / CI_DOCKER_IMAGES/) — the LLVM 18 + Rust + C-dep build
@@ -336,11 +397,19 @@ jobs:
   # LLVM and installs no LLVM/C deps, so it is not a hang source).
   full:
     name: full (LLVM 18 + codegen)
-    # Gated on the changed-surface pre-flight (#2399): spin up the heavy matrix
-    # only once the cheap no-LLVM pre-flight is green.
+    # Gated on the changed-surface pre-flight (#2399) on push. In the merge queue
+    # the pre-flight is skipped and this starts right after `changes` (#2564).
     needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    # `!cancelled()` so a pre-flight SKIPPED on merge_group (#2564) doesn't skip
+    # this job. On push it must have succeeded.
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.rust == 'true'
+      && (github.event_name == 'merge_group' || github.event_name == 'push')
+      && (needs.preflight.result == 'success'
+          || (github.event_name == 'merge_group' && needs.preflight.result == 'skipped'))
     runs-on: ubuntu-latest
     # Authenticate the image pull with the repo GITHUB_TOKEN so the leg works
     # even while the GHCR package is private (it is owned by this repo's org, so
@@ -360,6 +429,15 @@ jobs:
       fail-fast: false
       matrix:
         gc: [gc-immix, gc-boehm]
+        # #2564: three parallel parts per collector. `unit` = clippy + every
+        # non-corpus test; `corpus-0`/`corpus-1` = one half each of every
+        # end-to-end corpus (sorted index mod 2). See the header.
+        part: [unit, corpus-0, corpus-1]
+        include:
+          - part: corpus-0
+            shard: 0
+          - part: corpus-1
+            shard: 1
     env:
       # Where llvm-sys / inkwell (llvm18-0) find LLVM 18. Also baked into the
       # image env; set here too so the leg is explicit and matches `arm64`.
@@ -375,15 +453,21 @@ jobs:
       # No LLVM / C-dep install and no `rustup` here: the toolchain image already
       # carries LLVM 18, mold, the C `-dev` libraries and Rust 1.99.1 (+ clippy,
       # rustfmt). See CI_DOCKER_IMAGES/README.md.
+      # All three parts of a collector share one cache. Only `unit` saves it: it
+      # builds every target, while a corpus part builds a subset and would
+      # otherwise race to save a smaller cache under the same key.
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: full-${{ matrix.gc }}
+          save-if: ${{ matrix.part == 'unit' }}
 
       # Clippy for THIS leg's collector. The immix leg gates the gc-immix feature
       # set and the boehm leg gates gc-boehm, so both are covered — just spread
-      # across the two parallel legs instead of run twice in one job.
+      # across the two parallel legs instead of run twice in one job. Runs on the
+      # `unit` part only (#2564).
       - name: "Clippy (${{ matrix.gc }})"
+        if: matrix.part == 'unit'
         run: cargo clippy --workspace --features zapc/${{ matrix.gc }} --all-targets -- -D warnings
 
       # Test THIS leg's collector only (the golden end-to-end path plus the
@@ -401,8 +485,25 @@ jobs:
       # concurrency/GC/scheduler-sensitive subset (incl. the whole `tests/race/*`
       # corpus) stays at the conservative `ZAP_GOLDEN_SENSITIVE_JOBS` default
       # (min(2, wide)), so the width increase never destabilizes it.
-      - name: "Test (${{ matrix.gc }})"
+      #
+      # #2564: the `unit` part runs the whole workspace with the corpora skipped
+      # (ZAP_GOLDEN_SHARD=none); each `corpus-k` part runs only the corpus test
+      # targets ($ZAP_CORPUS_TESTS) on its half of every corpus.
+      - name: "Test (${{ matrix.gc }}, unit)"
+        if: matrix.part == 'unit'
+        env:
+          ZAP_GOLDEN_SHARD: none
         run: ZAP_GOLDEN_JOBS=$(nproc) cargo test --workspace --features zapc/${{ matrix.gc }}
+
+      - name: "Test (${{ matrix.gc }}, corpus shard ${{ matrix.shard }} of 2)"
+        if: matrix.part != 'unit'
+        env:
+          ZAP_GOLDEN_SHARD: ${{ matrix.shard }}
+          ZAP_GOLDEN_SHARDS: 2
+        run: |
+          # $ZAP_CORPUS_TESTS is deliberately unquoted: it expands to several args.
+          # shellcheck disable=SC2086
+          ZAP_GOLDEN_JOBS=$(nproc) cargo test -p zapc --features zapc/${{ matrix.gc }} $ZAP_CORPUS_TESTS
 
       # Smoke-test the LTO build END TO END (I#841, D-0149) over a SMALL,
       # representative slice of the golden corpus, on BOTH collectors. The
@@ -419,7 +520,11 @@ jobs:
       # atomics under concurrency), and `except_star_routing` (LLVM unwind
       # tables under LTO). Deeper per-program LTO speedups (ThinLTO-style) are a
       # follow-up for the default-LTO flip, where per-program build time matters.
+      # Runs once per collector, on the `corpus-1` part (#2564). That part has no
+      # clippy, which keeps the three parts close in length. No shard env here,
+      # so all four allowlisted fixtures run.
       - name: "Test under LTO (${{ matrix.gc }})"
+        if: matrix.part == 'corpus-1'
         env:
           ZAP_LTO: 1
           ZAP_LTO_CC: clang-18
@@ -435,7 +540,7 @@ jobs:
   # hardware, and QEMU-user cannot faithfully emulate swapcontext-from-signal-
   # handler). Both collectors, mirroring `full` — and like `full` they now run as
   # CONCURRENT matrix legs (see the `full` header) instead of two sequential
-  # `cargo` runs, halving this job's wall-clock. Clippy/fmt stay on x86 (`host`
+  # `cargo` runs, halving this job's wall-clock. Clippy/fmt stay on x86 (`host`/`lint`
   # and `full` already gate them; they are target-independent).
   #
   # Runs INSIDE the multi-arch CI toolchain image (ghcr.io/zaplang-io/zap-ci:latest,
@@ -451,7 +556,15 @@ jobs:
     # Gated on the changed-surface pre-flight (#2399).
     needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    # `!cancelled()` so a pre-flight SKIPPED on merge_group (#2564) doesn't skip
+    # this job. On push it must have succeeded.
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.rust == 'true'
+      && (github.event_name == 'merge_group' || github.event_name == 'push')
+      && (needs.preflight.result == 'success'
+          || (github.event_name == 'merge_group' && needs.preflight.result == 'skipped'))
     runs-on: ubuntu-24.04-arm
     # Authenticate the image pull with the repo GITHUB_TOKEN so the leg works even
     # while the GHCR package is private (owned by this repo's org, so
@@ -468,6 +581,13 @@ jobs:
       fail-fast: false
       matrix:
         gc: [gc-immix, gc-boehm]
+        # #2564: same three-part split as `full` (see the header).
+        part: [unit, corpus-0, corpus-1]
+        include:
+          - part: corpus-0
+            shard: 0
+          - part: corpus-1
+            shard: 1
     env:
       # Where llvm-sys / inkwell (llvm18-0) find LLVM 18. Also baked into the
       # image env; set here too so the leg is explicit and matches `full`.
@@ -492,13 +612,28 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: arm64-${{ matrix.gc }}
+          # Only `unit` builds every target; see the note on `full`.
+          save-if: ${{ matrix.part == 'unit' }}
 
       # `ZAP_GOLDEN_JOBS=$(nproc)` widens the end-to-end worker pool to this
       # aarch64 runner's core count (zaplang-io/zap#1305), mirroring `full`; the
       # sensitive subset stays conservative via the `ZAP_GOLDEN_SENSITIVE_JOBS`
-      # default.
-      - name: "Test (${{ matrix.gc }})"
+      # default. The `unit`/`corpus-k` split mirrors `full` (#2564).
+      - name: "Test (${{ matrix.gc }}, unit)"
+        if: matrix.part == 'unit'
+        env:
+          ZAP_GOLDEN_SHARD: none
         run: ZAP_GOLDEN_JOBS=$(nproc) cargo test --workspace --features zapc/${{ matrix.gc }}
+
+      - name: "Test (${{ matrix.gc }}, corpus shard ${{ matrix.shard }} of 2)"
+        if: matrix.part != 'unit'
+        env:
+          ZAP_GOLDEN_SHARD: ${{ matrix.shard }}
+          ZAP_GOLDEN_SHARDS: 2
+        run: |
+          # $ZAP_CORPUS_TESTS is deliberately unquoted: it expands to several args.
+          # shellcheck disable=SC2086
+          ZAP_GOLDEN_JOBS=$(nproc) cargo test -p zapc --features zapc/${{ matrix.gc }} $ZAP_CORPUS_TESTS
 
   # AddressSanitizer on the FFI goldens (FFI-9, #549; docs/design/c-ffi.md §14
   # bullet 3 "Leak/UAF: run the FFI goldens under ASan/Valgrind in CI"). The C
@@ -540,7 +675,15 @@ jobs:
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push
     # (the LLVM-18 container + an instrumented runtime rebuild are too heavy for
     # every push), exactly like `full`/`arm64`.
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    # `!cancelled()` so a pre-flight SKIPPED on merge_group (#2564) doesn't skip
+    # this job. On push it must have succeeded.
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.rust == 'true'
+      && (github.event_name == 'merge_group' || github.event_name == 'push')
+      && (needs.preflight.result == 'success'
+          || (github.event_name == 'merge_group' && needs.preflight.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -598,7 +741,15 @@ jobs:
     # Gated on the changed-surface pre-flight (#2399).
     needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    # `!cancelled()` so a pre-flight SKIPPED on merge_group (#2564) doesn't skip
+    # this job. On push it must have succeeded.
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.rust == 'true'
+      && (github.event_name == 'merge_group' || github.event_name == 'push')
+      && (needs.preflight.result == 'success'
+          || (github.event_name == 'merge_group' && needs.preflight.result == 'skipped'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -665,7 +816,15 @@ jobs:
     # Gated on the changed-surface pre-flight (#2399).
     needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    # `!cancelled()` so a pre-flight SKIPPED on merge_group (#2564) doesn't skip
+    # this job. On push it must have succeeded.
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.rust == 'true'
+      && (github.event_name == 'merge_group' || github.event_name == 'push')
+      && (needs.preflight.result == 'success'
+          || (github.event_name == 'merge_group' && needs.preflight.result == 'skipped'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -717,7 +876,15 @@ jobs:
     # Gated on the changed-surface pre-flight (#2399).
     needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    # `!cancelled()` so a pre-flight SKIPPED on merge_group (#2564) doesn't skip
+    # this job. On push it must have succeeded.
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.rust == 'true'
+      && (github.event_name == 'merge_group' || github.event_name == 'push')
+      && (needs.preflight.result == 'success'
+          || (github.event_name == 'merge_group' && needs.preflight.result == 'skipped'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -776,7 +943,15 @@ jobs:
     # Gated on the changed-surface pre-flight (#2399).
     needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    # `!cancelled()` so a pre-flight SKIPPED on merge_group (#2564) doesn't skip
+    # this job. On push it must have succeeded.
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.rust == 'true'
+      && (github.event_name == 'merge_group' || github.event_name == 'push')
+      && (needs.preflight.result == 'success'
+          || (github.event_name == 'merge_group' && needs.preflight.result == 'skipped'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -921,7 +1096,15 @@ jobs:
     # should not burn a Windows runner before the pre-flight is green.
     needs: [changes, preflight]
     # FULL gate (best-effort): the merge-queue candidate and post-merge main.
-    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    # `!cancelled()` so a pre-flight SKIPPED on merge_group (#2564) doesn't skip
+    # this job. On push it must have succeeded.
+    if: >-
+      !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.rust == 'true'
+      && (github.event_name == 'merge_group' || github.event_name == 'push')
+      && (needs.preflight.result == 'success'
+          || (github.event_name == 'merge_group' && needs.preflight.result == 'skipped'))
     runs-on: windows-latest
     continue-on-error: true
     steps:
@@ -970,8 +1153,9 @@ jobs:
   # `ci-gate`'s `needs:`, so whether it posts — or itself errors — cannot block or
   # change the merge outcome.
   #
-  # `needs:` every job that runs in the queue and can fail (the full matrix, the
-  # four required Windows jobs, plus `changes`/`host` which also run in-queue).
+  # `needs:` every job that runs in the queue and can fail (the full matrix incl.
+  # every `unit`/`corpus-k` part, ffi-asan, the four required Windows jobs, plus
+  # `changes` and `lint`). `host`/`preflight` don't run in the queue (#2564).
   # `windows-crates` is excluded on purpose: it is `continue-on-error` (never
   # reports failure to dependents), exactly as it is excluded from `ci-gate`.
   #
@@ -982,10 +1166,10 @@ jobs:
     name: merge-queue failure report
     needs:
       - changes
-      - host
-      - preflight
+      - lint
       - full
       - arm64
+      - ffi-asan
       - windows-ctxswitch
       - windows-a3
       - windows-netpoller
@@ -1001,7 +1185,7 @@ jobs:
           # The per-job results, as a compact JSON object the script parses. Each
           # value is one of success / failure / cancelled / skipped.
           JOB_RESULTS: >-
-            {"changes":"${{ needs.changes.result }}","host":"${{ needs.host.result }}","preflight":"${{ needs.preflight.result }}","full":"${{ needs.full.result }}","arm64":"${{ needs.arm64.result }}","windows-ctxswitch":"${{ needs.windows-ctxswitch.result }}","windows-a3":"${{ needs.windows-a3.result }}","windows-netpoller":"${{ needs.windows-netpoller.result }}","windows-runtime":"${{ needs.windows-runtime.result }}"}
+            {"changes":"${{ needs.changes.result }}","lint":"${{ needs.lint.result }}","full":"${{ needs.full.result }}","arm64":"${{ needs.arm64.result }}","ffi-asan":"${{ needs.ffi-asan.result }}","windows-ctxswitch":"${{ needs.windows-ctxswitch.result }}","windows-a3":"${{ needs.windows-a3.result }}","windows-netpoller":"${{ needs.windows-netpoller.result }}","windows-runtime":"${{ needs.windows-runtime.result }}"}
         with:
           script: |
             const marker = '<!-- mq-report -->';
@@ -1094,7 +1278,11 @@ jobs:
   #   * on `pull_request` the heavy jobs are skipped by design, so the gate is
   #     green once the fast jobs (host / vscode) pass — the fast PR gate;
   #   * on `merge_group` and `push` the full matrix runs, so the gate is green
-  #     only when every leg passes — the full gate;
+  #     only when every leg passes — the full gate (`full`/`arm64` results are
+  #     aggregated over every gc x part matrix leg, so all six of each must pass);
+  #   * on `merge_group` `host`/`preflight` are skipped by design and `lint`
+  #     carries the fmt/no-LLVM checks (#2564); a skip there is green, a failure
+  #     anywhere is red;
   #   * a docs-only change skips everything and is green on any event.
   #
   # `windows-crates` is intentionally NOT a dependency: it is best-effort
@@ -1105,12 +1293,15 @@ jobs:
   # `needs: [changes, preflight]`, so a FAILED pre-flight SKIPS the matrix — and a
   # skipped required job counts as green here. Watching `preflight` directly turns
   # that pre-flight failure RED (instead of a broken PR merging on skipped legs).
+  # It is only skipped on merge_group (#2564), where the heavy legs no longer
+  # wait for it.
   ci-gate:
     name: CI gate
     needs:
       - changes
       - host
       - preflight
+      - lint
       - vscode-extension
       - full
       - arm64
@@ -1128,6 +1319,7 @@ jobs:
           echo "changes:           ${{ needs.changes.result }}"
           echo "host:              ${{ needs.host.result }}"
           echo "preflight:         ${{ needs.preflight.result }}"
+          echo "lint:              ${{ needs.lint.result }}"
           echo "vscode-extension:  ${{ needs.vscode-extension.result }}"
           echo "full:              ${{ needs.full.result }}"
           echo "arm64:             ${{ needs.arm64.result }}"

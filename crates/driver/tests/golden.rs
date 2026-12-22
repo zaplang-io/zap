@@ -115,6 +115,124 @@ fn fixtures_are_paired() {
     }
 }
 
+/// Corpus-sharding guard (zaplang-io/zap#2564,
+/// decisions/tooling/2564-merge-queue-speedup.md). In the merge queue the
+/// `unit` part of `full`/`arm64` runs every test with `ZAP_GOLDEN_SHARD=none`
+/// (all corpora skipped), and the `corpus-k` parts run only the targets listed
+/// in `ZAP_CORPUS_TESTS`. A new caller of `common::run_e2e_parallel` in a test
+/// target missing from that list would therefore run NOWHERE. This test keeps
+/// the two in sync, and checks that the corpus matrix covers every shard index.
+/// It needs no LLVM, so it fails in the PR's host gate.
+#[test]
+fn corpus_test_targets_match_ci() {
+    use std::collections::BTreeSet;
+    let root = golden_dir()
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repo root")
+        .to_path_buf();
+
+    // Every integration-test target (in any crate) that runs a corpus.
+    let mut callers = BTreeSet::new();
+    for crate_dir in std::fs::read_dir(root.join("crates"))
+        .expect("crates/")
+        .flatten()
+    {
+        let Ok(rd) = std::fs::read_dir(crate_dir.path().join("tests")) else {
+            continue;
+        };
+        for f in rd.flatten() {
+            let p = f.path();
+            if p.extension() != Some(std::ffi::OsStr::new("rs")) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&p).unwrap_or_default();
+            if src.contains("run_e2e_parallel(") {
+                assert!(
+                    p.starts_with(root.join("crates/driver/tests")),
+                    "{} runs a corpus but is outside crates/driver; the CI corpus \
+                     parts run `cargo test -p zapc $ZAP_CORPUS_TESTS` only",
+                    p.display()
+                );
+                callers.insert(p.file_stem().unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    assert!(
+        callers.contains("golden"),
+        "found no corpus callers: {callers:?}"
+    );
+
+    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("ci.yml");
+    let line = ci
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("ZAP_CORPUS_TESTS:"))
+        .expect("ci.yml defines ZAP_CORPUS_TESTS");
+    let toks: Vec<&str> = line["ZAP_CORPUS_TESTS:".len()..]
+        .split_whitespace()
+        .collect();
+    assert!(
+        toks.len() % 2 == 0,
+        "ZAP_CORPUS_TESTS must be `--test <name>` pairs: {line}"
+    );
+    let mut listed = BTreeSet::new();
+    for pair in toks.chunks(2) {
+        assert_eq!(
+            pair[0], "--test",
+            "ZAP_CORPUS_TESTS must be `--test <name>` pairs: {line}"
+        );
+        listed.insert(pair[1].to_string());
+    }
+    assert_eq!(
+        listed, callers,
+        "ci.yml ZAP_CORPUS_TESTS must list exactly the test targets that call \
+         run_e2e_parallel (else a corpus is skipped by the `unit` part and never run)"
+    );
+
+    // Every job that runs a corpus part sets ZAP_GOLDEN_SHARDS: N and must have a
+    // matrix leg for every shard index 0..N, and a `unit` leg that skips the
+    // corpus. Checked per job (`full`, `arm64`).
+    for job in ["full", "arm64"] {
+        let start = ci
+            .find(&format!("\n  {job}:\n"))
+            .unwrap_or_else(|| panic!("ci.yml has a `{job}` job"));
+        let rest = &ci[start + 1..];
+        let end = rest[1..].find("\n  # ").map_or(rest.len(), |e| e + 1);
+        let body = &rest[..end];
+        let shards: Vec<usize> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("ZAP_GOLDEN_SHARDS:"))
+            .map(|v| v.trim().parse().expect("ZAP_GOLDEN_SHARDS is an integer"))
+            .collect();
+        assert_eq!(
+            shards.len(),
+            1,
+            "`{job}` sets ZAP_GOLDEN_SHARDS exactly once"
+        );
+        let n = shards[0];
+        let mut indices: Vec<usize> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("shard:"))
+            .map(|v| v.trim().parse().expect("matrix shard is an integer"))
+            .collect();
+        indices.sort();
+        assert_eq!(
+            indices,
+            (0..n).collect::<Vec<_>>(),
+            "`{job}` matrix must have exactly one leg per corpus shard 0..{n}"
+        );
+        assert!(
+            body.contains("ZAP_GOLDEN_SHARD: none"),
+            "`{job}` unit part must skip the corpus with ZAP_GOLDEN_SHARD: none"
+        );
+        assert!(
+            body.contains("$ZAP_CORPUS_TESTS"),
+            "`{job}` corpus parts must run $ZAP_CORPUS_TESTS"
+        );
+    }
+}
+
 /// Merged-fixture convention guard (zaplang-io/zap#2206,
 /// decisions/tooling/2206-golden-fixture-merge.md). A *merged* fixture
 /// concatenates several same-class positive programs into one

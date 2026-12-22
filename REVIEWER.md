@@ -39,7 +39,10 @@ The CI topology these tags refer to is in
   `pr-size` advisory.
 - **Full matrix** (`merge_group` + push to `main`): `full` (both collectors),
   `arm64`, `ffi-asan`, and the four required `windows-*` jobs. Aggregated, with
-  the fast jobs, by the single **`CI gate`** status check.
+  the fast jobs, by the single **`CI gate`** status check. In the queue `host` and
+  the pre-flight are not re-run; `lint` (fmt, `zap fmt`, no-LLVM clippy) replaces
+  them, and each `full`/`arm64` collector runs as `unit` + two `corpus-k` shards
+  (#2564).
 
 A pure-docs PR (every path a `*.md` / `docs/*` / `design/*`, except the
 load-bearing `docs/GRAMMAR.ebnf`) skips the Rust matrix entirely — Gates 2 and 3

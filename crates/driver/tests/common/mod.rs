@@ -34,6 +34,14 @@
 //!
 //! Local/non-CI callers are unaffected by default: with no env set, both passes
 //! run at width 2, exactly as before.
+//!
+//! ## Corpus sharding (zaplang-io/zap#2564)
+//!
+//! `ZAP_GOLDEN_SHARDS=N` + `ZAP_GOLDEN_SHARD=k` make [`run_e2e_parallel`] run
+//! only fixture `i % N == k` of each (sorted) corpus, and `ZAP_GOLDEN_SHARD=none`
+//! runs none. The merge queue uses this to run each corpus exactly once per
+//! collector across parallel runners. See [`ShardSpec`]. With neither variable
+//! set, every fixture runs.
 
 #![allow(dead_code)]
 
@@ -75,6 +83,123 @@ pub fn sensitive_jobs() -> usize {
         default,
     )
     .min(wide)
+}
+
+// ---------------------------------------------------------------------------
+// Corpus sharding (zaplang-io/zap#2564) — pure, host-testable.
+// ---------------------------------------------------------------------------
+
+/// Which slice of an end-to-end corpus this process runs.
+///
+/// CI splits each heavy collector leg into a `unit` part (every non-corpus test,
+/// corpus skipped) and N `corpus-k` parts that each run one deterministic slice
+/// of every corpus, so the corpus runs exactly once per collector, spread across
+/// parallel runners. Selection is by position in the **sorted** fixture list:
+/// fixture `i` belongs to shard `i % N`. That is a partition of the list by
+/// construction: no fixture is in two shards and none is left out, for any `N`.
+/// Shard sizes differ by at most one.
+///
+/// Configured by two env vars, both read by [`shard_spec`]:
+///
+/// * `ZAP_GOLDEN_SHARDS=N`: the number of shards (a positive integer).
+/// * `ZAP_GOLDEN_SHARD=k`: this process's shard, `0 <= k < N`; or the literal
+///   `none` to skip every corpus fixture (the CI `unit` part, whose corpus runs
+///   on the `corpus-k` parts instead).
+///
+/// With neither set, every fixture runs: the local default is unchanged. A
+/// malformed or inconsistent configuration is a hard error (see
+/// [`parse_shard_spec`]); a typo must never silently drop part of a corpus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardSpec {
+    /// Run every fixture (no sharding: the local default).
+    All,
+    /// Run no corpus fixture (`ZAP_GOLDEN_SHARD=none`).
+    Skip,
+    /// Run fixture `i` iff `i % count == index`.
+    Slice { index: usize, count: usize },
+}
+
+/// A trimmed env value, with blank treated as unset.
+fn norm_env(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Parse the shard configuration from the raw `ZAP_GOLDEN_SHARD` (`shard`) and
+/// `ZAP_GOLDEN_SHARDS` (`shards`) values. Blank counts as unset.
+///
+/// | `shard`        | `shards`     | result                                  |
+/// |----------------|--------------|-----------------------------------------|
+/// | unset          | unset        | `All`                                   |
+/// | `none`         | any / unset  | `Skip`                                  |
+/// | `k`            | `N`, `k < N` | `Slice { index: k, count: N }` (`N = 1` is `All`) |
+/// | `k`            | unset        | error: half a configuration             |
+/// | unset          | `N`          | error: half a configuration             |
+/// | `k >= N`, `N = 0`, non-numeric | | error                                |
+pub fn parse_shard_spec(shard: Option<&str>, shards: Option<&str>) -> Result<ShardSpec, String> {
+    let (shard, shards) = (norm_env(shard), norm_env(shards));
+    if shard.is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+        return Ok(ShardSpec::Skip);
+    }
+    match (shard, shards) {
+        (None, None) => Ok(ShardSpec::All),
+        (Some(k), None) => Err(format!(
+            "ZAP_GOLDEN_SHARD={k} is set but ZAP_GOLDEN_SHARDS is not; set both (or neither)"
+        )),
+        (None, Some(n)) => Err(format!(
+            "ZAP_GOLDEN_SHARDS={n} is set but ZAP_GOLDEN_SHARD is not; set both (or neither)"
+        )),
+        (Some(k), Some(n)) => {
+            let count: usize = n
+                .parse()
+                .map_err(|_| format!("ZAP_GOLDEN_SHARDS={n:?} is not a non-negative integer"))?;
+            if count == 0 {
+                return Err("ZAP_GOLDEN_SHARDS must be at least 1".to_string());
+            }
+            let index: usize = k.parse().map_err(|_| {
+                format!("ZAP_GOLDEN_SHARD={k:?} is not a non-negative integer or `none`")
+            })?;
+            if index >= count {
+                return Err(format!(
+                    "ZAP_GOLDEN_SHARD={index} is out of range for ZAP_GOLDEN_SHARDS={count} \
+                     (valid: 0..={})",
+                    count - 1
+                ));
+            }
+            if count == 1 {
+                Ok(ShardSpec::All)
+            } else {
+                Ok(ShardSpec::Slice { index, count })
+            }
+        }
+    }
+}
+
+/// The shard configuration from the environment. Panics, failing the test
+/// loudly, on a malformed configuration, so a CI typo can't silently skip
+/// fixtures.
+pub fn shard_spec() -> ShardSpec {
+    let shard = std::env::var("ZAP_GOLDEN_SHARD").ok();
+    let shards = std::env::var("ZAP_GOLDEN_SHARDS").ok();
+    parse_shard_spec(shard.as_deref(), shards.as_deref())
+        .unwrap_or_else(|e| panic!("invalid corpus shard configuration: {e}"))
+}
+
+/// Keep only this shard's fixtures. The list is sorted (and de-duplicated)
+/// first, so the split never depends on the caller's order or on directory
+/// iteration order. Every process sees the same list and makes the same split.
+pub fn select_shard<T: Ord>(mut items: Vec<T>, spec: ShardSpec) -> Vec<T> {
+    items.sort();
+    items.dedup();
+    match spec {
+        ShardSpec::All => items,
+        ShardSpec::Skip => Vec::new(),
+        ShardSpec::Slice { index, count } => items
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| i % count == index)
+            .map(|(_, p)| p)
+            .collect(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +524,11 @@ where
 /// conformance / diff corpora, so an allowlist of golden stems is expected to
 /// filter the other corpora to zero.
 ///
+/// `ZAP_GOLDEN_SHARD` / `ZAP_GOLDEN_SHARDS` then keep one deterministic slice of
+/// what is left (see [`ShardSpec`]); CI uses this to spread each corpus over
+/// parallel runners, and `ZAP_GOLDEN_SHARD=none` skips the corpus entirely on
+/// the leg that runs every other test.
+///
 /// Failures from both passes are merged and sorted by fixture path, so the report
 /// is deterministic and readable regardless of scheduling or which lane a fixture
 /// ran in.
@@ -424,6 +554,18 @@ where
         }
         _ => items,
     };
+
+    // Then keep only this process's shard (zaplang-io/zap#2564). Unset
+    // `ZAP_GOLDEN_SHARD`/`ZAP_GOLDEN_SHARDS` = every fixture, as before.
+    let spec = shard_spec();
+    let total = items.len();
+    let items = select_shard(items, spec);
+    if spec != ShardSpec::All {
+        eprintln!(
+            "corpus shard {spec:?}: running {} of {total} fixture(s)",
+            items.len()
+        );
+    }
 
     if items.is_empty() {
         return;
@@ -564,6 +706,215 @@ mod tests {
             "scope_cleanup.serial sidecar must route {} to the conservative lane",
             fixture.display()
         );
+    }
+
+    // -- Corpus sharding (zaplang-io/zap#2564) --------------------------------
+
+    fn repo_root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates/driver has a two-level parent")
+            .to_path_buf()
+    }
+
+    /// Assert `shards` is an exact partition of `all`: every item in exactly one
+    /// shard, nothing extra, and sizes within one of each other.
+    fn assert_partition<T: Ord + Clone + std::fmt::Debug>(
+        all: &[T],
+        shards: &[Vec<T>],
+        what: &str,
+    ) {
+        let mut seen: std::collections::BTreeMap<T, usize> = std::collections::BTreeMap::new();
+        for (k, shard) in shards.iter().enumerate() {
+            for item in shard {
+                if let Some(prev) = seen.insert(item.clone(), k) {
+                    panic!("{what}: {item:?} is in shard {prev} AND shard {k} (overlap)");
+                }
+            }
+        }
+        let mut want: Vec<T> = all.to_vec();
+        want.sort();
+        want.dedup();
+        let got: Vec<T> = seen.keys().cloned().collect();
+        assert_eq!(
+            got, want,
+            "{what}: union of shards != the whole set (gap or extra item)"
+        );
+        let sizes: Vec<usize> = shards.iter().map(Vec::len).collect();
+        let (min, max) = (sizes.iter().min().copied(), sizes.iter().max().copied());
+        if let (Some(min), Some(max)) = (min, max) {
+            assert!(max - min <= 1, "{what}: unbalanced shard sizes {sizes:?}");
+        }
+    }
+
+    fn split<T: Ord + Clone>(items: &[T], count: usize) -> Vec<Vec<T>> {
+        (0..count)
+            .map(|index| {
+                let spec = if count == 1 {
+                    ShardSpec::All
+                } else {
+                    ShardSpec::Slice { index, count }
+                };
+                select_shard(items.to_vec(), spec)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shard_spec_unset_means_everything() {
+        assert_eq!(parse_shard_spec(None, None), Ok(ShardSpec::All));
+        assert_eq!(
+            parse_shard_spec(Some(""), Some("  ")),
+            Ok(ShardSpec::All),
+            "blank = unset"
+        );
+        let items = vec!["c", "a", "b"];
+        assert_eq!(select_shard(items, ShardSpec::All), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn shard_spec_parses_valid_configs() {
+        assert_eq!(
+            parse_shard_spec(Some("0"), Some("2")),
+            Ok(ShardSpec::Slice { index: 0, count: 2 })
+        );
+        assert_eq!(
+            parse_shard_spec(Some(" 1 "), Some(" 2 ")),
+            Ok(ShardSpec::Slice { index: 1, count: 2 }),
+            "values are trimmed"
+        );
+        assert_eq!(
+            parse_shard_spec(Some("2"), Some("3")),
+            Ok(ShardSpec::Slice { index: 2, count: 3 })
+        );
+        assert_eq!(
+            parse_shard_spec(Some("0"), Some("1")),
+            Ok(ShardSpec::All),
+            "1 shard = all"
+        );
+        for none in ["none", "NONE", " None "] {
+            assert_eq!(
+                parse_shard_spec(Some(none), None),
+                Ok(ShardSpec::Skip),
+                "{none:?}"
+            );
+            assert_eq!(
+                parse_shard_spec(Some(none), Some("2")),
+                Ok(ShardSpec::Skip),
+                "{none:?}"
+            );
+        }
+        assert_eq!(
+            select_shard(vec![1, 2, 3], ShardSpec::Skip),
+            Vec::<i32>::new()
+        );
+    }
+
+    #[test]
+    fn shard_spec_rejects_bad_configs() {
+        for (shard, shards) in [
+            (Some("0"), None),        // half a configuration
+            (None, Some("2")),        // half a configuration
+            (Some("2"), Some("2")),   // index out of range
+            (Some("5"), Some("2")),   // index out of range
+            (Some("0"), Some("0")),   // zero shards
+            (Some("-1"), Some("2")),  // negative
+            (Some("x"), Some("2")),   // non-numeric index
+            (Some("0"), Some("two")), // non-numeric count
+            (Some("1.0"), Some("2")), // not an integer
+        ] {
+            assert!(
+                parse_shard_spec(shard, shards).is_err(),
+                "shard={shard:?} shards={shards:?} must be rejected, not silently accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn shards_partition_synthetic_lists() {
+        for len in 0..=41usize {
+            // Insert in a scrambled order: the split must not depend on it.
+            let items: Vec<String> = (0..len)
+                .rev()
+                .map(|i| format!("f{:03}.zap", (i * 7) % 97))
+                .collect();
+            for count in 1..=7usize {
+                assert_partition(
+                    &items,
+                    &split(&items, count),
+                    &format!("len={len} count={count}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shard_split_is_order_independent() {
+        let a = vec!["b", "d", "a", "c", "e"];
+        let b = vec!["e", "c", "a", "d", "b"];
+        for count in 1..=5usize {
+            assert_eq!(split(&a, count), split(&b, count), "count={count}");
+        }
+        // Spot-check the documented rule: sorted index mod N.
+        assert_eq!(
+            select_shard(a.clone(), ShardSpec::Slice { index: 0, count: 2 }),
+            vec!["a", "c", "e"]
+        );
+        assert_eq!(
+            select_shard(a, ShardSpec::Slice { index: 1, count: 2 }),
+            vec!["b", "d"]
+        );
+    }
+
+    /// The real corpora the end-to-end runners shard: each splits into an exact
+    /// partition for the shard counts CI may use. Reads the trees as they are
+    /// checked in, so a new fixture is covered automatically.
+    #[test]
+    fn shards_partition_the_real_corpora() {
+        let root = repo_root();
+        let zap_files = |dir: &str| -> Vec<std::path::PathBuf> {
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().is_some_and(|x| x == "zap") {
+                        out.push(p);
+                    }
+                }
+            }
+            out
+        };
+        let mut projects = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(root.join("tests/golden_projects")) {
+            for e in rd.flatten() {
+                let main = e.path().join("main.zap");
+                if main.exists() {
+                    projects.push(main);
+                }
+            }
+        }
+        let corpora = [
+            ("tests/golden", zap_files("tests/golden")),
+            ("tests/golden_projects", projects),
+            ("tests/race", zap_files("tests/race")),
+            ("tests/conformance", zap_files("tests/conformance")),
+            ("tests/diff", zap_files("tests/diff")),
+        ];
+        assert!(
+            corpora[0].1.len() > 100,
+            "expected the golden corpus to be found under {}",
+            root.display()
+        );
+        for (name, items) in &corpora {
+            for count in 1..=4usize {
+                assert_partition(
+                    items,
+                    &split(items, count),
+                    &format!("{name} count={count}"),
+                );
+            }
+        }
     }
 
     #[test]
