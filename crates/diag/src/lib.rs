@@ -635,6 +635,15 @@ define_codes! {
          `cptr` with no pointee, or one given more than one type argument, is \
          rejected.";
 
+    ZAP4099 = 4099 : "match literal can never equal the scrutinee",
+        "A `case` literal whose value can never equal the `match` scrutinee is a \
+         dead arm (#2541): a `str` literal against a number, a number or `bytes` \
+         literal against a `str`, a `str` literal against `bytes`, or a string \
+         literal that is not exactly one codepoint against a `char` (a `char` \
+         matches a one-character string literal by value, and an integer literal \
+         by codepoint). Use a literal of the scrutinee's type, or convert the \
+         scrutinee (`str(c)`).";
+
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",
         "A `value struct` cannot contain itself by value (that would need \

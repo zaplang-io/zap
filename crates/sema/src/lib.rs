@@ -12707,6 +12707,28 @@ impl Checker {
                 }
             }
             Lt | Le | Gt | Ge => {
+                // A `char` and a `str` order by value (#2541), but an `Optional`
+                // orders only against its own payload type (#1368): with a
+                // char/str mix on either side of an `Optional`, unwrap first.
+                let unwrap = |t: &Ty| match t {
+                    Ty::Optional(p) => ((**p).clone(), true),
+                    other => (other.clone(), false),
+                };
+                let ((lp, lo), (rp, ro)) = (unwrap(l), unwrap(r));
+                if (lo || ro) && is_char_text_pair(&lp, &rp) {
+                    self.error(
+                        ErrorCode::ZAP4012,
+                        format!(
+                            "cannot order {} and {}: an Optional orders only against its own \
+                             payload type; unwrap it first (e.g. `if o is not None: o < x`) to \
+                             compare a char with a str by value",
+                            l.display(),
+                            r.display()
+                        ),
+                        span,
+                    );
+                    return Ty::Bool;
+                }
                 if matches!(l, Ty::Complex) || matches!(r, Ty::Complex) {
                     self.error(
                         ErrorCode::ZAP4012,
@@ -12743,7 +12765,9 @@ impl Checker {
             }
             In | NotIn => {
                 if let Ty::Heap(elem) | Ty::Deque(elem) = r {
-                    if !self.coercible(l, elem) {
+                    // A `char` probing `str` elements (or a `str` probing `char`
+                    // elements) compares by value (#2541).
+                    if !self.coercible(l, elem) && !is_char_text_pair(l, elem) {
                         self.error(
                             ErrorCode::ZAP4021,
                             format!(
@@ -23032,7 +23056,10 @@ impl Checker {
                 (Vec::new(), true)
             }
             Pattern::Literal(e) => {
-                self.infer(e);
+                let lt = self.infer(e);
+                if let Some(msg) = match_literal_never_equal(scrut, &lt, e) {
+                    self.error(ErrorCode::ZAP4099, msg, expr_span(e));
+                }
                 (Vec::new(), false)
             }
             Pattern::Or(ps, _) => {
@@ -23581,6 +23608,75 @@ fn seam_callee_head(callee: &Expr) -> &Expr {
         Expr::Index { base, .. } => base.as_ref(),
         other => other,
     }
+}
+
+/// A `char` and a `str` in either order — the pair #2541 compares by value.
+fn is_char_text_pair(a: &Ty, b: &Ty) -> bool {
+    matches!((a, b), (Ty::Char, Ty::Str) | (Ty::Str, Ty::Char))
+}
+
+/// The value families a scalar type's values can be `==` to, for the ZAP4099
+/// `match`-literal check (#2541): numbers equal numbers (`1 == 1.0 == True`),
+/// text equals text, bytes equal bytes. A `char` is text (#2541: it compares
+/// with a `str` by value) and a number (it compares with an integer by
+/// codepoint, C style). `None` for a type outside these families (a struct, a
+/// collection, `Unknown`, …), which the check leaves alone.
+fn literal_families(t: &Ty) -> Option<(bool, bool, bool)> {
+    // (number, text, bytes)
+    match t {
+        Ty::Char => Some((true, true, false)),
+        Ty::Str => Some((false, true, false)),
+        Ty::Bytes | Ty::ByteArray => Some((false, false, true)),
+        Ty::Bool => Some((true, false, false)),
+        t if t.is_numeric() => Some((true, false, false)),
+        _ => None,
+    }
+}
+
+/// ZAP4099 (#2541): the message for a `match` literal arm whose value can never
+/// equal the scrutinee, or `None` when it can (or when either type is outside
+/// the scalar families). A `None` literal is the null check, left to the
+/// Optional rules; an `Optional[T]` scrutinee is checked against `T`.
+fn match_literal_never_equal(scrut: &Ty, lit: &Ty, e: &Expr) -> Option<String> {
+    if matches!(e, Expr::None(_)) {
+        return None;
+    }
+    let inner = match scrut {
+        Ty::Optional(p) => p.as_ref(),
+        other => other,
+    };
+    if let (
+        Ty::Char,
+        Expr::Str {
+            value,
+            bytes: false,
+            fstring: false,
+            ..
+        },
+    ) = (inner, e)
+    {
+        let n = value.chars().count();
+        if n != 1 {
+            return Some(format!(
+                "this `case` literal can never match: a `{}` scrutinee is one codepoint \
+                 and the string literal has {n}, so the arm is dead; compare against a \
+                 one-character literal, or match on `str(...)` of the value",
+                scrut.display()
+            ));
+        }
+        return None;
+    }
+    let (sn, st, sb) = literal_families(inner)?;
+    let (ln, lt_, lb) = literal_families(lit)?;
+    if (sn && ln) || (st && lt_) || (sb && lb) {
+        return None;
+    }
+    Some(format!(
+        "this `case` literal of type {} can never equal a `{}` scrutinee, so the arm \
+         never matches; use a literal of the scrutinee's type",
+        lit.display(),
+        scrut.display()
+    ))
 }
 
 fn expr_span(e: &Expr) -> Span {

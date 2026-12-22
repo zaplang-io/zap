@@ -819,7 +819,13 @@ pattern       ::= or_pattern [ "as" IDENT ] ;    (* D11, #603: the "as" capture
                                                     the arm body and its guard. *)
 or_pattern    ::= closed_pattern { "|" closed_pattern } ;
 closed_pattern ::= "_"
-                | literal
+                | literal                        (* matched with `==`; a literal that
+                                                    can never equal the scrutinee's
+                                                    type (a `str` literal against a
+                                                    number, a number against a `str`,
+                                                    a string that is not one
+                                                    codepoint against a `char`) is
+                                                    ZAP4099 (#2541) *)
                 | IDENT                          (* capture: a bare, undotted name binds *)
                 | dotted_name                    (* bare value pattern: a qualified
                                                     constant / payload-free variant,
@@ -902,6 +908,15 @@ comp_op       ::= "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not" "in"
 
                      Heap membership accepts `x in h` or `x not in h` when
                      `x` has the heap's element type (#1880).
+
+                     A `char` against a `str` (#2541) compares BY VALUE, as the
+                     one-codepoint string the `char` renders to: `==` / `!=`,
+                     the ordering operators, chains, `in` / `not in` (a
+                     substring test against a `str`; by value against any
+                     container of the other text type), and `Optional`
+                     operands. A `char` against a number compares its
+                     codepoint (C style). See
+                     decisions/lang/2541-char-str-value-comparison.md.
 
                      `is` / `is not` (#611, D18) test *reference identity* (same
                      allocation), at the same precedence as the other comparison

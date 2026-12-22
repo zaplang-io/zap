@@ -5964,6 +5964,23 @@ void *zap_char_to_str(int32_t cp) {
     return zap_str_new(buf, w);
 }
 
+/* The `char` a one-codepoint `str` holds, or -1 when `s` is empty or longer
+ * (#2541). -1 is never a Unicode scalar, so `ch == s` and `s in set[char]`
+ * compare a `char` with a `str` by value without allocating: a string that is
+ * not exactly one codepoint narrows to a value no `char` equals. */
+int32_t zap_str_as_char(void *sp) {
+    const ZapStr *s = (const ZapStr *)sp;
+    const unsigned char *d = (const unsigned char *)s->data;
+    if (s->len <= 0) {
+        return -1;
+    }
+    int w = zap_utf8_width(d[0]);
+    if ((int64_t)w != s->len) {
+        return -1;
+    }
+    return zap_utf8_decode(d, 0, w);
+}
+
 /* int(s): parse a decimal integer, Python-style (surrounding ASCII whitespace
  * allowed, optional sign, at least one digit, nothing else). Raises a catchable
  * `ValueError` on a malformed string (Python parity), so `try/except` can

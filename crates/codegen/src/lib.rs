@@ -3037,6 +3037,8 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             self.declare_rt("zap_bytes_repr", &[p.into()], Some(p.into()));
             self.declare_rt("zap_chr", &[i.into()], Some(c.into()));
             self.declare_rt("zap_char_to_str", &[c.into()], Some(p.into()));
+            // #2541: a one-codepoint `str` as a `char` (-1 otherwise).
+            self.declare_rt("zap_str_as_char", &[p.into()], Some(c.into()));
             self.declare_rt("zap_str_parse_int", &[p.into()], Some(i.into()));
             // int(s, base) base parse and bytes(n) zero-fill (#1386).
             self.declare_rt(
