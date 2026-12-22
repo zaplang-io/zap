@@ -1244,3 +1244,14 @@ dotted_name   ::= IDENT { "." IDENT } ;
    yaml.load_all and yaml.safe_load_all read a stream. Dump formatting
    arguments are keyword-only. yaml.YAMLError is a qualified exception type.
    The YAML input language is described in decisions/stdlib/2119-yaml-parity.md. *)
+
+(* XML module, ElementPath string grammar (#2106).
+   These productions describe strings interpreted by xml, independently of
+   Zap source syntax. Qualified-name and Clark tokens use XML names. *)
+xml_path       = xml_step , { ( "/" | "//" ) , xml_step } , [ "/" | "//" ] ;
+xml_step       = "." | ".." | xml_test , { "[" , xml_predicate , "]" } ;
+xml_test       = XML_NAME | "*" | "{" , [ XML_URI | "*" ] , "}" , ( XML_NAME | "*" ) ;
+xml_predicate  = ( "@" , xml_test | xml_test ) , [ xml_compare , XML_QUOTED_TEXT ]
+               | "." , xml_compare , XML_QUOTED_TEXT
+               | XML_POSITION | "last()" , [ "-" , XML_POSITION ] ;
+xml_compare    = "=" | "!=" ;

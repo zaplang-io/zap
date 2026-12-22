@@ -1965,3 +1965,19 @@ in comprehensions (#599), walrus `:=` (#600), `**kwargs` (#601), positional-only
 re-raise (#657), `except*` group handling (#605), type aliases
 (#606), and set graduation/constructors (#608/#609) are shipped; anonymous union
 types (#607) brings the surface closer to Python. The deferred/planned items (#610–#613, #66/#30) are listed above.
+
+## XML documents (#2106)
+
+ElementTree's content parser is available as `xml.fromstring` and
+`xml.parse`; use `xml.parse_file` for a path. Zap preserves raw tag prefixes
+and ordered declarations, and absent text is `""`. Parse and output depth
+are capped at 256 elements, and compact output uses `<tag/>`. Pull parsing
+currently accepts UTF-8. In the optional `retain_tree=False` mode, end events
+still see complete records, while the root releases completed direct children.
+
+`xml.ParseError` is a `ValueError` and carries the error code and position.
+Zap generates the diagnostics, which can vary from Expat in wording and
+location. A literal `encoding="unicode"` selects the text return type for
+`tostring` and `tostringlist`. Default-namespace output preserves attribute
+namespace prefixes. See the [XML guide](XML.md) for details and tracked
+follow-ups.

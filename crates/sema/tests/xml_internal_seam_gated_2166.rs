@@ -46,6 +46,10 @@ fn every_underscore_primitive_is_unreachable_from_user_code() {
         ("_lex_value", "xml._lex_value(b\"abc\")"),
         ("_esc_text", "xml._esc_text(\"a & b\")"),
         ("_esc_attr", "xml._esc_attr(\"a & b\")"),
+        ("_valid_name", "xml._valid_name(\"name\")"),
+        ("_lex_fail", "xml._lex_fail(b\"fake\", \"error\")"),
+        ("_stream_new", "xml._stream_new()"),
+        ("_stream_feed", "xml._stream_feed(b\"fake\", b\"<a/>\", 0)"),
         ("_join", "xml._join(7)"),
     ];
     for (method, call) in calls {
@@ -67,7 +71,7 @@ fn every_underscore_primitive_is_unreachable_from_user_code() {
 fn seam_rejected_in_ordinary_user_function() {
     let errs = sema_errors(
         "def parse(str s) -> int64:\n    \
-         auto c = xml._lex_new(s)\n    \
+         auto c = xml._lex_new(s, 0)\n    \
          return xml._lex_next(c)\n",
     );
     assert!(
@@ -82,7 +86,7 @@ fn seam_rejected_in_ordinary_user_function() {
 fn underscore_named_user_function_is_not_trusted() {
     let errs = sema_errors(
         "def _xml_build(str s) -> int64:\n    \
-         auto c = xml._lex_new(s)\n    \
+         auto c = xml._lex_new(s, 0)\n    \
          return xml._lex_next(c)\n",
     );
     assert!(
@@ -120,5 +124,22 @@ fn prelude_dumps_still_reaches_the_seam() {
         "def main():\n    \
          auto e = xml.element(\"root\")\n    \
          print(xml.dumps(e))\n",
+    );
+}
+
+#[test]
+fn pull_parser_cursor_is_an_opaque_handle() {
+    let errs = sema_errors(
+        "def main():\n    auto p = xml.XMLPullParser()\n    p._cursor = b\"fake\"\n    print(p._cursor[0])\n",
+    );
+    assert!(
+        errs.iter()
+            .any(|(_, msg)| msg.contains("xml.Cursor") && msg.contains("bytes")),
+        "expected cursor assignment to fail, got {errs:?}",
+    );
+    assert!(
+        errs.iter()
+            .any(|(_, msg)| msg.contains("cannot be indexed")),
+        "expected cursor indexing to fail, got {errs:?}",
     );
 }

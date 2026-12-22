@@ -130,6 +130,30 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
         "__concurrent_as_completed",
         "",
     ),
+    ("xml", "element", "__xml_element", "XmlElement"),
+    ("xml", "Element", "__xml_element", "XmlElement"),
+    ("xml", "subelement", "__xml_subelement", ""),
+    ("xml", "SubElement", "__xml_subelement", ""),
+    ("xml", "iselement", "__xml_iselement", ""),
+    ("xml", "dumps", "__xml_dumps", ""),
+    ("xml", "tostring", "__xml_tostring", ""),
+    ("xml", "tostringlist", "__xml_tostringlist", ""),
+    ("xml", "dump", "__xml_dump_stdout", ""),
+    ("xml", "indent", "__xml_indent", ""),
+    ("xml", "escape", "__xml_escape", ""),
+    ("xml", "unescape", "__xml_unescape", ""),
+    ("xml", "quoteattr", "__xml_quoteattr", ""),
+    ("xml", "comment", "__xml_comment", ""),
+    ("xml", "Comment", "__xml_comment", ""),
+    ("xml", "processing_instruction", "__xml_pi", ""),
+    ("xml", "ProcessingInstruction", "__xml_pi", ""),
+    ("xml", "PI", "__xml_pi", ""),
+    ("xml", "parse_file", "__xml_parse_file", ""),
+    ("xml", "load", "__xml_load", ""),
+    ("xml", "write", "__xml_write", ""),
+    ("xml", "fromstringlist", "__xml_fromstringlist", ""),
+    ("xml", "XMLPullParser", "__xml_pull_parser", "XmlPullParser"),
+    ("xml", "iterparse", "__xml_iterparse", ""),
     ("collections", "deque", "deque", "deque"),
     ("collections", "ChainMap", "new_chain_map", "ChainMap"),
     ("collections", "Counter", "new_counter", "CounterMap"),
@@ -266,6 +290,33 @@ pub fn desugar_seam_ctor_callee(callee: &Expr) -> Option<Expr> {
     }
 }
 
+/// The `str`-returning XML serializer for a literal Unicode encoding. Nonliteral
+/// encodings use the byte-returning entry point, so they return `None` here.
+fn xml_unicode_callee(callee: &Expr, args: &[Arg]) -> Option<Expr> {
+    if let Expr::Attr { base, name, span } = callee {
+        if matches!(base.as_ref(), Expr::Name(module, _) if module == "xml")
+            && matches!(name.as_str(), "tostring" | "tostringlist")
+        {
+            let encoding = args
+                .iter()
+                .find(|arg| arg.name.as_deref() == Some("encoding"))
+                .or_else(|| args.iter().filter(|arg| arg.name.is_none()).nth(1));
+            if encoding.is_some_and(|arg| matches!(
+                &arg.value,
+                Expr::Str { value, bytes: false, fstring: false, .. } if value.eq_ignore_ascii_case("unicode")
+            )) {
+                let helper = if name == "tostring" {
+                    "__xml_tostring_unicode"
+                } else {
+                    "__xml_tostringlist_unicode"
+                };
+                return Some(Expr::Name(helper.into(), *span));
+            }
+        }
+    }
+    None
+}
+
 /// Is keyword argument `name` present as the literal `True`?
 fn kwarg_true(args: &[Arg], name: &str) -> bool {
     args.iter()
@@ -313,9 +364,13 @@ pub fn process_call_variant(factory: &str, args: &[Arg]) -> Option<String> {
     ))
 }
 
-/// [`desugar_seam_ctor_callee`] plus the `process` variant selection
-/// ([`process_call_variant`]), which needs the call's arguments.
+/// [`desugar_seam_ctor_callee`] plus the variant selections that need the call's
+/// arguments: XML text output ([`xml_unicode_callee`]) and the `process` family
+/// ([`process_call_variant`]).
 pub fn desugar_seam_call_callee(callee: &Expr, args: &[Arg]) -> Option<Expr> {
+    if let Some(xml) = xml_unicode_callee(callee, args) {
+        return Some(xml);
+    }
     let desugared = desugar_seam_ctor_callee(callee)?;
     if let Expr::Name(factory, span) = &desugared {
         if let Some(variant) = process_call_variant(factory, args) {

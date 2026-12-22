@@ -45,6 +45,35 @@ mod tests {
         module
     }
 
+    #[test]
+    fn struct_iterator_accepts_a_tuple_loop_target() {
+        lower_ok(
+            r#"struct Pairs:
+    int64 remaining = 2
+
+    def __iter__(self) -> Pairs:
+        return self
+
+    def __next__(self) -> ((str, int64), bool):
+        if self.remaining == 0:
+            return (("", 0), False)
+        self.remaining -= 1
+        return (("item", self.remaining), True)
+
+def main():
+    for name, number in Pairs():
+        if number == 0:
+            break
+        print(name, number)
+        continue
+    for name, number in Pairs(remaining=0):
+        print(name, number)
+    for pair in Pairs():
+        print(pair[0], pair[1])
+"#,
+        );
+    }
+
     /// Count the *user-visible* struct layouts, excluding the synthetic ones the
     /// lowering reserves per module (their names are `$`-prefixed): interface
     /// `$iface:…` fat pointers and the universal `$any` value layout (#1724).

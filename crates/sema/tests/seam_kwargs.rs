@@ -8576,3 +8576,123 @@ fn yaml_rejects_invalid_arguments_and_error_fields_are_typed() {
         "    try:\n        yaml.load(\"[\")\n    except yaml.YAMLError as e:\n        str p = e.problem\n        str m = e.msg\n        int64 l = e.lineno\n        int64 c = e.colno\n        raise yaml.YAMLError(p)\n",
     ));
 }
+
+#[test]
+fn xml_mutation_constructors_bind_keywords() {
+    assert_ok(&prog(
+        "    auto root = xml.element(attrib={\"id\": \"1\"}, name=\"r\")\n    auto node = xml.SubElement(name=\"child\", parent=root)\n    print(xml.iselement(element=node), len(root))",
+    ));
+    assert_code(
+        &prog("    xml.element(name=\"a\", attrs={\"id\": \"1\"})"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    xml.subelement(parent=\"not an element\", name=\"a\")"),
+        "ZAP4022",
+    );
+}
+
+#[test]
+fn xml_serialization_binds_exported_keywords() {
+    assert_ok(&prog(
+        "    auto node = xml.Comment(text=\"note\")\n    auto data = xml.dumps(method=\"xml\", short_empty_elements=False, e=node, xml_declaration=True)\n    auto raw = xml.tostring(encoding=\"utf-16\", element=node)\n    print(xml.escape(data=data), raw)",
+    ));
+    assert_code(
+        &prog("    xml.dumps(e=xml.element(\"a\"), short_empty=True)"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    xml.tostring(element=xml.element(\"a\"), encoding=42)"),
+        "ZAP4022",
+    );
+}
+
+#[test]
+fn xml_source_and_pull_parser_bind_keywords() {
+    assert_ok(&prog(
+        "    auto root = xml.fromstring(text=b\"<r/>\")\n    auto parser = xml.XMLPullParser(retain_tree=False, events=[\"start\"])\n    parser.feed(b\"<r/>\")\n    xml.write(encoding=\"utf-8\", file=\"out.xml\", element=root)\n    for kind, element in xml.iterparse(events=[\"end\"], source=\"out.xml\"):\n        print(kind, element.name)",
+    ));
+    assert_code(&prog("    xml.fromstring(source=\"<r/>\")"), "ZAP4023");
+    assert_code(&prog("    xml.XMLPullParser(events=42)"), "ZAP4022");
+}
+
+#[test]
+fn xml_review_covers_remaining_exported_keywords() {
+    assert_ok(
+        r#"def main():
+    auto root = xml.Element(attrib={"a": "1"}, name="r")
+    auto sub = xml.subelement(attrib={"b": "2"}, name="s", parent=root)
+    root.append(subelement=xml.PI(text="data", target="pi"))
+    root.insert(subelement=xml.processing_instruction(text="other", target="pi"), index=0)
+    root.append(subelement=xml.ProcessingInstruction(text="text", target="pi"))
+    root.append(subelement=xml.comment(text="note"))
+    root.remove(subelement=sub)
+    auto target = root.makeelement(tag="target")
+    root.append(subelement=target)
+    auto child = root.find(path="target")
+    auto children = root.find_all(path="target")
+    auto text = xml.unescape(entities={"&x;": "x"}, data="&x;")
+    auto quoted = xml.quoteattr(entities={"x": "X"}, data="x")
+    list[bytes] encoded = xml.tostringlist(encoding="utf-8", element=target)
+    list[str] decoded = xml.tostringlist(encoding="unicode", element=target)
+    str unicode = xml.tostring(encoding="UNICODE", default_namespace="urn:x", element=xml.element("{urn:x}a"))
+    if False:
+        xml.dump(elem=root)
+        xml.indent(level=1, tree=root, space=" ")
+        xml.write(default_namespace="urn:x", file="out.xml", element=xml.element("{urn:x}a"))
+        xml.parse_file(source="out.xml")
+        with open("out.xml", "rb") as stream:
+            xml.load(source=stream)
+    print(xml.XML(text="<a/>"), xml.fromstringlist(sequence=["<", "a/>"]))
+"#,
+    );
+    for call in [
+        r#"xml.Element(tag="a")"#,
+        r#"xml.subelement(xml.element("p"), tag="a")"#,
+        r#"xml.PI("target", data="value")"#,
+        r#"xml.ProcessingInstruction("target", data="value")"#,
+        r#"xml.processing_instruction("target", data="value")"#,
+        r#"xml.comment(data="value")"#,
+        r#"xml.unescape("a", replacements={})"#,
+        r#"xml.quoteattr("a", replacements={})"#,
+        r#"xml.tostringlist(xml.element("r"), codec="utf-8")"#,
+        r#"xml.dump(element=xml.element("r"))"#,
+        r#"xml.indent(xml.element("r"), prefix=" ")"#,
+        r#"xml.parse_file(path="out.xml")"#,
+        r#"xml.load(file="out.xml")"#,
+        r#"xml.XML(source="<a/>")"#,
+        r#"xml.fromstringlist(parts=["<a/>"])"#,
+    ] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4023");
+    }
+}
+
+#[test]
+fn xml_parse_error_attributes_and_iterator_arity_have_located_diagnostics() {
+    for (source, want) in [
+        (
+            r#"def main():
+    try:
+        xml.parse("<a>")
+    except xml.ParseError as err:
+        print(err.unknown)
+"#,
+            "ZAP4065",
+        ),
+        (
+            r#"def main():
+    for event, element, extra in xml.iterparse("out.xml"):
+        pass
+"#,
+            "ZAP4024",
+        ),
+    ] {
+        let (errs, parse, lex) = check_str(source);
+        assert!(parse.is_empty() && lex.is_empty());
+        assert!(
+            errs.iter()
+                .any(|err| err.code.to_string() == want && err.span.start < err.span.end),
+            "expected located {want}: {errs:?}"
+        );
+    }
+}
