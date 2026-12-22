@@ -48,6 +48,7 @@ fn lower(
         "_valid_name" => call_bool(lowerer, "zap_xml_valid_name", a),
         "_stream_new" => call_ret(lowerer, "zap_xml_stream_new", a, Ty::Bytes, false),
         "_stream_feed" => call_void(lowerer, "zap_xml_stream_feed", a, false),
+        "_stream_encoding" => call_void(lowerer, "zap_xml_stream_encoding", a, false),
         // Serializer helpers (text/attr escaping, fragment join).
         "_esc_text" => call_ret(lowerer, "zap_xml_esc_text", a, Ty::Ptr, false),
         "_esc_attr" => call_ret(lowerer, "zap_xml_esc_attr", a, Ty::Ptr, false),

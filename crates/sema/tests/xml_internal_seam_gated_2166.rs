@@ -50,6 +50,7 @@ fn every_underscore_primitive_is_unreachable_from_user_code() {
         ("_lex_fail", "xml._lex_fail(b\"fake\", \"error\")"),
         ("_stream_new", "xml._stream_new()"),
         ("_stream_feed", "xml._stream_feed(b\"fake\", b\"<a/>\", 0)"),
+        ("_stream_encoding", "xml._stream_encoding(b\"fake\", 1)"),
         ("_join", "xml._join(7)"),
     ];
     for (method, call) in calls {

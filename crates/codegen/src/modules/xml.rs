@@ -32,6 +32,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_xml_valid_name", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_xml_stream_new", &[], Some(p.into()));
     cg.declare_rt("zap_xml_stream_feed", &[p.into(), p.into(), i.into()], None);
+    cg.declare_rt("zap_xml_stream_encoding", &[p.into(), i.into()], None);
     // Serializer helpers: text / attribute-value escaping (the join reuses
     // zap_json_join).
     cg.declare_rt("zap_xml_esc_text", &[p.into()], Some(p.into()));

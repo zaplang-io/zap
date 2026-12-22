@@ -81,5 +81,8 @@ intentional divergence (a `D-00xx` line + a conformance case that pins it).
 Check raw names with default and prefixed namespace aliases, qualified
 attributes, optional lookup results, ordered attributes, and XML whitespace
 round-trips. Pin the documented depth limit, strict errors, the local namespace
-policy, and the difference between content and file entry points.
+policy, and the difference between content and file entry points. Cover
+borrowed stream ownership, selector and terminal parser errors, order of
+namespace events, fragmented byte encodings and aliases, and C14N 2.0 reference
+outputs for both text and multichunk file input.
 [XML parity decision](../decisions/stdlib/2106-xml-parity.md)

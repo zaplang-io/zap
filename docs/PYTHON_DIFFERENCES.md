@@ -1980,15 +1980,29 @@ types (#607) brings the surface closer to Python. The deferred/planned items (#6
 ## XML documents (#2106)
 
 ElementTree's content parser is available as `xml.fromstring` and
-`xml.parse`; use `xml.parse_file` for a path. Zap preserves raw tag prefixes
-and ordered declarations, and absent text is `""`. Parse and output depth
-are capped at 256 elements, and compact output uses `<tag/>`. Pull parsing
-currently accepts UTF-8. In the optional `retain_tree=False` mode, end events
-still see complete records, while the root releases completed direct children.
+`xml.parse`. Use `xml.parse_file` for a path. Zap preserves raw tag prefixes
+and ordered declarations, and absent text is `""`. Depth is capped at 256
+elements. Compact output uses `<tag/>`. Pull parsing supports the same byte
+encodings and declaration aliases as whole-document parsing. In
+`retain_tree=False` mode, the root releases completed direct children and
+their end events still carry complete records.
 
-`xml.ParseError` is a `ValueError` and carries the error code and position.
-Zap generates the diagnostics, which can vary from Expat in wording and
-location. A literal `encoding="unicode"` selects the text return type for
-`tostring` and `tostringlist`. Default-namespace output preserves attribute
-namespace prefixes. See the [XML guide](XML.md) for details and tracked
-follow-ups.
+`xml.ParseError` is a `ValueError` that carries a code and position.
+Zap's wording and exact locations can differ from Expat. A literal
+`encoding="unicode"` selects text for `tostring` and `tostringlist`.
+
+`ElementTree` search and traversal delegate to its optional root and raise
+`ValueError` on an empty tree. Parse and write use `stream=` for borrowed
+binary objects. `XMLParser.feed` takes bytes and `feed_text` takes decoded
+text, and one parser never mixes them. `encoding=` overrides the declared
+codec, and an unknown name raises `LookupError` at construction. A typed
+target receives an element snapshot at start and returns an element at close.
+Namespace callbacks come from a separate `namespace_target=` object.
+`TreeBuilder` calls comment and PI factories only for retained nodes. Pull
+namespace end events carry the binding.
+
+`canonicalize` returns a string even when writing to its optional
+`TextWriter`. It preserves literal markup characters in comment and PI data
+and trims only XML whitespace with `strip_text`. The supported profile covers
+comment inclusion and prefix rewriting. See the [XML guide](XML.md) for
+examples, the supported encoding names, and links to the follow-ups.

@@ -26,7 +26,7 @@ outlive the expression:
 | Store | Copy rule |
 |---|---|
 | collection element, dict key or value, set member, `deque` / `heap` push, `map` / comprehension / sort-key / `heapq.merge`-key results | always, unless the value is a tuple display just built on the heap in the same block |
-| struct field, tuple-display field, `Optional` payload | inline value struct or inline tuple (value struct: also on an lvalue read, as before) |
+| struct field, tuple-display field, `Optional` payload | inline value struct, inline tuple or interface pair (value struct: also on an lvalue read, as before). This includes the single-pointer `Optional.Some(...)` and enum-variant form (#2552). |
 | module global (initializer and reassignment) | always |
 | channel send | always (also interface and `Any` values) |
 | closure capture, a local persisted across `yield`, the yielded value, the running best key of `min` / `max(key=)` | inline aggregates |
