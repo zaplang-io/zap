@@ -1,9 +1,4 @@
-//! `yaml` module — runtime-symbol declarations (ticket #149, D-0063).
-//!
-//! `yaml.load`/`dump` are Zap prelude functions built on the existing json DOM
-//! helpers, so the only yaml-specific runtime symbol is the YAML -> JSON
-//! transpiler cursor (`zap_yaml_to_json`), which lives in the yaml section of
-//! `zaprt.c`. `str`/`bytes` values are pointers.
+//! YAML runtime symbols for the parser, exceptions and derive indentation.
 
 use inkwell::AddressSpace;
 
@@ -11,8 +6,22 @@ use super::Cg;
 
 pub(crate) fn declare_rt(cg: &mut Cg) {
     let p = cg.ctx.ptr_type(AddressSpace::default());
-    // yaml._to_json(s) -> str: transpile the supported YAML subset to JSON.
-    cg.declare_rt("zap_yaml_to_json", &[p.into()], Some(p.into()));
+    let i = cg.ctx.i64_type();
+    cg.declare_rt("zap_yaml_lex", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_yaml_quote",
+        &[p.into(), i.into(), i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_yaml_error_new",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_yaml_error_problem", &[p.into()], Some(p.into()));
+    for name in ["zap_yaml_error_line", "zap_yaml_error_column"] {
+        cg.declare_rt(name, &[p.into()], Some(i.into()));
+    }
     // @derive(Yaml) `to_yaml` block encoder: indent a nested child's YAML.
     cg.declare_rt("zap_yaml_indent", &[p.into(), p.into()], Some(p.into()));
 }

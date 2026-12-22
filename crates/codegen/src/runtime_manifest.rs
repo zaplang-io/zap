@@ -442,6 +442,41 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "libyaml/api.c",
+        text: include_str!("../../../third_party/libyaml/api.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "libyaml/parser.c",
+        text: include_str!("../../../third_party/libyaml/parser.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "libyaml/reader.c",
+        text: include_str!("../../../third_party/libyaml/reader.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "libyaml/scanner.c",
+        text: include_str!("../../../third_party/libyaml/scanner.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "libyaml/yaml.h",
+        text: include_str!("../../../third_party/libyaml/yaml.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "libyaml/yaml_private.h",
+        text: include_str!("../../../third_party/libyaml/yaml_private.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "libyaml/zap_libyaml.h",
+        text: include_str!("../../../third_party/libyaml/zap_libyaml.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/yaml.inc.c",
         text: include_str!("runtime/yaml.inc.c"),
         in_tu: true,

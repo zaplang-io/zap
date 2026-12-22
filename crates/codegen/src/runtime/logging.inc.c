@@ -1339,6 +1339,7 @@ static const char *zap_log_builtin_exception_name(int64_t type) {
         [ZAP_EXC_SUBPROCESS_ERROR] = "SubprocessError",
         [ZAP_EXC_CALLED_PROCESS_ERROR] = "CalledProcessError",
         [ZAP_EXC_TIMEOUT_EXPIRED] = "TimeoutExpired",
+        [ZAP_EXC_YAML_ERROR] = "YAMLError",
     };
     return type > 0 && (size_t)type < sizeof names / sizeof *names && names[type]
         ? names[type] : "Exception";

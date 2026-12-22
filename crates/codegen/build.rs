@@ -59,6 +59,8 @@ fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     rerun_for_runtime_fragments(&Path::new(&manifest_dir).join("src/runtime"));
 
+    rerun_for_runtime_fragments(&Path::new(&manifest_dir).join("../../third_party/libyaml"));
+
     // Embed every vendored SIMD-sort header (+ Highway's one needed `abort.cc`)
     // into the compiler, keyed by its path relative to `third_party/`.
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();

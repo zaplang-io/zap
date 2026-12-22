@@ -399,8 +399,14 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         "dumps",
         &["obj", "indent", "separators", "sort_keys", "ensure_ascii"],
     ),
-    ("yaml", "load", &["s"]),
-    ("yaml", "dump", &["v"]),
+    ("yaml", "load", &["stream"]),
+    ("yaml", "safe_load", &["stream"]),
+    ("yaml", "load_all", &["stream"]),
+    ("yaml", "safe_load_all", &["stream"]),
+    ("yaml", "dump", YAML_DUMP_PARAMS),
+    ("yaml", "safe_dump", YAML_DUMP_PARAMS),
+    ("yaml", "dump_all", YAML_DUMP_ALL_PARAMS),
+    ("yaml", "safe_dump_all", YAML_DUMP_ALL_PARAMS),
     // ---- logging (ticket #101): level-tagged record emitters ----
     ("logging", "warn", &["msg", "exc_info", "extra"]),
     ("logging", "fatal", &["msg", "exc_info", "extra"]),
@@ -2257,9 +2263,44 @@ pub fn decimal_quantize_keyword(name: &str) -> &str {
     }
 }
 
+const YAML_DUMP_PARAMS: &[&str] = &[
+    "data",
+    "stream",
+    "sort_keys",
+    "default_flow_style",
+    "indent",
+    "width",
+    "allow_unicode",
+    "explicit_start",
+    "explicit_end",
+];
+const YAML_DUMP_ALL_PARAMS: &[&str] = &[
+    "documents",
+    "stream",
+    "sort_keys",
+    "default_flow_style",
+    "indent",
+    "width",
+    "allow_unicode",
+    "explicit_start",
+    "explicit_end",
+];
+
 /// The [`SeamDefault`] for `(module, method, param)`, or `None` when the
 /// parameter has no default (an interior hole there is an error, as before).
 pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<SeamDefault> {
+    if module == "yaml" && matches!(method, "dump" | "safe_dump" | "dump_all" | "safe_dump_all") {
+        return match param {
+            "stream" => Some(SeamDefault::None),
+            "sort_keys" => Some(SeamDefault::Bool(true)),
+            "default_flow_style" | "allow_unicode" | "explicit_start" | "explicit_end" => {
+                Some(SeamDefault::Bool(false))
+            }
+            "indent" => Some(SeamDefault::Int("2")),
+            "width" => Some(SeamDefault::Int("80")),
+            _ => None,
+        };
+    }
     SEAM_METHOD_DEFAULTS
         .iter()
         .find(|(m, me, p, _)| *m == module && *me == method && *p == param)
@@ -2271,6 +2312,7 @@ pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
         ("json", "dumps" | "load") => Some(1),
         ("json", "dump" | "raw_decode") => Some(2),
+        ("yaml", "dump" | "safe_dump" | "dump_all" | "safe_dump_all") => Some(2),
         ("base64", "a85encode" | "a85decode") => Some(1),
         ("gzip", "open") => Some(3),
         ("random", "sample" | "choices") | ("gzip", "compress") => Some(2),
@@ -2391,6 +2433,8 @@ pub fn random_generator_option(method: &str, name: &str) -> bool {
 pub fn seam_param_index(module: &str, method: &str, params: &[&str], name: &str) -> Option<usize> {
     let name = match (module, method, name) {
         ("random", "seed", "n") => "a",
+        ("yaml", "load" | "safe_load", "s") => "stream",
+        ("yaml", "dump" | "safe_dump", "v") => "data",
         ("statistics", "covariance" | "correlation" | "linear_regression", "xs") => "x",
         ("statistics", "covariance" | "correlation" | "linear_regression", "ys") => "y",
         ("statistics", _, "xs") => "data",

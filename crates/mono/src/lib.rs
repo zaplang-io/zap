@@ -305,6 +305,7 @@ struct Mono<'a> {
     /// the paths that pass no types (most tests, `lower_module` without a map),
     /// in which case behaviour is exactly as before.
     types: &'a TypeMap,
+    serde_module_aliases: HashMap<&'a str, &'a str>,
     /// Generic type-parameter name lists, keyed by type name.
     params: HashMap<String, Vec<String>>,
     /// Generic struct declarations by name.
@@ -1206,27 +1207,40 @@ fn opt_type_eq(a: Option<&Type>, b: Option<&Type>) -> bool {
     }
 }
 
-fn is_json_dump_callee(callee: &Expr, env: &Env) -> bool {
-    matches!(callee, Expr::Attr { base, name, .. }
-        if matches!(base.as_ref(), Expr::Name(module, _) if module == "json" && env.lookup(module).is_none())
-            && matches!(name.as_str(), "dump" | "dumps"))
+/// The `(module, function)` a `json.f` / `yaml.f` callee names, with an import
+/// alias resolved. A local that shadows the module is not one.
+fn serde_callee<'a>(
+    callee: &'a Expr,
+    env: &Env,
+    module_aliases: &HashMap<&str, &'a str>,
+) -> Option<(&'a str, &'a str)> {
+    let Expr::Attr { base, name, .. } = callee else {
+        return None;
+    };
+    let Expr::Name(module, _) = base.as_ref() else {
+        return None;
+    };
+    if env.lookup(module).is_some() {
+        return None;
+    }
+    let module = module_aliases
+        .get(module.as_str())
+        .copied()
+        .unwrap_or(module);
+    Some((module, name))
 }
 
-/// The index of the value argument of `json.dump` / `json.dumps`: the one named
-/// `obj` (#2520), else the first positional argument.
-fn json_value_arg(args: &[Arg]) -> Option<usize> {
+/// The index of the argument bound to the first parameter of `module.name`,
+/// positionally or by keyword.
+fn seam_first_arg(module: &str, name: &str, args: &[Arg]) -> Option<usize> {
+    let params = zapc_syntax::seam_sigs::seam_method_params(module, name)?;
     args.iter()
-        .position(|a| a.name.as_deref() == Some(json_dump_value_param()))
-        .or_else(|| args.iter().position(|a| a.name.is_none()))
-        .filter(|&i| args[i].name.is_some() || i == 0)
-}
-
-/// The keyword that names the value of `json.dump` / `json.dumps`: the first
-/// parameter of their `seam_sigs` rows, CPython's `obj` (#2520).
-fn json_dump_value_param() -> &'static str {
-    zapc_syntax::seam_sigs::seam_method_params("json", "dumps")
-        .and_then(|params| params.first().copied())
-        .unwrap_or("obj")
+        .position(|a| {
+            a.name.as_deref().is_some_and(|keyword| {
+                zapc_syntax::seam_sigs::seam_param_index(module, name, params, keyword) == Some(0)
+            })
+        })
+        .or_else(|| args.first().filter(|a| a.name.is_none()).map(|_| 0))
 }
 
 /// Wrap encoded JSON text for the formatter (`__JsonText(text)`).
@@ -1236,18 +1250,18 @@ fn json_text(text: Expr, span: Span) -> Expr {
 
 /// Encode a `None`, list, tuple or dict literal as JSON text in source order,
 /// wrapped for the formatter. A non-literal element is encoded by the generic
-/// `__json_native`, whose type argument is inferred from the element, so a
+/// `native` adapter, whose type argument is inferred from the element, so a
 /// nested empty literal or a `None` element needs no element type. Spreads keep
 /// the literal as it was.
-fn json_literal(expr: &Expr) -> Option<Expr> {
-    json_literal_text(expr).map(|text| json_text(text, expr_span(expr)))
+fn json_literal(expr: &Expr, native: &str) -> Option<Expr> {
+    json_literal_text(expr, native).map(|text| json_text(text, expr_span(expr)))
 }
 
-fn json_literal_text(expr: &Expr) -> Option<Expr> {
-    fn leaf(expr: &Expr) -> Expr {
-        json_literal_text(expr)
-            .unwrap_or_else(|| positional_call("__json_native", expr.clone(), expr_span(expr)))
-    }
+fn json_literal_text(expr: &Expr, native: &str) -> Option<Expr> {
+    let leaf = |expr: &Expr| -> Expr {
+        json_literal_text(expr, native)
+            .unwrap_or_else(|| positional_call(native, expr.clone(), expr_span(expr)))
+    };
     match expr {
         Expr::None(at) => Some(Expr::Str {
             value: "null".to_string(),
@@ -1353,6 +1367,20 @@ impl<'a> Mono<'a> {
     fn new(module: &'a Module, types: &'a TypeMap) -> Mono<'a> {
         let mut m = Mono {
             types,
+            serde_module_aliases: module
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Import(zapc_syntax::ast::Import::Module {
+                        path,
+                        alias: Some(alias),
+                        ..
+                    }) if matches!(path.as_str(), "json" | "yaml") => {
+                        Some((alias.as_str(), path.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect(),
             params: HashMap::new(),
             gstructs: HashMap::new(),
             genums: HashMap::new(),
@@ -1771,7 +1799,9 @@ impl Mono<'_> {
         }
 
         match args {
-            [ty] if func == "__json_native" => format!("{func}${}", json_type_key(ty)),
+            [ty] if matches!(func, "__json_native" | "__yaml_native") => {
+                format!("{func}${}", json_type_key(ty))
+            }
             _ => self.mangle_name(func, args),
         }
     }
@@ -6141,19 +6171,33 @@ impl Mono<'_> {
         // number literals need no element type, and let each non-literal leaf
         // infer its own `__json_native[T]` adapter (#1810).
         let json_literal_args;
-        let args = if is_json_dump_callee(callee, env) {
-            match json_value_arg(args) {
-                Some(i) => match json_literal(&args[i].value) {
-                    Some(dom) => {
-                        let mut rebuilt = args.to_vec();
-                        rebuilt[i].value = dom;
-                        json_literal_args = rebuilt;
-                        &json_literal_args[..]
-                    }
-                    None => args,
-                },
-                None => args,
+        let serde = serde_callee(callee, env, &self.serde_module_aliases);
+        let serde_value_index = match serde {
+            Some((module @ "json", name @ ("dump" | "dumps")))
+            | Some((module @ "yaml", name @ ("dump" | "safe_dump"))) => {
+                seam_first_arg(module, name, args)
             }
+            _ => None,
+        };
+        // YAML reports the shared encoder's failures as its own.
+        let serde_native = match serde {
+            Some(("yaml", _)) => "__yaml_native",
+            _ => "__json_native",
+        };
+        let yaml_stream_index = match serde {
+            Some((
+                module @ "yaml",
+                name @ ("load" | "safe_load" | "load_all" | "safe_load_all"),
+            )) => seam_first_arg(module, name, args),
+            _ => None,
+        };
+        let args = if let Some((i, dom)) = serde_value_index
+            .and_then(|i| json_literal(&args[i].value, serde_native).map(|dom| (i, dom)))
+        {
+            let mut rebuilt = args.to_vec();
+            rebuilt[i].value = dom;
+            json_literal_args = rebuilt;
+            &json_literal_args[..]
         } else {
             args
         };
@@ -6209,36 +6253,54 @@ impl Mono<'_> {
             });
         }
 
-        if matches!(callee, Expr::Attr { base, name, .. }
-            if matches!(base.as_ref(), Expr::Name(module, _) if module == "json" && env.lookup(module).is_none())
-                && matches!(name.as_str(), "dump" | "dumps"))
-        {
-            if let Some((i, _)) = nargs
-                .iter()
-                .enumerate()
-                // The value is the first declared seam parameter (`obj`,
-                // #2520), positional or by keyword.
-                .find(|(i, a)| {
-                    a.name.as_deref() == Some(json_dump_value_param())
-                        || (*i == 0 && a.name.is_none())
-                })
-            {
+        // `bytes` and an opaque `io.Reader` handle share one IR type, so this is
+        // the last pass that can tell them apart: read a reader to EOF here and
+        // let the lowerer treat what is left as text. The pass's own type comes
+        // first because it is the concrete one inside a generic instance.
+        // Sema's covers a direct `io.reader(fd)`, and a use narrowed from
+        // `Optional[io.Reader]`.
+        if let Some(i) = yaml_stream_index {
+            let cty = &argpairs[i].1;
+            let sema = self.types.type_at(expr_span(&args[i].value));
+            let is_reader = match cty {
+                CTy::Ty(Type::Named { name, .. }) if name != "Optional" => name == "io.Reader",
+                _ => matches!(
+                    sema,
+                    Some(SemaTy::IoHandle(zapc_sema_types::IoHandleKind::Reader))
+                ),
+            };
+            if is_reader {
                 let at = nargs[i].span;
                 let value = &mut nargs[i].value;
-                let cty = &argpairs[i].1;
-                // A `JsonValue` goes to the DOM writer and literal text built
-                // above is already wrapped; any other statically typed value is
-                // encoded by its `__json_native[T]` instance. A value of unknown
-                // type is left for the lowerer, which rejects it.
-                match cty {
-                    CTy::Ty(Type::Named { name, .. })
-                        if name == "JsonValue" || name == "__JsonText" => {}
-                    CTy::Ty(ty) => {
-                        let instance = self.request_func("__json_native", std::slice::from_ref(ty));
-                        *value = json_text(positional_call(&instance, value.clone(), at), at);
-                    }
-                    CTy::Unknown | CTy::NoneLit => {}
+                *value = positional_call("__yaml_read_reader", value.clone(), at);
+                argpairs[i].1 = self.prim("str");
+            } else if matches!(cty, CTy::Unknown)
+                && !self.types.is_empty()
+                && matches!(sema, None | Some(SemaTy::Unknown))
+            {
+                // Guessing `bytes` would parse a reader's handle as YAML.
+                return Err(err(
+                    "yaml: cannot determine the static type of this stream; assign it to a typed variable first",
+                ));
+            }
+        }
+
+        if let Some(i) = serde_value_index {
+            let at = nargs[i].span;
+            let value = &mut nargs[i].value;
+            let cty = &argpairs[i].1;
+            // A `JsonValue` goes to the DOM writer and literal text built
+            // above is already wrapped; any other statically typed value is
+            // encoded by its `serde_native[T]` instance. A value of unknown
+            // type is left for the lowerer, which rejects it.
+            match cty {
+                CTy::Ty(Type::Named { name, .. })
+                    if name == "JsonValue" || name == "__JsonText" => {}
+                CTy::Ty(ty) => {
+                    let instance = self.request_func(serde_native, std::slice::from_ref(ty));
+                    *value = json_text(positional_call(&instance, value.clone(), at), at);
                 }
+                CTy::Unknown | CTy::NoneLit => {}
             }
         }
 
