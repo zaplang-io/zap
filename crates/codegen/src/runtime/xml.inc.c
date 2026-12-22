@@ -11,8 +11,7 @@
  * tokenizer (D-0059). The high-level tree build (`xml.parse`) and serialize walk
  * (`xml.dumps`) are Zap prelude functions that drive this cursor, so the runtime
  * never depends on the XmlElement layout. The tokenizer checks lexical XML
- * rules, skips comments and processing instructions, and reports DOCTYPE and
- * CDATA so the builder can enforce the document grammar. Byte input is decoded
+ * rules and reports comments, processing instructions, DOCTYPE and CDATA so the builder can enforce the document grammar. Byte input is decoded
  * before tokenization. Pull input uses the same tokenizer after a readiness
  * probe has found a complete lexical unit. See docs/XML.md.
  * ======================================================================== */
@@ -33,6 +32,8 @@ enum {
     ZAP_XTOK_DOCTYPE = 8,
     ZAP_XTOK_SPACE = 9,
     ZAP_XTOK_NEED = 10,
+    ZAP_XTOK_COMMENT = 11,
+    ZAP_XTOK_PI = 12,
     ZAP_XTOK_ERR = -1
 };
 
@@ -840,18 +841,29 @@ int64_t zap_xml_lex_next(void *h) {
                 return zap_xml_bad_code(lx, i, ZAP_XML_MISPLACED_DECL, "XML declaration must be at the start");
             if (j == target || (j < n && !zap_xml_is_ws(d[j]) && !zap_xml_match(d, n, j, "?>")))
                 return zap_xml_bad(lx, j, "invalid processing instruction");
+            int64_t name_end = j;
+            int64_t data_start = zap_xml_skip_ws(d, n, j);
+            j = data_start;
             while (j < n && !zap_xml_match(d, n, j, "?>")) j++;
             if (j == n) return zap_xml_bad_code(lx, i, ZAP_XML_UNCLOSED_TOKEN, "unterminated processing instruction");
+            lx->nmoff = target;
+            lx->nmlen = name_end - target;
+            lx->vloff = data_start;
+            lx->vllen = j - data_start;
+            lx->has_ent = 0;
             lx->pos = j + 2;
-            continue;
+            return lx->kind = ZAP_XTOK_PI;
         }
         if (zap_xml_match(d, n, i, "<!--")) {
             int64_t j = i + 4;
             while (j < n && !zap_xml_match(d, n, j, "--")) j++;
             if (!zap_xml_match(d, n, j, "-->"))
                 return zap_xml_bad(lx, j, "invalid or unterminated comment");
+            lx->vloff = i + 4;
+            lx->vllen = j - lx->vloff;
+            lx->has_ent = 0;
             lx->pos = j + 3;
-            continue;
+            return lx->kind = ZAP_XTOK_COMMENT;
         }
         if (zap_xml_match(d, n, i, "<![CDATA[")) {
             int64_t cs = i + 9;

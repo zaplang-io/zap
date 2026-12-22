@@ -258,6 +258,45 @@ static void check_encoded_values(void) {
     assert(scan(utf16, sizeof utf16 - 1) == ZAP_XTOK_ERR);
 }
 
+static void check_misc_tokens(void) {
+    const char doc[] = "<?xml version='1.0'?><?pre ?>\n<!--a\r\nb--><r><?in  &raw; ?></r><!--end-->";
+    const int64_t expected[] = {ZAP_XTOK_PI, ZAP_XTOK_SPACE, ZAP_XTOK_COMMENT, ZAP_XTOK_OPEN,
+                                ZAP_XTOK_SCLOSE, ZAP_XTOK_PI, ZAP_XTOK_CLOSE, ZAP_XTOK_COMMENT};
+    for (size_t step = 1; step < sizeof doc; step++) {
+        ZapXmlLex *cursor = zap_xml_stream_new();
+        size_t count = 0;
+        for (size_t pos = 0; pos < sizeof doc - 1;) {
+            size_t size = sizeof doc - 1 - pos;
+            if (size > step) size = step;
+            zap_xml_stream_feed(cursor, zap_str_new(doc + pos, (int64_t)size), 0);
+            pos += size;
+            int64_t token;
+            while ((token = zap_xml_lex_next(cursor)) != ZAP_XTOK_NEED) {
+                assert(count < sizeof expected / sizeof *expected);
+                assert(token == expected[count]);
+                if (count == 0 || count == 5) {
+                    ZapStr *name = zap_xml_lex_name(cursor);
+                    ZapStr *value = zap_xml_lex_value(cursor);
+                    assert(!strcmp(name->data, count == 0 ? "pre" : "in"));
+                    assert(!strcmp(value->data, count == 0 ? "" : "&raw; "));
+                }
+                if (count == 2 || count == 7) {
+                    ZapStr *value = zap_xml_lex_value(cursor);
+                    assert(!strcmp(value->data, count == 2 ? "a\nb" : "end"));
+                }
+                count++;
+            }
+        }
+        zap_xml_stream_feed(cursor, zap_str_new("", 0), 1);
+        assert(zap_xml_lex_next(cursor) == ZAP_XTOK_END);
+        assert(count == sizeof expected / sizeof *expected);
+        reset_allocations();
+    }
+    const char *bad[] = {"<r/><!--x--z-->", "<r/><?x no-end", "<r/><? bad?>", "<r/><?XML?>"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+        assert(scan(bad[i], strlen(bad[i])) == ZAP_XTOK_ERR);
+}
+
 static void check_location(void) {
     const char xml[] = "<aa>\r\n  <b/";
     ZapXmlLex *cursor = zap_xml_lex_new(zap_str_new(xml, sizeof xml - 1), 1);
@@ -302,5 +341,6 @@ int main(void) {
     check_encoded_values();
     check_stream_bom();
     check_stream_encodings();
+    check_misc_tokens();
     return 0;
 }

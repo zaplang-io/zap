@@ -735,7 +735,55 @@ def xml_inherited_prefix_mutation():
     assert copy.find("bare").unwrap().get_attr("{urn:old}a").unwrap() == "updated"
     assert copy.find("{urn:old}both").unwrap().get_attr("{urn:old}a").unwrap() == "x"
 
+def xml_extended_pull_events():
+    auto input = b"<?pre?><a xmlns:p='urn:p' xmlns='urn:d'>x<!--inner--><p:b xmlns:p='urn:q' xmlns=''/><?post raw&x?></a><!--after-->"
+    list[str] kinds = ["start", "end", "start-ns", "end-ns", "comment", "pi"]
+    auto parser = xml.XMLPullParser(events=kinds, retain_tree=False)
+    list[str] events = []
+    for i in range(len(input)):
+        parser.feed(input[i:i + 1])
+        for kind, payload in parser.read_events():
+            auto binding = payload.namespace_binding()
+            if binding.is_some():
+                auto ns = binding.unwrap()
+                events.append(kind + ":" + ns.prefix + "=" + ns.uri)
+            else:
+                events.append(kind + ":" + payload.name + ":" + payload.text)
+    auto root = parser.close()
+    assert len(root) == 0 and root.text == "x"
+    assert events == [
+        "pi:pre:", "start-ns:p=urn:p", "start-ns:=urn:d", "start:a:",
+        "comment::inner", "start-ns:p=urn:q", "start-ns:=", "start:p:b:",
+        "end:p:b:", "end-ns:=", "end-ns:p=urn:q", "pi:post:raw&x",
+        "end:a:x", "end-ns:=urn:d", "end-ns:p=urn:p", "comment::after",
+    ]
+    bool unknown = False
+    try:
+        xml.XMLPullParser(events=["comment", "invalid"])
+    except ValueError:
+        unknown = True
+    assert unknown
+    auto mutable = xml.XMLPullParser(events=["start", "end-ns"])
+    mutable.feed(b"<r xmlns:p='urn:p'>")
+    mutable.read_events()[0][1].clear()
+    mutable.feed(b"</r>")
+    assert mutable.read_events()[0][1].namespace_binding().unwrap().uri == "urn:p"
+    mutable.close()
+    auto dir = fs.mkdtemp()
+    auto path = dir + "/events.xml"
+    try:
+        with open(path, "wb") as file:
+            file.write_bytes(input)
+        list[str] seen = []
+        for kind, payload in xml.iterparse(path, events=["comment", "pi", "start-ns"]):
+            seen.append(kind + ":" + payload.name)
+        assert seen == ["pi:pre", "start-ns:p", "start-ns:", "comment:", "start-ns:p", "start-ns:", "pi:post", "comment:"]
+    finally:
+        os.remove(path)
+        os.rmdir(dir)
+
 def main():
+    xml_extended_pull_events()
     xml_inherited_prefix_mutation()
     xml_review_errors()
     xml_review_output()

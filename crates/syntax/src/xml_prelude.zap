@@ -8,6 +8,10 @@ struct XmlAttr:
     str value
     str namespace = ""
 
+struct XmlNamespaceBinding:
+    str prefix
+    str uri
+
 struct XmlElement:
     str name
     str namespace
@@ -81,6 +85,11 @@ struct XmlElement:
         for attr in self.attrs:
             if __xml_matches(attr.name, attr.namespace, query):
                 return Optional.Some(attr.value)
+        return Optional.None
+
+    def namespace_binding(self) -> Optional[XmlNamespaceBinding]:
+        if self._kind == "namespace":
+            return Optional.Some(XmlNamespaceBinding(prefix=self.name, uri=self.namespace))
         return Optional.None
 
     def get_text(self) -> str:
@@ -392,6 +401,7 @@ struct XmlBuildFrame:
     int64 name_offset
     list[int64] attr_offsets = []
     Optional[XmlElement] last_child = None
+    list[XmlNamespaceBinding] namespaces = []
 
     def finish_text(self):
         if len(self.text) == 0:
@@ -484,8 +494,31 @@ struct XmlBuildState:
         if self.events.is_some() and event in self.events.unwrap():
             self.queue.unwrap().append((event, node))
 
+    def save_namespaces(self, XmlBuildFrame frame):
+        if self.events.is_none():
+            return
+        auto events = self.events.unwrap()
+        if "start-ns" not in events and "end-ns" not in events:
+            return
+        for attr in frame.node.attrs:
+            if attr.namespace == "http://www.w3.org/2000/xmlns/":
+                auto prefix = "" if attr.name == "xmlns" else attr.name[6:]
+                frame.namespaces.append(XmlNamespaceBinding(prefix=prefix, uri=attr.value))
+
+    def emit_namespaces(self, str event, XmlBuildFrame frame, bool reverse):
+        if self.events.is_none() or event not in self.events.unwrap():
+            return
+        auto definitions = frame.namespaces
+        for i in range(len(definitions)):
+            auto binding = definitions[len(definitions) - i - 1 if reverse else i]
+            auto payload = __xml_raw_element(binding.prefix)
+            payload._kind = "namespace"
+            payload.namespace = binding.uri
+            self.emit(event, payload)
+
     def end(self, XmlBuildFrame frame):
         self.emit("end", frame.node)
+        self.emit_namespaces("end-ns", frame, True)
         self.frames.pop()
         # Keep an entire record available through its end event. Only completed
         # direct children of the document root are released.
@@ -493,6 +526,14 @@ struct XmlBuildState:
             self.frames[0].node.children.pop()
 
     def accept(self, xml.Cursor c, int64 kind):
+        if kind == 11 or kind == 12:
+            auto event = "comment" if kind == 11 else "pi"
+            if self.events.is_some() and event in self.events.unwrap():
+                auto node = __xml_raw_element("" if kind == 11 else xml._lex_name(c))
+                node._kind = event
+                node.text = xml._lex_value(c)
+                self.emit(event, node)
+            return
         auto count = len(self.frames)
         if count == 0:
             if kind == 9:
@@ -533,6 +574,8 @@ struct XmlBuildState:
             frame.node.attrs.append(XmlAttr(name=name, value=xml._lex_value(c)))
         elif kind == 3 or kind == 4:
             frame.bind(c)
+            self.save_namespaces(frame)
+            self.emit_namespaces("start-ns", frame, False)
             self.emit("start", frame.node)
             if kind == 4:
                 self.end(frame)
@@ -1393,7 +1436,7 @@ def __xml_pull_parser(
 ) -> XmlPullParser:
     auto kinds = events.unwrap_or(["end"]).copy()
     for event in kinds:
-        if event != "start" and event != "end":
+        if event not in {"start", "end", "start-ns", "end-ns", "comment", "pi"}:
             raise ValueError("unknown XML event " + event)
     list[(str, XmlElement)] queue = []
     auto state = XmlBuildState(
