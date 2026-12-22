@@ -125,22 +125,55 @@ fn verify_code_is_optional_int() {
 }
 
 // ---------------------------------------------------------------------------
-// The ssl-specific accessors are NOT typed on a non-TLS binding: they fall
-// through to the permissive `Unknown`, so the `$ssl_error$` gate is what turns
-// `verify_code` into an `Optional[int64]`. The contrast: on a TLS binding
-// `int64 code = e.verify_code` is a type error (Optional != int64,
-// `verify_code_is_optional_int` above); on a non-TLS binding the same assignment
-// type-checks because the accessor is `Unknown` there.
+// The ssl-specific accessors exist only on a TLS binding. A plain `OSError`
+// binding is a typed built-in exception (errno/strerror/filename/filename2), so
+// reading `verify_code` on it is a located ZAP4065 in sema (#2536), matching
+// lowering's `lower_exc_attr`, which only offers the ssl accessors under
+// `tls.SSLError`. CPython raises `AttributeError` for the same read.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn verify_code_untyped_on_os_error_binding() {
-    // A plain OSError binding has errno/strerror but NOT the ssl accessors, so
-    // `e.verify_code` is `Unknown` (assignable to int64), unlike the SSL binding.
-    assert_ok(
-        "def f():\n    try:\n        auto x = 1\n    \
-         except OSError as e:\n        int64 c = e.verify_code\n",
+#[track_caller]
+fn assert_missing_attr(src: &str, class: &str, attr: &str) {
+    let errs = sema_errors(src);
+    let want = format!("exception '{class}' has no attribute '{attr}'");
+    assert_eq!(
+        errs,
+        vec![("ZAP4065".to_string(), want)],
+        "expected exactly one located ZAP4065"
     );
+}
+
+#[test]
+fn verify_code_rejected_on_os_error_binding() {
+    assert_missing_attr(
+        "def f():\n    try:\n        auto x = 1\n    \
+         except OSError as e:\n        auto c = e.verify_code\n",
+        "OSError",
+        "verify_code",
+    );
+}
+
+#[test]
+fn verify_message_and_reason_rejected_on_os_error_subclass_binding() {
+    for attr in ["verify_message", "reason"] {
+        assert_missing_attr(
+            &format!(
+                "def f():\n    try:\n        auto x = 1\n    \
+                 except ConnectionRefusedError as e:\n        auto m = e.{attr}\n"
+            ),
+            "ConnectionRefusedError",
+            attr,
+        );
+    }
+}
+
+#[test]
+fn os_error_fields_still_typed_on_ssl_binding() {
+    // The TLS binding inherits the OSError accessors alongside its own.
+    assert_ok(&format!(
+        "{TRY}    except tls.SSLCertVerificationError as e:\n        \
+         auto n = e.errno\n        auto s = e.strerror\n        auto v = e.verify_message\n"
+    ));
 }
 
 #[test]

@@ -13015,6 +13015,31 @@ static PollDesc *np_pd_alloc(int fd) {
     return pd;
 }
 
+/* Link a waiter into the scope-cancellation and deadline registry. Windows
+ * process operations use the same waiter without registering an AFD socket. */
+static void np_link_pd(PollDesc *pd) {
+    zap_np_lock(&g_np_mu);
+    pd->all_next = g_np_all;
+    if (g_np_all) {
+        g_np_all->all_prev = pd;
+    }
+    g_np_all = pd;
+    zap_np_unlock(&g_np_mu);
+}
+
+#if defined(ZAP_NETPOLL_IOCP)
+static PollDesc *np_open_completion(void) {
+    if (np_ensure() != 0) {
+        return NULL;
+    }
+    PollDesc *pd = np_pd_alloc(-1);
+    if (pd) {
+        np_link_pd(pd);
+    }
+    return pd;
+}
+#endif
+
 /* ---- public internal ABI -------------------------------------------------- */
 /* Register `fd` for readiness polling; returns an opaque descriptor, or NULL if
  * the netpoller is unavailable (non-Linux v1) or registration failed. The caller
@@ -13032,14 +13057,7 @@ void *zap_netpoll_open(int64_t fd) {
      * `int fd` field above truncates; the IOCP backend uses the full handle (Q3). */
     pd->sock = (uint64_t)fd;
 #endif
-    zap_np_lock(&g_np_mu);
-    pd->all_prev = NULL;
-    pd->all_next = g_np_all;
-    if (g_np_all) {
-        g_np_all->all_prev = pd;
-    }
-    g_np_all = pd;
-    zap_np_unlock(&g_np_mu);
+    np_link_pd(pd);
     if (np_backend_add(pd) != 0) {
         zap_np_lock(&g_np_mu);
         np_all_remove_locked(pd);

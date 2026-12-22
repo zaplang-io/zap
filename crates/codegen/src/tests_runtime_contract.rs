@@ -12,9 +12,12 @@ use super::*;
 /// fail only in full/arm64 CI or `zap test --doc`:
 ///   1. every file under `src/runtime/` has a manifest row (added a file,
 ///      forgot the manifest → embed/write/hash would silently skip it);
-///   2. every `.inc.c` manifest row is `#include`d by `zaprt.c` (embedded but
-///      never compiled into the TU);
-///   3. every `#include "runtime/…"` in `zaprt.c` has a manifest row (compiled
+///   2. every `.inc.c` manifest row is reachable from `zaprt.c` — `#include`d
+///      by it directly, or by an already-reachable `.inc.c` fragment through a
+///      path relative to that fragment's folder (embedded but never compiled
+///      into the TU otherwise);
+///   3. every `#include "runtime/…"` in `zaprt.c`, and every `.inc.c` include
+///      inside a fragment, has a manifest row (compiled
 ///      but never written beside `zaprt.c` → a compile failure only where `cc`
 ///      actually runs).
 ///
@@ -70,8 +73,50 @@ fn runtime_manifest_matches_disk_and_includes() {
         }
     }
 
-    // (2) every `.inc.c` row is #included by zaprt.c; (3) every runtime/ include
-    // in zaprt.c is a manifest row. Non-empty texts throughout.
+    // (2) every `.inc.c` row is reachable through the include tree rooted at
+    // zaprt.c: either zaprt.c `#include "runtime/X"`s it, or an already-reachable
+    // `.inc.c` fragment `#include`s it by a path relative to its own directory
+    // (`os_fs.inc.c` → `"process_windows.inc.c"`, #2535). (3) every runtime/
+    // include in zaprt.c, and every `.inc.c` include inside a fragment, is a
+    // manifest row. Non-empty texts throughout.
+    fn fragment_includes(text: &str, dir: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("#include \""))
+            .filter_map(|rest| rest.strip_suffix('"'))
+            .filter(|p| p.ends_with(".inc.c"))
+            .map(|p| format!("{dir}{p}"))
+            .collect()
+    }
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    let mut frontier: Vec<String> = Vec::new();
+    for f in runtime_manifest::RUNTIME_FRAGMENTS {
+        if RUNTIME_C.contains(&format!("#include \"{}\"", f.path))
+            && reachable.insert(f.path.to_string())
+        {
+            frontier.push(f.path.to_string());
+        }
+    }
+    while let Some(parent) = frontier.pop() {
+        let Some(pf) = runtime_manifest::RUNTIME_FRAGMENTS
+            .iter()
+            .find(|f| f.path == parent)
+        else {
+            continue;
+        };
+        if !pf.path.ends_with(".inc.c") {
+            continue;
+        }
+        let dir = &pf.path[..pf.path.rfind('/').map_or(0, |i| i + 1)];
+        for child in fragment_includes(pf.text, dir) {
+            assert!(
+                manifest_paths.contains(&child),
+                "{parent} `#include`s {child} but it has no RUNTIME_FRAGMENTS row"
+            );
+            if reachable.insert(child.clone()) {
+                frontier.push(child);
+            }
+        }
+    }
     for f in runtime_manifest::RUNTIME_FRAGMENTS {
         assert!(
             !f.text.is_empty(),
@@ -79,14 +124,21 @@ fn runtime_manifest_matches_disk_and_includes() {
             f.path
         );
         if f.path.ends_with(".inc.c") {
-            let needle = format!("#include \"{}\"", f.path);
             assert!(
-                RUNTIME_C.contains(&needle),
-                "fragment {} is in the manifest but zaprt.c never `{needle}`s it",
+                reachable.contains(f.path),
+                "fragment {} is in the manifest but neither zaprt.c (`#include \"{}\"`) \
+                 nor any included fragment `#include`s it",
+                f.path,
                 f.path
             );
         }
     }
+    // The nested include this contract admits must stay nested: os_fs.inc.c
+    // pulls the Windows process fragment in after its shared ZapPopen helpers.
+    assert!(
+        reachable.contains("runtime/process_windows.inc.c"),
+        "runtime/process_windows.inc.c must be reachable from zaprt.c (#2535)"
+    );
     for line in RUNTIME_C.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("#include \"runtime/") {

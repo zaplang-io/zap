@@ -141,7 +141,8 @@ default, capture on request).
 
 10. **Windows.** The run family keeps temp-file capture and gains the stream
     specs, `env` replacement and `executable`. Streaming `Popen` on Windows is
-    tracked in #2535 (a sub-issue of #2058).
+    added in [#2535](2535-windows-process-streams.md), which supersedes the
+    temp-file capture model in this item.
 
 ## Consequences
 

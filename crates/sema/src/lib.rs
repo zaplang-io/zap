@@ -1324,6 +1324,7 @@ fn is_os_error_type(name: &str) -> bool {
             | "IsADirectoryError"
             | "NotADirectoryError"
             | "ResponseTooLargeError"
+            | "TimeoutError"
             | "HTTPError"
             // #2394: the connection-error subtree + resolver error are ⊂ OSError
             // and carry `errno`, so `except ConnectionRefusedError as e:` (etc.)
@@ -1460,20 +1461,53 @@ fn is_exception_type(name: &str) -> bool {
     )
 }
 
-/// The direct parent of a built-in exception class (#2070), mirroring the
-/// runtime's `zap_exception_parent` (zaprt.c) so the checker agrees with what
-/// `except` catches. `BaseException` is the root (`None`).
 /// Built-in exception classes whose caught binding is typed by its class, so
-/// `e.<field>` reads a structured attribute: `json.JSONDecodeError` and the
-/// `process` failures (#2053).
+/// `e.<field>` reads a structured attribute.
 fn has_typed_exception_fields(name: &str) -> bool {
-    matches!(
-        name,
-        "json.JSONDecodeError"
-            | "yaml.YAMLError"
-            | "xml.ParseError"
-            | "process.CalledProcessError"
-            | "process.TimeoutExpired"
+    is_os_error_type(name)
+        || matches!(
+            name,
+            "json.JSONDecodeError"
+                | "yaml.YAMLError"
+                | "xml.ParseError"
+                | "process.CalledProcessError"
+                | "process.TimeoutExpired"
+        )
+}
+
+/// Built-in exception fields supported by IR's `lower_exc_attr`.
+fn builtin_exception_field(class: &str, field: &str) -> Option<Ty> {
+    if let Some(ty) = subprocess_error_field(class, field) {
+        return Some(ty);
+    }
+    Some(match (class, field) {
+        (_, "cause") => Ty::Str,
+        (_, "exceptions") => Ty::List(Box::new(Ty::Str)),
+        ("json.JSONDecodeError", "msg" | "doc")
+        | ("yaml.YAMLError", "problem" | "msg")
+        | ("xml.ParseError", "message" | "msg") => Ty::Str,
+        ("json.JSONDecodeError", "pos" | "lineno" | "colno")
+        | ("yaml.YAMLError", "lineno" | "colno")
+        | ("xml.ParseError", "line" | "column" | "code") => Ty::Int64,
+        ("xml.ParseError", "position") => Ty::Tuple(vec![Ty::Int64, Ty::Int64]),
+        (_, "errno") if is_os_error_type(class) => Ty::Optional(Box::new(Ty::Int64)),
+        (_, "strerror" | "filename" | "filename2") if is_os_error_type(class) => {
+            Ty::Optional(Box::new(Ty::Str))
+        }
+        (_, "verify_code") if is_ssl_error_type(class) => Ty::Optional(Box::new(Ty::Int64)),
+        (_, "verify_message" | "reason") if is_ssl_error_type(class) => {
+            Ty::Optional(Box::new(Ty::Str))
+        }
+        _ => return None,
+    })
+}
+
+/// A parsed attribute expression ends at the member name. Synthesized
+/// expressions may have a shorter span, so keep the underline inside it.
+fn member_span(span: Span, name: &str) -> Span {
+    Span::new(
+        span.end.saturating_sub(name.len() as u32).max(span.start),
+        span.end,
     )
 }
 
@@ -1495,6 +1529,8 @@ fn subprocess_error_field(class: &str, field: &str) -> Option<Ty> {
     })
 }
 
+/// The direct parent of a built-in exception class (#2070), mirroring the
+/// runtime's `zap_exception_parent`. `BaseException` is the root.
 fn builtin_exception_parent(name: &str) -> Option<&'static str> {
     Some(match name {
         "BaseException" => return None,
@@ -10373,33 +10409,6 @@ impl Checker {
                             _ => Ty::Unknown,
                         };
                         self.declare(b, bound_ty, ex.span);
-                        if !ex.is_star
-                            && matches!(&ex.ty,
-                                Some(Type::Named { name, args, .. }) if args.is_empty() && is_os_error_type(name)
-                            )
-                        {
-                            // The declared value still behaves like its message.
-                            self.scopes
-                                .last_mut()
-                                .unwrap()
-                                .insert(format!("$os_error${b}"), Ty::Unit);
-                        }
-                        // #2014: a TLS error binding additionally enables the
-                        // ssl-specific accessors (`verify_code` / `verify_message`
-                        // / `reason`), which read the same `os_errno` /
-                        // `os_strerror` slots but are meaningful only on a TLS
-                        // failure. SSL error types are all ⊂ OSError, so the
-                        // `$os_error$` marker above was already set.
-                        if !ex.is_star
-                            && matches!(&ex.ty,
-                                Some(Type::Named { name, args, .. }) if args.is_empty() && is_ssl_error_type(name)
-                            )
-                        {
-                            self.scopes
-                                .last_mut()
-                                .unwrap()
-                                .insert(format!("$ssl_error${b}"), Ty::Unit);
-                        }
                     }
                     for st in &ex.body.stmts {
                         self.check_stmt(st);
@@ -11971,40 +11980,6 @@ impl Checker {
                             }
                         }
                     }
-                    if matches!(
-                        name.as_str(),
-                        "errno" | "strerror" | "filename" | "filename2"
-                    ) && self
-                        .scopes
-                        .iter()
-                        .rev()
-                        .find(|s| s.contains_key(tyname))
-                        .is_some_and(|s| s.contains_key(&format!("$os_error${tyname}")))
-                    {
-                        let payload = if name == "errno" { Ty::Int64 } else { Ty::Str };
-                        return Ty::Optional(Box::new(payload));
-                    }
-                    // #2014: the SSL-specific accessors on a TLS error binding.
-                    // `verify_code` reads the `os_errno` slot (the
-                    // `SSL_get_verify_result` code on `tls.SSLCertVerificationError`);
-                    // `verify_message` / `reason` read the `os_strerror` slot (the
-                    // OpenSSL error / verify string). Gated by the `$ssl_error$`
-                    // marker so they are not offered on a plain OSError binding.
-                    if matches!(name.as_str(), "verify_code" | "verify_message" | "reason")
-                        && self
-                            .scopes
-                            .iter()
-                            .rev()
-                            .find(|s| s.contains_key(tyname))
-                            .is_some_and(|s| s.contains_key(&format!("$ssl_error${tyname}")))
-                    {
-                        let payload = if name == "verify_code" {
-                            Ty::Int64
-                        } else {
-                            Ty::Str
-                        };
-                        return Ty::Optional(Box::new(payload));
-                    }
                     // Built-in module constant `math.pi`-style access (ticket
                     // #98, D-0056/D-0058): recognized only when the name is not
                     // shadowed by a local value, and intercepted before the base
@@ -12097,40 +12072,17 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
-                if matches!(&b, Ty::Named(class, _) if class == "yaml.YAMLError") {
-                    match name.as_str() {
-                        "problem" | "msg" => return Ty::Str,
-                        "lineno" | "colno" => return Ty::Int64,
-                        _ => {}
-                    }
-                }
-                if matches!(&b, Ty::Named(class, _) if class == "xml.ParseError") {
-                    match name.as_str() {
-                        "line" | "column" | "code" => return Ty::Int64,
-                        "message" | "msg" => return Ty::Str,
-                        "position" => return Ty::Tuple(vec![Ty::Int64, Ty::Int64]),
-                        "cause" | "exceptions" => {}
-                        _ => {
-                            self.error(
-                                ErrorCode::ZAP4065,
-                                format!("xml.ParseError has no attribute '{name}'"),
-                                *span,
-                            );
-                            return Ty::Unknown;
-                        }
-                    }
-                }
-                if matches!(&b, Ty::Named(class, _) if class == "json.JSONDecodeError") {
-                    match name.as_str() {
-                        "msg" | "doc" => return Ty::Str,
-                        "pos" | "lineno" | "colno" => return Ty::Int64,
-                        _ => {}
-                    }
-                }
-                // #2053: the structured `process` failures.
                 if let Ty::Named(class, _) = &b {
-                    if let Some(ty) = subprocess_error_field(class, name) {
-                        return ty;
+                    if is_exception_type(class) && !self.user_types.contains(class) {
+                        if let Some(ty) = builtin_exception_field(class, name) {
+                            return ty;
+                        }
+                        self.error(
+                            ErrorCode::ZAP4065,
+                            format!("exception '{class}' has no attribute '{name}'"),
+                            member_span(*span, name),
+                        );
+                        return Ty::Unknown;
                     }
                 }
 
@@ -19248,8 +19200,7 @@ impl Checker {
             // `Key("pk").eq(x) & Attr("age").gt(y)` condition builders (operators
             // #52) now dispatch `&`/`|`/`~` on the struct instead of collapsing to
             // the built-in int64 bitwise rule. Args stay inferred but otherwise
-            // unconstrained, matching the loose arity behavior other receiver paths
-            // rely on. An unknown method keeps the former loose `Unknown` fallback.
+            // unconstrained here, before checking them against the signature.
             if matches!(&bt, Ty::Named(owner, _) if owner == "CounterMap")
                 && matches!(name.as_str(), "update" | "subtract")
             {
@@ -19431,6 +19382,30 @@ impl Checker {
                     Some(ret) if !matches!(ret, Ty::Unknown) => ret,
                     _ => sig.ret.clone(),
                 };
+            }
+            if let Some(info) = self.struct_info(&bt) {
+                // A function-typed field is not callable as `value.field(...)`
+                // yet (#2556): name the field instead of claiming it is absent.
+                let field_ty = self.instance_field_ty(&bt, name).or_else(|| {
+                    info.fields
+                        .iter()
+                        .find(|f| f.name == name)
+                        .map(|f| f.ty.clone())
+                });
+                for arg in args {
+                    self.infer(&arg.value);
+                }
+                let message = match field_ty {
+                    Some(fty @ Ty::Func(_)) => format!(
+                        "'{name}' is a field of type {} on '{}', not a method; bind it first \
+                         (`auto f = value.{name}`) and call `f(...)`",
+                        fty.display(),
+                        bt.display()
+                    ),
+                    _ => format!("value of type '{}' has no method '{name}'", bt.display()),
+                };
+                self.error(ErrorCode::ZAP4065, message, member_span(*span, name));
+                return Ty::Unknown;
             }
             // An enum instance-method call `recv.method(args)` (#1642). Enum
             // receivers are excluded from `struct_info`, so the struct path above

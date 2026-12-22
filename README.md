@@ -310,9 +310,10 @@ place each stream. Failures raise `process.CalledProcessError` /
 given `env` replaces the environment. `process.Popen` has `communicate()`,
 `wait(timeout=)`, `send_signal()`, line reads and `with`, and `call`,
 `check_call`, `check_output`, `getoutput` and `getstatusoutput` are provided,
-with `shlex.quote` / `split` / `join` for shell commands. Children see only fds
-0, 1 and 2 (plus `pass_fds`) and start with default signal handling, and every
-wait parks its coroutine, so a `scope(timeout=...)` can cancel it. See
+with `shlex.quote` / `split` / `join` for POSIX shell commands. On Windows,
+`Popen` and the run family use overlapped pipes and IOCP, including cancellable
+coroutine waits. POSIX children see only fds 0, 1 and 2 (plus `pass_fds`) and
+start with default signal handling. See
 [process runtime behaviour](decisions/stdlib/2058-process-runtime-correctness.md)
 and [the process API surface](decisions/stdlib/2058-process-api-surface.md).
 

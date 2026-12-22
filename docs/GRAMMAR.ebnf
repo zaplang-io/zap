@@ -943,6 +943,9 @@ postfix       ::= atom { trailer } ;
 trailer       ::= "(" [ arg_list ] ")"           (* call *)
                 | "[" subscript "]"               (* index or slice *)
                 | "." member_name ;               (* attribute *)
+                  (* Semantic analysis reports a missing method on a known
+                     struct or an unknown field on a typed built-in exception
+                     at the member name (#2536). *)
 member_name   ::= IDENT | KEYWORD ;
                   (* A `.name` position is unambiguous — it can only be a member
                      name — so it accepts an IDENT or ANY keyword. This covers
@@ -965,6 +968,9 @@ call_expr     ::= postfix "(" [ arg_list ] ")" ;
                      separators, sort_keys and ensure_ascii. raw_decode
                      accepts s and idx, plus keyword-only parse_float.
                      json.JSONDecodeError is a qualified exception name. *)
+                  (* process.Popen and the run family use ordinary calls and
+                     keyword binding. On Windows process_group=0 creates a
+                     console group (#2535). *)
                   (* Hex codecs (#1932) use ordinary calls. The optional sep
                      and bytes_per_sep parameters of hex.encode and crypto.hex
                      can be positional or named. bytes_per_sep requires a sep

@@ -33,6 +33,7 @@
 #define ZAP_NP_IOCP_H
 
 #include <stdint.h>
+#include <windows.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -102,6 +103,17 @@ int zap_iocp_is_armed(void *pd, int dir);
  * descriptor being torn down are reaped and dropped (not reported). Called only
  * from the single poller thread. */
 int zap_iocp_wait(zap_iocp_ready *out, int max, int timeout_ms);
+
+/* A one-shot operation on a native overlapped handle, or a synthetic packet
+ * posted by a registered process-handle wait. The operation stays alive until
+ * its completion routine runs on the poller thread. */
+typedef struct zap_iocp_op {
+    OVERLAPPED ov;
+    void (*complete)(struct zap_iocp_op *op);
+} zap_iocp_op;
+
+BOOL zap_iocp_bind(HANDLE handle);
+BOOL zap_iocp_post(zap_iocp_op *op);
 
 /* Wake the poller thread blocked in `zap_iocp_wait` (the eventfd/self-pipe
  * equivalent): posts a sentinel completion with a NULL overlapped via

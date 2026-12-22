@@ -144,6 +144,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   `send_signal` / `with` / line reads, the `call` / `check_output` /
   `getoutput` helpers and the bundled `shlex` module
   ([#2058](decisions/stdlib/2058-process-api-surface.md)).
+- **Windows subprocess streaming** (#2535) — overlapped named pipes and
+  cancellable child-handle waits back `Popen` and captured runs on IOCP.
+  [Windows process runtime decision](decisions/stdlib/2535-windows-process-streams.md)
 - **Standard library JSON parity** (#1795) — strict encoding, positioned
   decode errors, formatting, native values, DOM operations, and stream and
   prefix APIs. See the [JSON contract](design/0010-json.md#2-dynamic-dom--jsonvalue).

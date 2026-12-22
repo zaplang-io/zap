@@ -1599,10 +1599,16 @@ CPython's `subprocess` with these differences:
   (else stdout). A spawn failure is a `FileNotFoundError` / `OSError` whose
   message names the program or the missing `cwd` (CPython raises from the
   child with `filename` set the same way).
-- **Signal deaths** are `-N`, as in CPython. `Popen.poll()` /
+- **POSIX signal deaths** are `-N`, as in CPython. `Popen.poll()` /
   `Popen.returncode()` are methods returning `Optional[int64]` (CPython:
   `poll()` and the `returncode` attribute); `pid()` is a method;
-  `send_signal` takes a `Signal` (`signal.SIGINT`).
+  `send_signal` takes a `Signal`. Windows records native exit codes and
+  uses `TerminateProcess` (exit code 1) for `SIGTERM` and `SIGKILL`.
+  Console signals require `process_group=0` and a shared console.
+  Use `SIGBREAK` to signal that group. `SIGINT` (`CTRL_C_EVENT`) is
+  accepted, as in CPython, but Windows does not deliver it: a CTRL+C
+  addressed to a process group is ignored, and a new group starts with
+  CTRL+C disabled.
 - **Options.** The options are keyword-only, as in CPython. `check_run` and
   `run_shell` remain as spellings of `run(..., check=True)` and
   `run(cmd, shell=True)`; `merge_stderr=True` is `stderr=STDOUT`. `timeout` is
@@ -1612,13 +1618,17 @@ CPython's `subprocess` with these differences:
   `/bin:/usr/bin`.
 - **Streams.** `stdin` / `stdout` / `stderr` take `process.PIPE`,
   `process.STDOUT` (stderr), `process.DEVNULL`, a file descriptor, or `None`.
-  File objects are passed with `.fileno()`, and a pipeline is written
-  `stdin=p1.stdout.fileno()`. A descriptor given to a child is made blocking
-  (its open file description is shared).
+  File objects are passed with `.fileno()`. POSIX also supports
+  `stdin=p1.stdout.fileno()` and makes descriptors given to a child blocking
+  because the open file description is shared. On Windows, the overlapped
+  parent pipe has no synchronous CRT descriptor, so `Popen` pipe
+  `.fileno()` raises `OSError`. Descriptors from ordinary file objects can
+  still redirect a child.
 - **Spawn options.** Provided: `executable`, `pass_fds`, `start_new_session`,
   `process_group` (not both of the last two). A `run` timeout kills the child's
   whole process group when it leads one (`start_new_session=True` or
-  `process_group=0`); CPython kills only the child. Not provided (unknown
+  `process_group=0`) on POSIX. Windows accepts `process_group=0` to create a
+  console group and a run timeout terminates the direct child. Not provided (unknown
   keyword): `user`, `group`, `extra_groups`, `umask` (`posix_spawn` cannot set
   them; run the command through a wrapper instead), `preexec_fn` (unsafe with
   coroutines), `close_fds=False` (children always get only fds 0-2 plus
@@ -1626,22 +1636,23 @@ CPython's `subprocess` with these differences:
   signal handling), `startupinfo`, `creationflags`, `bufsize`, `pipesize`.
 - **Descriptors and signals.** On glibc older than 2.34 a descriptor the
   program opened without close-on-exec can still reach a child.
-- **Capture.** On POSIX output is read to end-of-file through pipes, as in
-  CPython, so a background grandchild that keeps stdout open makes `run` wait
-  for it. Windows captures into temp files, so there the capture ends when the
-  direct child exits and later grandchild output is lost.
+- **Capture.** Output is read through pipes to end-of-file, including on
+  Windows. A background grandchild that keeps stdout open makes `run` wait
+  for the stream to close or the timeout to expire.
 - **Waiting and cancellation.** `run` and `Popen.wait()` park the coroutine
-  (Linux: the child's pidfd on the netpoller), so other coroutines keep running.
+  (Linux: pidfd on the netpoller. Windows: a process-handle wait on IOCP), so
+  other coroutines keep running.
   A cancelled scope makes `run` kill and reap the child before raising
   `Cancelled`; a cancelled `Popen.wait()` raises and leaves the child running.
-  On macOS and on the native main thread the wait polls in short blocking naps.
+  On macOS the fallback polls with short sleeps. Cancellation applies when the
+  caller is running in a coroutine with an owning scope.
 - **`Popen`.** `p.stdin` / `p.stdout` / `p.stderr` are pipe objects; using one
   that was not piped raises `ValueError` (CPython: the attribute is `None`).
   A text-mode `Popen` is the type `process.TextPopen`. Binary streams have
   `read1` but no `peek` / `readinto`; `close()` and the older `close_()`
   (#2525) close a stream or every pipe of the handle. After
   `communicate()` the pipes are closed; it returns empty output for a stream
-  that was not piped (CPython: `None`). Streaming `Popen` is POSIX-only (Windows: #2535).
+  that was not piped (CPython: `None`).
 - **Helpers.** `call`, `check_call`, `check_output`, `getoutput` and
   `getstatusoutput` are provided; `list2cmdline` is not (Windows quoting is
   internal to the run family).
