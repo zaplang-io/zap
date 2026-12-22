@@ -96,3 +96,38 @@ def main():
     assert!(parse.is_empty() && lex.is_empty(), "{parse:?} {lex:?}");
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn calling_a_function_typed_field_names_the_field() {
+    // `h.cb(3)` with `cb` a field (not a method) is still unsupported (#2556),
+    // but the located error must say `cb` is a field and how to call it.
+    let field = "struct Holder:\n    fn(int64) -> int64 cb\ndef dbl(int64 x) -> int64:\n    return x * 2\ndef main():\n    auto h = Holder(cb=dbl)\n    print(h.cb(3))\n";
+    unknown_member(
+        field,
+        "cb",
+        "'cb' is a field of type fn(int64) -> int64 on 'Holder', not a method; \
+         bind it first (`auto f = value.cb`) and call `f(...)`",
+    );
+    // Inside a method, through `self`.
+    let via_self = "struct Holder:\n    fn(int64) -> int64 cb\n\n    def run(self, int64 x) -> int64:\n        return self.cb(x)\ndef main():\n    pass\n";
+    unknown_member(
+        via_self,
+        "cb",
+        "'cb' is a field of type fn(int64) -> int64 on 'Holder', not a method; \
+         bind it first (`auto f = value.cb`) and call `f(...)`",
+    );
+    // A non-callable field keeps the plain wording.
+    unknown_member(
+        "struct Box:\n    int64 x\ndef main():\n    print(Box(x=1).x(2))\n",
+        "x",
+        "value of type 'Box' has no method 'x'",
+    );
+}
+
+#[test]
+fn bound_function_field_still_calls() {
+    let src = "struct Holder:\n    fn(int64) -> int64 cb\ndef dbl(int64 x) -> int64:\n    return x * 2\ndef main():\n    auto h = Holder(cb=dbl)\n    auto f = h.cb\n    int64 r = f(3)\n    print(r)\n";
+    let (errors, parse, lex) = check_str(src);
+    assert!(parse.is_empty() && lex.is_empty(), "{parse:?} {lex:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -348,7 +348,7 @@ static void *proc_park(void *arg) {
 #endif
 
 static void test_process(void) {
-    char payload[1000000];
+    static char payload[1000000];
     memset(payload, 'x', sizeof payload);
     payload[0] = '\0';
     int64_t p = proc_start("echo", -1, -1, -1, 0);

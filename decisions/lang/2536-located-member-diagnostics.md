@@ -11,3 +11,5 @@ analysis. The diagnostic underlines the member name. This makes the error
 available to the language server, `zap ir`, and `zap build` before IR lowering.
 A caught OS or TLS exception retains its class for this check and
 keeps its optional OS or TLS metadata.
+
+Calling a function-typed field as `value.field(...)` is not supported yet (#2556); the diagnostic names the field and suggests binding it first.

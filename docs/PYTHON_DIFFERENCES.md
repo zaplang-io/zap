@@ -1605,8 +1605,10 @@ CPython's `subprocess` with these differences:
   `send_signal` takes a `Signal`. Windows records native exit codes and
   uses `TerminateProcess` (exit code 1) for `SIGTERM` and `SIGKILL`.
   Console signals require `process_group=0` and a shared console.
-  Windows can target a group with `SIGBREAK`. Its `CTRL_C_EVENT`
-  (`SIGINT`) cannot be restricted to a single group.
+  Use `SIGBREAK` to signal that group. `SIGINT` (`CTRL_C_EVENT`) is
+  accepted, as in CPython, but Windows does not deliver it: a CTRL+C
+  addressed to a process group is ignored, and a new group starts with
+  CTRL+C disabled.
 - **Options.** The options are keyword-only, as in CPython. `check_run` and
   `run_shell` remain as spellings of `run(..., check=True)` and
   `run(cmd, shell=True)`; `merge_stderr=True` is `stderr=STDOUT`. `timeout` is

@@ -279,7 +279,12 @@ static int zap_win_proc_transfer(HANDLE file, int writing, char *buf, size_t siz
         if (e == ERROR_IO_PENDING) {
             int status = zap_netpoll_wait(pd, ZAP_POLL_READ, 0);
             e = zap_win_proc_io_result(&io, n, status != ZAP_POLL_OK);
-            if (status == ZAP_POLL_CANCELLED) e = ERROR_OPERATION_ABORTED;
+            // Cancellation can race a completed transfer. Bytes that moved are
+            // reported, since a read consumed them from the pipe and a write
+            // delivered them; the pending cancellation surfaces at the next park.
+            if (status == ZAP_POLL_CANCELLED && !(e == ERROR_SUCCESS && *n != 0)) {
+                e = ERROR_OPERATION_ABORTED;
+            }
         }
         if (e != ERROR_SUCCESS) {
             error = e == ERROR_OPERATION_ABORTED ? ECANCELED : zap_win_proc_errno(e);
@@ -319,13 +324,15 @@ static int zap_win_proc_reserve(ZapProcSink *sink) {
 }
 
 static void zap_win_proc_accept(ZapPopen *h, int i, DWORD error, DWORD n, int *io_error) {
-    if (error == ERROR_SUCCESS && n != 0) {
+    // Credit transferred bytes first: an aborted operation can still report a
+    // partial count, and a retry must resume after it rather than repeat it.
+    if (n != 0) {
         if (i == 0) h->cin_off += n;
         else if (i == 1) h->cout.len += n;
         else h->cerr.len += n;
-        return;
     }
-    if (error == ERROR_OPERATION_ABORTED) return; /* retry from the same offset */
+    if (error == ERROR_SUCCESS && n != 0) return;
+    if (error == ERROR_OPERATION_ABORTED) return; /* retry after the credited bytes */
     if (error != ERROR_SUCCESS && zap_win_proc_errno(error) != EPIPE) {
         if (*io_error == 0) *io_error = zap_win_proc_errno(error);
         return;

@@ -21,7 +21,7 @@ pipes and reaps the direct child. Windows retains the native exit code, and
 
 `process_group=0` selects a new Windows console group for console control
 events. A targeted `CTRL_BREAK_EVENT` can reach that group on the same console.
-Windows does not support restricting `CTRL_C_EVENT` to a group. `pass_fds`,
+`SIGINT` (`CTRL_C_EVENT`) is accepted for CPython parity but is not delivered: Windows ignores a CTRL+C addressed to a group, and a new group starts with CTRL+C disabled. `pass_fds`,
 `start_new_session`, and joining an existing process group remain POSIX APIs.
 The overlapped parent pipe cannot be passed as a synchronous Windows CRT
 descriptor through `fileno()`. An ordinary file descriptor can still be used

@@ -19383,15 +19383,28 @@ impl Checker {
                     _ => sig.ret.clone(),
                 };
             }
-            if self.struct_info(&bt).is_some() {
+            if let Some(info) = self.struct_info(&bt) {
+                // A function-typed field is not callable as `value.field(...)`
+                // yet (#2556): name the field instead of claiming it is absent.
+                let field_ty = self.instance_field_ty(&bt, name).or_else(|| {
+                    info.fields
+                        .iter()
+                        .find(|f| f.name == name)
+                        .map(|f| f.ty.clone())
+                });
                 for arg in args {
                     self.infer(&arg.value);
                 }
-                self.error(
-                    ErrorCode::ZAP4065,
-                    format!("value of type '{}' has no method '{name}'", bt.display()),
-                    member_span(*span, name),
-                );
+                let message = match field_ty {
+                    Some(fty @ Ty::Func(_)) => format!(
+                        "'{name}' is a field of type {} on '{}', not a method; bind it first \
+                         (`auto f = value.{name}`) and call `f(...)`",
+                        fty.display(),
+                        bt.display()
+                    ),
+                    _ => format!("value of type '{}' has no method '{name}'", bt.display()),
+                };
+                self.error(ErrorCode::ZAP4065, message, member_span(*span, name));
                 return Ty::Unknown;
             }
             // An enum instance-method call `recv.method(args)` (#1642). Enum
