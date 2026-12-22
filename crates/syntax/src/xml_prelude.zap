@@ -310,12 +310,13 @@ def __xml_bind_attribute(XmlElement node, str name) -> (str, str):
     if uri == "http://www.w3.org/2000/xmlns/":
         raise ValueError("use an xmlns declaration for the XMLNS namespace")
     for attr in node.attrs:
+        if attr.namespace == uri and __xml_local(attr.name) == local:
+            return (attr.name, uri)
+    for attr in node.attrs:
         if attr.name.startswith("xmlns:") and attr.value == uri:
             return (attr.name[6:] + ":" + local, uri)
-    int64 i = 0
-    while node.get_attr("xmlns:ns" + str(i)).is_some():
-        i += 1
-    auto prefix = "ns" + str(i)
+    dict[str, str] no_bindings = {}
+    auto prefix = __xml_dump_prefix(node, no_bindings)
     node.set_attr("xmlns:" + prefix, uri)
     return (prefix + ":" + local, uri)
 
@@ -598,9 +599,9 @@ def __xml_dump_prefix(XmlElement node, dict[str, str] bindings) -> str:
     int64 index = 0
     while True:
         auto prefix = "ns" + str(index)
-        bool occupied = prefix in bindings
+        bool occupied = prefix in bindings or node.name.startswith(prefix + ":")
         for attr in node.attrs:
-            if attr.name.startswith(prefix + ":"):
+            if attr.name.startswith(prefix + ":") or attr.name == "xmlns:" + prefix:
                 occupied = True
         if not occupied:
             return prefix

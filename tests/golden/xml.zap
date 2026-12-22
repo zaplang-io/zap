@@ -718,7 +718,25 @@ def xml_review_stream():
     assert values == ["record", "next"]
     assert len(parser.close()) == 0
 
+def xml_inherited_prefix_mutation():
+    auto root = xml.fromstring("<r xmlns:ns0='urn:old'><ns0:item/><bare ns0:a='x'/><ns0:both ns0:a='x'/></r>")
+    for child in root.children:
+        child.set_attr("{urn:new}b", "y")
+        auto detached = xml.fromstring(xml.dumps(child))
+        assert detached.get_attr("{urn:new}b").unwrap() == "y"
+        assert detached.namespace == ("" if child.name == "bare" else "urn:old")
+        if child.name != "ns0:item":
+            assert detached.get_attr("{urn:old}a").unwrap() == "x"
+    root.children[1].set_attr("{urn:old}a", "updated")
+    assert root.children[1].get("{urn:old}a").unwrap() == "updated"
+    assert root.children[1].keys() == ["ns0:a", "xmlns:ns1", "ns1:b"]
+    auto copy = xml.fromstring(xml.dumps(root))
+    assert copy.find("{urn:old}item").is_some()
+    assert copy.find("bare").unwrap().get_attr("{urn:old}a").unwrap() == "updated"
+    assert copy.find("{urn:old}both").unwrap().get_attr("{urn:old}a").unwrap() == "x"
+
 def main():
+    xml_inherited_prefix_mutation()
     xml_review_errors()
     xml_review_output()
     xml_review_stream()
