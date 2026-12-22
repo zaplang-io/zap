@@ -943,6 +943,9 @@ postfix       ::= atom { trailer } ;
 trailer       ::= "(" [ arg_list ] ")"           (* call *)
                 | "[" subscript "]"               (* index or slice *)
                 | "." member_name ;               (* attribute *)
+                  (* Semantic analysis reports a missing method on a known
+                     struct or an unknown field on a typed built-in exception
+                     at the member name (#2536). *)
 member_name   ::= IDENT | KEYWORD ;
                   (* A `.name` position is unambiguous — it can only be a member
                      name — so it accepts an IDENT or ANY keyword. This covers
