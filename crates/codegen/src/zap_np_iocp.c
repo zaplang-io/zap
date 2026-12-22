@@ -413,6 +413,18 @@ void zap_iocp_unregister(void *pd_) {
     }
 }
 
+/* The AFD helper uses key zero. Native completions carry an independent
+ * OVERLAPPED record so the dispatcher never treats one as an AFD request. */
+#define ZAP_IOCP_NATIVE_KEY ((ULONG_PTR)1)
+
+BOOL zap_iocp_bind(HANDLE handle) {
+    return CreateIoCompletionPort(handle, g_iocp, ZAP_IOCP_NATIVE_KEY, 0) != NULL;
+}
+
+BOOL zap_iocp_post(zap_iocp_op *op) {
+    return PostQueuedCompletionStatus(g_iocp, 0, ZAP_IOCP_NATIVE_KEY, &op->ov);
+}
+
 int zap_iocp_wait(zap_iocp_ready *out, int max, int timeout_ms) {
     OVERLAPPED_ENTRY entries[64];
     ULONG want = (ULONG)(max < 64 ? max : 64);
@@ -435,6 +447,11 @@ int zap_iocp_wait(zap_iocp_ready *out, int max, int timeout_ms) {
     for (ULONG i = 0; i < n; i++) {
         if (entries[i].lpOverlapped == NULL) {
             continue; /* kick (PostQueuedCompletionStatus with NULL overlapped)  */
+        }
+        if (entries[i].lpCompletionKey == ZAP_IOCP_NATIVE_KEY) {
+            zap_iocp_op *op = (zap_iocp_op *)entries[i].lpOverlapped;
+            op->complete(op);
+            continue;
         }
         zap_iocp_req *req = (zap_iocp_req *)entries[i].lpOverlapped; /* ov is first */
         EnterCriticalSection(&g_mu);

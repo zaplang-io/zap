@@ -4039,6 +4039,11 @@ typedef struct {
     size_t cap;
 } ZapProcSink;
 
+#define ZAP_PUMP_DONE 0
+#define ZAP_PUMP_DEADLINE 1
+#define ZAP_PUMP_CANCELLED 2
+#define ZAP_PUMP_ERROR 3
+
 /* Stream specs shared with the prelude (#2056): a descriptor >= 0, or one of
  * CPython's PIPE (-1), STDOUT (-2, stderr only) and DEVNULL (-3) constants, or
  * -4 for "inherit" (CPython's None). */
@@ -4692,6 +4697,8 @@ static void zap_proc_kill_reap(pid_t pid, int group, int *status) {
     zap_leave_blocking();
 }
 
+#endif /* ZAP_PLATFORM_POSIX */
+
 /* An absolute CLOCK_MONOTONIC deadline `timeout_s` seconds from now. A zero or
  * negative timeout is already expired (CPython raises TimeoutExpired at once,
  * #2048); a huge one saturates instead of overflowing. */
@@ -4706,7 +4713,6 @@ static int64_t zap_proc_deadline(double timeout_s) {
     }
     return now + (int64_t)ns;
 }
-#endif /* ZAP_PLATFORM_POSIX */
 
 #if defined(ZAP_PLATFORM_WINDOWS)
 typedef struct {
@@ -4768,28 +4774,7 @@ static wchar_t *zap_win_build_env_block(const ZapDict *env) {
 }
 #endif /* ZAP_PLATFORM_WINDOWS */
 
-#if defined(ZAP_PLATFORM_WINDOWS)
-/* Write `data` entirely to fd `fd` (Windows' stdin temp file; no short-write
- * parking needed beyond the EINTR retry). Returns 0, or -1 with errno set. */
-static int zap_proc_write_all_fd(int fd, const ZapStr *data) {
-    const char *p = data->data;
-    int64_t left = data->len;
-    while (left > 0) {
-        ssize_t w = write(fd, p, (size_t)left);
-        if (w < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        p += w;
-        left -= (int64_t)w;
-    }
-    return 0;
-}
-#endif /* ZAP_PLATFORM_WINDOWS */
-
-/* Validate C-string inputs before opening pipes or temporary files. */
+/* Validate C-string inputs before opening pipes or spawning a child. */
 static void zap_proc_check_argv(void *argv, int64_t n, const char *op) {
     for (int64_t i = 0; i < n; i++) {
         zap_sys_check_nul((const ZapStr *)zap_list_get_ptr(argv, i), op);
@@ -4950,10 +4935,6 @@ typedef struct {
     int *status;
 } ZapProcPump;
 
-#define ZAP_PUMP_DONE 0
-#define ZAP_PUMP_DEADLINE 1
-#define ZAP_PUMP_CANCELLED 2
-#define ZAP_PUMP_ERROR 3
 
 /* Run the pump until every stream is finished and the child is reaped, the
  * absolute CLOCK_MONOTONIC `deadline` (0 = none) passes, the caller is
@@ -5146,13 +5127,13 @@ static void zap_proc_fail_spawn(const char *op, int rc, const char *program) {
  * `exe` (or NULL) is `executable=`, CreateProcess's application name. The
  * caller holds zap_os_env_lock. */
 static BOOL zap_win_spawn(const char *exe, char *cmdline, wchar_t *envblock, const char *cwdz,
-                          HANDLE ih, HANDLE oh, HANDLE eh, PROCESS_INFORMATION *pi) {
+                          const HANDLE std[3], int group, PROCESS_INFORMATION *pi) {
     HANDLE self = GetCurrentProcess();
-    HANDLE std[3] = {ih, oh, eh};
     HANDLE dup[3] = {NULL, NULL, NULL};
     HANDLE list[3];
-    int owned[3] = {0, 0, 0};
     DWORD n = 0;
+    DWORD saved = ERROR_SUCCESS;
+    BOOL ok = FALSE;
     for (int i = 0; i < 3; i++) {
         if (!std[i] || std[i] == INVALID_HANDLE_VALUE) {
             continue;
@@ -5167,48 +5148,67 @@ static BOOL zap_win_spawn(const char *exe, char *cmdline, wchar_t *envblock, con
             dup[i] = dup[same];
             continue;
         }
-        if (DuplicateHandle(self, std[i], self, &dup[i], 0, TRUE, DUPLICATE_SAME_ACCESS)) {
-            owned[i] = 1;
-            list[n++] = dup[i];
-        } else {
-            dup[i] = NULL;
+        if (!DuplicateHandle(self, std[i], self, &dup[i], 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            saved = GetLastError();
+            goto close_handles;
         }
+        list[n++] = dup[i];
     }
     SIZE_T size = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
-    LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size);
-    int have_attrs = attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &size);
-    int have_list = have_attrs && n > 0 &&
-                    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
-                                              n * sizeof(HANDLE), NULL, NULL);
-    STARTUPINFOEXA si;
-    memset(&si, 0, sizeof si);
-    si.StartupInfo.cb = sizeof si;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+    int have_attrs = 0;
+    if (n) {
+        InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+        attrs = malloc(size);
+        if (!attrs) {
+            saved = ERROR_NOT_ENOUGH_MEMORY;
+            goto close_handles;
+        }
+        have_attrs = InitializeProcThreadAttributeList(attrs, 1, 0, &size);
+        if (!have_attrs ||
+            !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
+                                       n * sizeof(HANDLE), NULL, NULL)) {
+            saved = GetLastError();
+            goto free_attrs;
+        }
+    }
+    STARTUPINFOEXA si = {0};
+    si.StartupInfo.cb = n ? sizeof si : sizeof si.StartupInfo;
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdInput = dup[0];
     si.StartupInfo.hStdOutput = dup[1];
     si.StartupInfo.hStdError = dup[2];
     DWORD flags = envblock ? CREATE_UNICODE_ENVIRONMENT : 0;
-    if (have_list) {
+    if (group) flags |= CREATE_NEW_PROCESS_GROUP;
+    if (n) {
         si.lpAttributeList = attrs;
         flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
-    /* Without a handle list (no std handles, or the attribute API failed) the
-     * child inherits nothing rather than every inheritable handle. */
-    BOOL ok = CreateProcessA(exe, cmdline, NULL, NULL, have_list ? TRUE : FALSE, flags,
-                             envblock, cwdz, (STARTUPINFOA *)&si, pi);
-    DWORD saved = GetLastError();
+    ok = CreateProcessA(exe, cmdline, NULL, NULL, n != 0, flags,
+                        envblock, cwdz, &si.StartupInfo, pi);
+    saved = GetLastError();
+free_attrs:
     if (have_attrs) {
         DeleteProcThreadAttributeList(attrs);
     }
     free(attrs);
-    for (int i = 0; i < 3; i++) {
-        if (owned[i]) {
-            CloseHandle(dup[i]);
-        }
-    }
+close_handles:
+    for (DWORD i = 0; i < n; i++) CloseHandle(list[i]);
     SetLastError(saved);
     return ok;
+}
+
+static ZapProc *zap_win_proc_run(const char *op, char **argv, int64_t argc, const ZapDict *env,
+                                const char *cwd, const char *exe, int group,
+                                int64_t in_spec, int64_t out_spec, int64_t err_spec,
+                                const ZapStr *input, int want_in, int64_t deadline);
+
+static void zap_win_proc_check_options(void *keep_list, int64_t sflags, int64_t pgid,
+                                       const char *op) {
+    if ((keep_list && zap_list_len(keep_list) > 0) || (sflags & ZAP_PROC_NEW_SESSION) || pgid > 0) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op,
+                           "Windows supports process_group=0; pass_fds and start_new_session are POSIX only");
+    }
 }
 #endif /* ZAP_PLATFORM_WINDOWS */
 
@@ -5251,18 +5251,17 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, int is_shell, cons
     if (in_spec == ZAP_PROC_PIPE && !want_in) {
         in_spec = ZAP_PROC_DEVNULL; /* a pipe nobody writes: the child reads EOF */
     }
+#if defined(ZAP_PLATFORM_POSIX)
     int capture_out = out_spec == ZAP_PROC_PIPE;
     int capture_err = err_spec == ZAP_PROC_PIPE;
+#endif
 #if !defined(ZAP_PLATFORM_WINDOWS) && !defined(ZAP_HAVE_SPAWN_CHDIR)
     if (want_cwd) {
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "cwd= is not supported on this platform");
     }
 #endif
 #if defined(ZAP_PLATFORM_WINDOWS)
-    if ((keep_list && zap_list_len(keep_list) > 0) || (sflags & ZAP_PROC_NEW_SESSION) || pgid >= 0) {
-        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op,
-                           "pass_fds, start_new_session and process_group are POSIX only");
-    }
+    zap_win_proc_check_options(keep_list, sflags, pgid, op);
 #endif
     zap_proc_check_cwd(cwdz, op);
 
@@ -5301,185 +5300,11 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, int is_shell, cons
         cargv[n] = NULL;
     }
 
-    int64_t code;
-    int timed_out = 0;
-    ZapProc *r = NULL;
+    ZapProc *r;
 #if defined(ZAP_PLATFORM_WINDOWS)
-    const char *tmp = zap_tempdir();
-    char itmpl[4096], otmpl[4096], etmpl[4096];
-    int ifd = -1, ofd = -1, efd = -1, nullfd = -1;
-    if (in_spec == ZAP_PROC_DEVNULL || out_spec == ZAP_PROC_DEVNULL || err_spec == ZAP_PROC_DEVNULL) {
-        nullfd = open("NUL", O_RDWR | ZAP_O_BINARY);
-        if (nullfd < 0) {
-            int e = errno;
-            free(cargv);
-            zap_sys_fail_path(op, e, "NUL");
-        }
-    }
-
-    /* --- stdin temp file (only when input is supplied; empty input = EOF) --- */
-    if (want_in) {
-        snprintf(itmpl, sizeof itmpl, "%s/zapin_XXXXXX", tmp);
-        ifd = zap_win_mkstemp(itmpl);
-        if (ifd < 0 || zap_proc_write_all_fd(ifd, input) != 0) {
-            int e = errno;
-            if (ifd >= 0) {
-                close(ifd);
-                unlink(itmpl);
-            }
-            if (nullfd >= 0) {
-                close(nullfd);
-            }
-            free(cargv);
-            zap_sys_fail_errno(op, e);
-        }
-        lseek(ifd, 0, SEEK_SET);
-    }
-
-    /* --- capture temp files --- */
-    if (capture_out) {
-        snprintf(otmpl, sizeof otmpl, "%s/zapout_XXXXXX", tmp);
-        ofd = zap_win_mkstemp(otmpl);
-    }
-    if (capture_err && (!capture_out || ofd >= 0)) {
-        snprintf(etmpl, sizeof etmpl, "%s/zaperr_XXXXXX", tmp);
-        efd = zap_win_mkstemp(etmpl);
-    }
-    if ((capture_out && ofd < 0) || (capture_err && efd < 0)) {
-        int e = errno;
-        if (ofd >= 0) {
-            close(ofd);
-            unlink(otmpl);
-        }
-        if (ifd >= 0) {
-            close(ifd);
-            unlink(itmpl);
-        }
-        if (nullfd >= 0) {
-            close(nullfd);
-        }
-        free(cargv);
-        zap_sys_fail_errno(op, e);
-    }
-
-    char *cmdline = zap_win_build_cmdline(cargv, n);
-    char *display = strdup(cargv[0]);
-    free(cargv);
-    wchar_t *envblock = env ? zap_win_build_env_block(env) : NULL;
-    if (!cmdline || !display || (env && !envblock)) {
-        free(envblock);
-        free(cmdline);
-        free(display);
-        if (ifd >= 0) {
-            close(ifd);
-            unlink(itmpl);
-        }
-        if (ofd >= 0) {
-            close(ofd);
-            unlink(otmpl);
-        }
-        if (efd >= 0) {
-            close(efd);
-            unlink(etmpl);
-        }
-        if (nullfd >= 0) {
-            close(nullfd);
-        }
-        zap_sys_oom(op);
-    }
-    HANDLE nullh = nullfd >= 0 ? (HANDLE)_get_osfhandle(nullfd) : NULL;
-    HANDLE ih = want_in ? (HANDLE)_get_osfhandle(ifd)
-              : in_spec == ZAP_PROC_DEVNULL ? nullh
-              : in_spec >= 0 ? (HANDLE)_get_osfhandle((int)in_spec)
-              : GetStdHandle(STD_INPUT_HANDLE);
-    HANDLE oh = capture_out ? (HANDLE)_get_osfhandle(ofd)
-              : out_spec == ZAP_PROC_DEVNULL ? nullh
-              : out_spec >= 0 ? (HANDLE)_get_osfhandle((int)out_spec)
-              : GetStdHandle(STD_OUTPUT_HANDLE);
-    /* stderr=STDOUT follows stdout whether or not it is captured (#2048). */
-    HANDLE eh = err_spec == ZAP_PROC_TO_STDOUT ? oh
-              : capture_err ? (HANDLE)_get_osfhandle(efd)
-              : err_spec == ZAP_PROC_DEVNULL ? nullh
-              : err_spec >= 0 ? (HANDLE)_get_osfhandle((int)err_spec)
-              : GetStdHandle(STD_ERROR_HANDLE);
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof pi);
-    pthread_mutex_lock(&zap_os_env_lock);
-    BOOL ok = zap_win_spawn(exez, cmdline, envblock, cwdz, ih, oh, eh, &pi);
-    DWORD spawn_err = GetLastError();
-    pthread_mutex_unlock(&zap_os_env_lock);
-    free(cmdline);
-    free(envblock);
-    if (ifd >= 0) {
-        close(ifd); /* the child holds its own duplicate */
-        unlink(itmpl);
-        ifd = -1;
-    }
-    if (nullfd >= 0) {
-        close(nullfd);
-    }
-    if (!ok) {
-        if (ofd >= 0) {
-            close(ofd);
-            unlink(otmpl);
-        }
-        if (efd >= 0) {
-            close(efd);
-            unlink(etmpl);
-        }
-        int e = (spawn_err == ERROR_FILE_NOT_FOUND || spawn_err == ERROR_PATH_NOT_FOUND) ? ENOENT
-              : spawn_err == ERROR_ACCESS_DENIED ? EACCES : EINVAL;
-        char prog[4096];
-        snprintf(prog, sizeof prog, "%s", exez ? exez : display);
-        free(display);
-        zap_sys_fail_path(op, e, prog);
-    }
-    free(display);
-    DWORD wait_ms = INFINITE;
-    if (has_timeout) {
-        double ms = timeout_s * 1000.0;
-        wait_ms = !(ms > 0.0) ? 0 : (ms >= (double)(INFINITE - 1) ? INFINITE - 1 : (DWORD)ms);
-    }
-    zap_enter_blocking();
-    DWORD wr = WaitForSingleObject(pi.hProcess, wait_ms);
-    if (wr == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        timed_out = 1;
-    }
-    zap_leave_blocking();
-    DWORD exit_code = 1;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    code = (int64_t)exit_code;
-    r = (ZapProc *)zap_obj(&zap_desc_proc);
-    r->code = code;
-    r->timed_out = timed_out;
-    r->out = NULL;
-    r->err = NULL;
-    int read_err = 0;
-    if (ofd >= 0) {
-        lseek(ofd, 0, SEEK_SET);
-        r->out = (ZapStr *)zap_read_all_fd(ofd);
-        read_err = r->out ? 0 : errno;
-        close(ofd);
-        unlink(otmpl);
-    }
-    if (efd >= 0) {
-        if (!read_err) {
-            lseek(efd, 0, SEEK_SET);
-            r->err = (ZapStr *)zap_read_all_fd(efd);
-            if (!r->err) {
-                read_err = errno;
-            }
-        }
-        close(efd);
-        unlink(etmpl);
-    }
-    if (read_err) {
-        zap_sys_fail_errno(op, read_err);
-    }
+    int64_t deadline = has_timeout ? zap_proc_deadline(timeout_s) : 0;
+    r = zap_win_proc_run(op, cargv, n, env, cwdz, exez, pgid == 0, in_spec, out_spec, err_spec,
+                        input, want_in, deadline);
 #else
     /* The program named in a spawn failure: a malloc copy, because the GC
      * buffers behind cargv may move while this call is parked. */
@@ -5598,7 +5423,7 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, int is_shell, cons
                         &out, &err, pid, &reaped, &status};
     int64_t deadline = has_timeout ? zap_proc_deadline(timeout_s) : 0;
     int pr = zap_proc_pump(&pump, deadline, &io_err);
-    timed_out = pr == ZAP_PUMP_DEADLINE;
+    int timed_out = pr == ZAP_PUMP_DEADLINE;
     if (!reaped && pr != ZAP_PUMP_DONE) {
         zap_proc_kill_reap(pid, group, &status);
         reaped = 1;
@@ -5626,7 +5451,7 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, int is_shell, cons
         }
         zap_sys_fail_errno(op, io_err);
     }
-    code = zap_proc_decode_status(status);
+    int64_t code = zap_proc_decode_status(status);
     r = (ZapProc *)zap_obj(&zap_desc_proc);
     r->code = code;
     r->timed_out = timed_out;
@@ -5890,17 +5715,23 @@ double zap_subprocess_error_timeout(void *exc) {
  * is intentionally leaked on drop (like the keep-alive pool without
  * `shutdown`).
  *
- * Windows: streaming over anonymous pipes needs named-pipe + overlapped IOCP
- * integration (I#196 basis) — tracked in #2535. `zap_popen_spawn` therefore
- * raises a clear "not yet supported on Windows" error there; the blocking run
- * family remains fully cross-platform. */
+ * Windows streams use overlapped named pipes and process-handle waits on
+ * the IOCP netpoller. POSIX streams use non-blocking fds and pidfds. */
 
 typedef struct {
     int64_t pid;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    HANDLE pipe[3];   /* overlapped parent end, or NULL */
+    HANDLE process;   /* retained until the exit status is cached */
+    SRWLOCK process_mu;
+    volatile LONG pipe_busy; /* one active overlapped operation per stream */
+    int console_group;
+#else
     int fd[3];        /* 0 stdin write end, 1 stdout / 2 stderr read ends, or -1 */
     void *pd[3];      /* netpoller descriptors of fd[], or NULL */
     int pidfd;        /* the child's pidfd (Linux), or -1 */
-    void *pid_pd;     /* netpoller descriptor of `pidfd`, or NULL */
+    void *pid_pd;     /* netpoller descriptor of pidfd, or NULL */
+#endif
     int64_t returncode;
     int reaped;       /* 0 = running, 1 = exited (returncode valid) */
     int text;         /* universal-newline text streams (#2054) */
@@ -6020,6 +5851,30 @@ static int zap_popen_try_reap(ZapPopen *h) {
     return 0;
 }
 
+#endif /* ZAP_PLATFORM_POSIX */
+
+static int zap_popen_pipe_open(const ZapPopen *h, int i);
+#if defined(ZAP_PLATFORM_WINDOWS)
+static int zap_win_proc_transfer(HANDLE file, int writing, char *buf, size_t size, DWORD *n);
+static void zap_win_proc_close(HANDLE *handle);
+
+static void zap_win_proc_claim(ZapPopen *h, LONG mask, const char *op) {
+    LONG active = InterlockedOr(&h->pipe_busy, 0);
+    for (;;) {
+        if (active & mask) {
+            zap_sys_fail_typed(ZAP_EXC_RUNTIME_ERROR, op, "another operation is using this pipe");
+        }
+        LONG previous = InterlockedCompareExchange(&h->pipe_busy, active | mask, active);
+        if (previous == active) return;
+        active = previous;
+    }
+}
+
+static void zap_win_proc_release(ZapPopen *h, LONG mask) {
+    InterlockedAnd(&h->pipe_busy, ~mask);
+}
+#endif
+
 /* Text mode: translate `n` freshly read bytes at `p` in place ("\r\n" and "\r"
  * become "\n"), returning the translated length. */
 static size_t zap_popen_translate(ZapPopen *h, int i, char *p, size_t n) {
@@ -6065,9 +5920,16 @@ static void zap_popen_comm_boundary(ZapPopen *h, const size_t before[3]) {
  * be 0 for a lone dropped '\n'), or -1 at end-of-file. Raises on a read error
  * and on cancellation. */
 static int64_t zap_popen_fill(ZapPopen *h, int i, const char *op) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    LONG mask = 1L << i;
+    zap_win_proc_claim(h, mask, op);
+#endif
     ZapProcSink *b = &h->rb[i];
-    if (h->eof[i] || h->fd[i] < 0) {
+    if (h->eof[i] || !zap_popen_pipe_open(h, i)) {
         h->eof[i] = 1;
+#if defined(ZAP_PLATFORM_WINDOWS)
+        zap_win_proc_release(h, mask);
+#endif
         return -1;
     }
     if (h->rpos[i] > 0 && h->rpos[i] == b->len) {
@@ -6082,11 +5944,33 @@ static int64_t zap_popen_fill(ZapPopen *h, int i, const char *op) {
         size_t ncap = b->cap ? b->cap * 2 : 8192;
         char *nb = (char *)realloc(b->buf, ncap);
         if (!nb) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+            zap_win_proc_release(h, mask);
+#endif
             zap_sys_oom(op);
         }
         b->buf = nb;
         b->cap = ncap;
     }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    DWORD n = 0;
+    int error = zap_win_proc_transfer(h->pipe[i], 0, b->buf + b->len, b->cap - b->len, &n);
+    if (error && error != EPIPE) {
+        zap_win_proc_release(h, mask);
+        if (error == ECANCELED) zap_raise(cancelled_exc());
+        zap_sys_fail_errno(op, error);
+    }
+    if (n == 0) {
+        h->eof[i] = 1;
+        zap_win_proc_close(&h->pipe[i]);
+        zap_win_proc_release(h, mask);
+        return -1;
+    }
+    size_t got = h->text ? zap_popen_translate(h, i, b->buf + b->len, n) : (size_t)n;
+    b->len += got;
+    zap_win_proc_release(h, mask);
+    return (int64_t)got;
+#else
     for (;;) {
         ssize_t r = read(h->fd[i], b->buf + b->len, b->cap - b->len);
         if (r > 0) {
@@ -6120,8 +6004,8 @@ static int64_t zap_popen_fill(ZapPopen *h, int i, const char *op) {
         }
         zap_sys_fail_errno(op, errno);
     }
+#endif
 }
-#endif /* ZAP_PLATFORM_POSIX */
 
 /* The byte length of the first `n` complete UTF-8 characters of `p[0, len)`,
  * or -1 when fewer are buffered (a final sequence cut short counts as missing
@@ -6156,11 +6040,27 @@ static ZapPopen *zap_popen_new(void) {
     if (!h) {
         return NULL;
     }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    InitializeSRWLock(&h->process_mu);
+#else
     for (int i = 0; i < 3; i++) {
         h->fd[i] = -1;
     }
     h->pidfd = -1;
+#endif
     return h;
+}
+
+#if defined(ZAP_PLATFORM_WINDOWS)
+#include "process_windows.inc.c"
+#endif
+
+static int zap_popen_pipe_open(const ZapPopen *h, int i) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return h->pipe[i] != NULL;
+#else
+    return h->fd[i] >= 0;
+#endif
 }
 
 /* process._popen_spawn(argv, env, has_env, cwd, stdin, stdout, stderr,
@@ -6170,22 +6070,6 @@ int64_t zap_popen_spawn(void *argv_list, void *env_, int64_t has_env, void *cwd,
                         int64_t out_spec, int64_t err_spec, void *exe, void *keep_list,
                         int64_t sflags, int64_t pgid, int64_t text) {
     const char *op = "process.Popen";
-#if defined(ZAP_PLATFORM_WINDOWS)
-    (void)argv_list;
-    (void)env_;
-    (void)has_env;
-    (void)cwd;
-    (void)in_spec;
-    (void)out_spec;
-    (void)err_spec;
-    (void)exe;
-    (void)keep_list;
-    (void)sflags;
-    (void)pgid;
-    (void)text;
-    zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "streaming subprocess is not yet supported on Windows (#976)");
-    return 0;
-#else
     const ZapDict *env = has_env ? (const ZapDict *)env_ : NULL;
     const ZapStr *cwds = (const ZapStr *)cwd;
     int want_cwd = (cwds && cwds->len > 0);
@@ -6196,7 +6080,7 @@ int64_t zap_popen_spawn(void *argv_list, void *env_, int64_t has_env, void *cwd,
     zap_proc_check_spec(in_spec, 0, op);
     zap_proc_check_spec(out_spec, 1, op);
     zap_proc_check_spec(err_spec, 2, op);
-#if !defined(ZAP_HAVE_SPAWN_CHDIR)
+#if !defined(ZAP_PLATFORM_WINDOWS) && !defined(ZAP_HAVE_SPAWN_CHDIR)
     if (want_cwd) {
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "cwd= is not supported on this platform");
     }
@@ -6208,6 +6092,9 @@ int64_t zap_popen_spawn(void *argv_list, void *env_, int64_t has_env, void *cwd,
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "empty argument list");
     }
     zap_proc_check_argv(argv_list, n, op);
+#if defined(ZAP_PLATFORM_WINDOWS)
+    zap_win_proc_check_options(keep_list, sflags, pgid, op);
+#endif
     char **cargv = (char **)malloc(sizeof(char *) * (size_t)(n + 1));
     if (!cargv) {
         zap_sys_oom(op);
@@ -6216,6 +6103,15 @@ int64_t zap_popen_spawn(void *argv_list, void *env_, int64_t has_env, void *cwd,
         cargv[i] = zap_sys_cstr_copy((const ZapStr *)zap_list_get_ptr(argv_list, i));
     }
     cargv[n] = NULL;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    const int64_t specs[3] = {in_spec, out_spec, err_spec};
+    int error = 0;
+    ZapPopen *h = zap_win_popen_launch(cargv, n, env, cwdz, exez, specs, pgid == 0, text, &error);
+    const char *program = exez ? exez : cargv[0];
+    free(cargv);
+    if (!h) zap_sys_fail_path(op, error, program);
+    return (int64_t)(intptr_t)h;
+#else
     char *display = strdup(exez ? exez : cargv[0]);
     int64_t nkeep = 0;
     int *keep = zap_proc_keep_fds(keep_list, &nkeep, op);
@@ -6324,26 +6220,46 @@ int64_t zap_popen_write(int64_t h_, void *data_) {
     const char *op = "process.Popen.stdin.write";
     ZapPopen *h = zap_popen_of(h_);
     zap_popen_check_stream(h, 0, op);
-#if defined(ZAP_PLATFORM_WINDOWS)
-    (void)data_;
-    return 0;
-#else
     const ZapStr *data = (const ZapStr *)data_;
-    if (h->fd[0] < 0) {
+    if (!zap_popen_pipe_open(h, 0)) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "I/O operation on closed file");
     }
     int64_t total = data->len;
     if (total <= 0) {
         return 0;
     }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    zap_win_proc_claim(h, 1, op);
+    if (!h->pipe[0]) {
+        zap_win_proc_release(h, 1);
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "I/O operation on closed file");
+    }
+#endif
     /* Copy into malloc scratch: the loop parks, and a moving GC could relocate
      * the source ZapStr out from under a pointer held across the park. */
     char *scratch = (char *)malloc((size_t)total);
     if (!scratch) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+        zap_win_proc_release(h, 1);
+#endif
         zap_sys_oom(op);
     }
     memcpy(scratch, data->data, (size_t)total);
     size_t off = 0;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    while (off < (size_t)total) {
+        DWORD n = 0;
+        int error = zap_win_proc_transfer(h->pipe[0], 1, scratch + off, (size_t)total - off, &n);
+        if (error || n == 0) {
+            zap_win_proc_release(h, 1);
+            free(scratch);
+            if (error == ECANCELED) zap_raise(cancelled_exc());
+            zap_sys_fail_errno(op, error ? error : EPIPE);
+        }
+        off += n;
+    }
+    zap_win_proc_release(h, 1);
+#else
     while (off < (size_t)total) {
         if (h->fd[0] < 0) {
             free(scratch);
@@ -6373,9 +6289,9 @@ int64_t zap_popen_write(int64_t h_, void *data_) {
         free(scratch);
         zap_sys_fail_errno(op, err);
     }
+#endif
     free(scratch);
     return total;
-#endif
 }
 
 /* process._popen_close_stream(h, which): close one stream (stdin signals EOF to
@@ -6386,14 +6302,21 @@ void zap_popen_close_stream_at(int64_t h_, int64_t which) {
     if (!h->piped[i]) {
         return;
     }
-    h->closed[i] = 1;
-#if defined(ZAP_PLATFORM_POSIX)
+#if defined(ZAP_PLATFORM_WINDOWS)
+    LONG mask = 1L << i;
+    zap_win_proc_claim(h, mask, "process.Popen.close");
+    zap_win_proc_close(&h->pipe[i]);
+#else
     zap_popen_close_stream(&h->fd[i], &h->pd[i]);
 #endif
+    h->closed[i] = 1;
     free(h->rb[i].buf);
     h->rb[i].buf = NULL;
     h->rb[i].len = h->rb[i].cap = 0;
     h->rpos[i] = 0;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    zap_win_proc_release(h, mask);
+#endif
 }
 
 /* process._popen_close(h): release every pipe this handle still holds (#2049).
@@ -6415,9 +6338,6 @@ void *zap_popen_read(int64_t h_, int64_t which, int64_t n) {
     if (n == 0) {
         return zap_str_new("", 0);
     }
-#if defined(ZAP_PLATFORM_WINDOWS)
-    return zap_str_new("", 0);
-#else
     for (;;) {
         size_t avail = h->rb[i].len - h->rpos[i];
         const char *p = h->rb[i].buf ? h->rb[i].buf + h->rpos[i] : "";
@@ -6435,7 +6355,6 @@ void *zap_popen_read(int64_t h_, int64_t which, int64_t n) {
         }
         (void)zap_popen_fill(h, i, op);
     }
-#endif
 }
 
 /* process._popen_read1(h, which, n) -> bytes: at most n bytes (n < 0: 65536)
@@ -6451,15 +6370,11 @@ void *zap_popen_read1(int64_t h_, int64_t which, int64_t n) {
     if (n < 0) {
         n = 65536;
     }
-#if defined(ZAP_PLATFORM_WINDOWS)
-    return zap_str_new("", 0);
-#else
     while (h->rb[i].len - h->rpos[i] == 0 && !h->eof[i]) {
         (void)zap_popen_fill(h, i, op);
     }
     size_t avail = h->rb[i].len - h->rpos[i];
     return zap_popen_take_buf(h, i, avail < (size_t)n ? avail : (size_t)n);
-#endif
 }
 
 /* process._popen_readline(h, which, limit) -> bytes: one line including its
@@ -6473,9 +6388,6 @@ void *zap_popen_readline(int64_t h_, int64_t which, int64_t limit) {
     if (limit == 0) {
         return zap_str_new("", 0);
     }
-#if defined(ZAP_PLATFORM_WINDOWS)
-    return zap_str_new("", 0);
-#else
     for (;;) {
         size_t avail = h->rb[i].len - h->rpos[i];
         const char *p = h->rb[i].buf ? h->rb[i].buf + h->rpos[i] : "";
@@ -6495,7 +6407,6 @@ void *zap_popen_readline(int64_t h_, int64_t which, int64_t limit) {
         }
         (void)zap_popen_fill(h, i, op);
     }
-#endif
 }
 
 /* process._popen_fileno(h, which) -> the parent's descriptor of a piped stream
@@ -6506,11 +6417,16 @@ int64_t zap_popen_fileno(int64_t h_, int64_t which) {
     ZapPopen *h = zap_popen_of(h_);
     int i = zap_popen_idx(which);
     zap_popen_check_stream(h, i, op);
+#if defined(ZAP_PLATFORM_WINDOWS)
+    zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "an overlapped pipe has no synchronous CRT descriptor");
+    return -1;
+#else
     if (h->fd[i] < 0) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "I/O operation on closed file");
     }
     h->exported[i] = 1;
     return h->fd[i];
+#endif
 }
 
 /* process._popen_piped(h, which) -> 1 when the stream was piped at spawn. */
@@ -6534,22 +6450,24 @@ int64_t zap_popen_communicate(int64_t h_, void *input, int64_t has_input, double
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "timeout must not be NaN");
     }
 #if defined(ZAP_PLATFORM_WINDOWS)
-    (void)h;
-    (void)in;
-    (void)has_input;
-    zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "not supported on Windows");
-    return 0;
-#else
+    zap_win_proc_claim(h, 7, op);
+#endif
     if (h->comm_started) {
         if (has_input && in->len > 0) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+            zap_win_proc_release(h, 7);
+#endif
             zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op,
                                "Cannot send input after starting communication");
         }
     } else {
         h->comm_started = 1;
-        if (h->piped[0] && !h->closed[0] && h->fd[0] >= 0 && has_input && in->len > 0) {
+        if (h->piped[0] && !h->closed[0] && zap_popen_pipe_open(h, 0) && has_input && in->len > 0) {
             h->cin_buf = (char *)malloc((size_t)in->len);
             if (!h->cin_buf) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+                zap_win_proc_release(h, 7);
+#endif
                 zap_sys_oom(op);
             }
             memcpy(h->cin_buf, in->data, (size_t)in->len);
@@ -6563,6 +6481,9 @@ int64_t zap_popen_communicate(int64_t h_, void *input, int64_t has_input, double
                 ZapProcSink *d = dst[i];
                 char *nb = (char *)realloc(d->buf, d->len + avail);
                 if (!nb) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+                    zap_win_proc_release(h, 7);
+#endif
                     zap_sys_oom(op);
                 }
                 memcpy(nb + d->len, h->rb[i].buf + h->rpos[i], avail);
@@ -6575,7 +6496,8 @@ int64_t zap_popen_communicate(int64_t h_, void *input, int64_t has_input, double
             h->rb[i].len = h->rb[i].cap = 0;
             h->rpos[i] = 0;
         }
-        /* The pump polls the descriptors itself. */
+#if defined(ZAP_PLATFORM_POSIX)
+        /* The POSIX pump polls the descriptors itself. */
         for (int i = 0; i < 3; i++) {
             if (h->pd[i]) {
                 zap_netpoll_close(h->pd[i]);
@@ -6586,19 +6508,23 @@ int64_t zap_popen_communicate(int64_t h_, void *input, int64_t has_input, double
             zap_netpoll_close(h->pid_pd);
             h->pid_pd = NULL;
         }
+#endif
     }
+    int64_t deadline = has_timeout ? zap_proc_deadline(timeout_s) : 0;
+    size_t before[3] = {0, h->cout.len, h->cerr.len};
+    int io_err = 0;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int pr = zap_win_proc_pump(h, deadline, &io_err);
+#else
     int none = -1;
     int *in_fd = (h->piped[0] && !h->closed[0]) ? &h->fd[0] : &none;
     int none1 = -1, none2 = -1;
     int *out_fd = (h->piped[1] && !h->closed[1] && !h->eof[1]) ? &h->fd[1] : &none1;
     int *err_fd = (h->piped[2] && !h->closed[2] && !h->eof[2]) ? &h->fd[2] : &none2;
-    int reaped = h->reaped, status = 0, io_err = 0;
+    int reaped = h->reaped, status = 0;
     ZapProcPump pump = {in_fd, out_fd, err_fd, &h->pidfd, h->cin_buf, h->cin_len, &h->cin_off,
                         &h->cout, &h->cerr, (pid_t)h->pid, &reaped, &status};
-    int64_t deadline = has_timeout ? zap_proc_deadline(timeout_s) : 0;
-    size_t before[3] = {0, h->cout.len, h->cerr.len};
     int pr = zap_proc_pump(&pump, deadline, &io_err);
-    zap_popen_comm_boundary(h, before);
     if (reaped && !h->reaped) {
         zap_popen_set_reaped(h, status);
     }
@@ -6608,20 +6534,23 @@ int64_t zap_popen_communicate(int64_t h_, void *input, int64_t has_input, double
             h->eof[i] = 1;
         }
     }
+#endif
+    zap_popen_comm_boundary(h, before);
+    if (pr == ZAP_PUMP_DONE) {
+        free(h->cin_buf);
+        h->cin_buf = NULL;
+        h->cin_len = h->cin_off = 0;
+    }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    zap_win_proc_release(h, 7);
+#endif
     if (pr == ZAP_PUMP_CANCELLED) {
         zap_raise(cancelled_exc());
     }
     if (pr == ZAP_PUMP_ERROR) {
         zap_sys_fail_errno(op, io_err);
     }
-    if (pr == ZAP_PUMP_DONE) {
-        free(h->cin_buf);
-        h->cin_buf = NULL;
-        h->cin_len = h->cin_off = 0;
-        return 1;
-    }
-    return 0;
-#endif
+    return pr == ZAP_PUMP_DONE;
 }
 
 /* process._popen_take(h, which) -> the output communicate() accumulated for
@@ -6639,11 +6568,12 @@ void *zap_popen_take(int64_t h_, int64_t which) {
 /* process._popen_poll(h) -> 1 once the child has exited (reaping it without
  * blocking), else 0. The prelude turns this into `Optional[int64]` (#2052). */
 int64_t zap_popen_poll(int64_t h_) {
-#if defined(ZAP_PLATFORM_POSIX)
-    return zap_popen_try_reap(zap_popen_of(h_));
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int done = zap_win_proc_reap(zap_popen_of(h_));
+    if (done < 0) zap_sys_fail_errno("process.Popen.poll", EIO);
+    return done;
 #else
-    (void)h_;
-    return 0;
+    return zap_popen_try_reap(zap_popen_of(h_));
 #endif
 }
 
@@ -6657,14 +6587,20 @@ int64_t zap_popen_exited(int64_t h_) { return zap_popen_of(h_)->reaped ? 1 : 0; 
  * raises Cancelled and leaves the child running. The stream pipes stay open:
  * output still buffered in them remains readable after the wait (#2049). */
 int64_t zap_popen_wait(int64_t h_, double timeout_s, int64_t has_timeout) {
-#if defined(ZAP_PLATFORM_POSIX)
     ZapPopen *h = zap_popen_of(h_);
     if (has_timeout && isnan(timeout_s)) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "process.Popen.wait", "timeout must not be NaN");
     }
+    int64_t deadline = has_timeout ? zap_proc_deadline(timeout_s) : 0;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int error = 0;
+    int result = zap_win_proc_wait(h, deadline, &error);
+    if (result == ZAP_PUMP_CANCELLED) zap_raise(cancelled_exc());
+    if (result == ZAP_PUMP_ERROR) zap_sys_fail_errno("process.Popen.wait", error);
+    return result == ZAP_PUMP_DONE;
+#else
     if (!h->reaped) {
         int status = 0;
-        int64_t deadline = has_timeout ? zap_proc_deadline(timeout_s) : 0;
         int wr = zap_proc_wait_child((pid_t)h->pid, h->pid_pd, deadline, &status);
         if (wr == ZAP_PROC_WAIT_CANCELLED) {
             zap_raise(cancelled_exc());
@@ -6678,12 +6614,6 @@ int64_t zap_popen_wait(int64_t h_, double timeout_s, int64_t has_timeout) {
         zap_popen_set_reaped(h, status);
     }
     return 1;
-#else
-    (void)h_;
-    (void)timeout_s;
-    (void)has_timeout;
-    zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "process.Popen.wait", "not supported on Windows");
-    return 0;
 #endif
 }
 
@@ -6719,9 +6649,31 @@ void zap_popen_signal(int64_t h_, int64_t sig) {
         }
     }
 #else
-    (void)h_;
-    (void)sig;
-    zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "process.Popen.signal", "not supported on Windows");
+    const char *op = "process.Popen.send_signal";
+    ZapPopen *h = zap_popen_of(h_);
+    int terminate = sig == 15 || sig == 9;
+    int console = sig == 2 || sig == 32;
+    if (!terminate && !console) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "signal is not available on this platform");
+    }
+    if (console && !h->console_group) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "console signals require process_group=0");
+    }
+    AcquireSRWLockExclusive(&h->process_mu);
+    int done = zap_win_proc_reap_locked(h);
+    DWORD error = ERROR_SUCCESS;
+    if (done < 0) error = GetLastError();
+    if (done == 0) {
+        BOOL ok = terminate ? TerminateProcess(h->process, 1)
+                            : GenerateConsoleCtrlEvent(sig == 2 ? CTRL_C_EVENT : CTRL_BREAK_EVENT,
+                                                       (DWORD)h->pid);
+        if (!ok) {
+            error = GetLastError();
+            if (zap_win_proc_reap_locked(h) == 1) error = ERROR_SUCCESS;
+        }
+    }
+    ReleaseSRWLockExclusive(&h->process_mu);
+    if (error != ERROR_SUCCESS) zap_sys_fail_errno(op, zap_win_proc_errno(error));
 #endif
 }
 

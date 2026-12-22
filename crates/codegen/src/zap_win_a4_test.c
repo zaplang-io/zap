@@ -37,6 +37,7 @@
 #include <io.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
@@ -93,6 +94,30 @@ extern int64_t zap_fs_is_file(void *path);
 extern int64_t zap_fs_exists(void *path);
 /* collections */
 extern int64_t zap_list_len(void *l);
+extern void *zap_list_new(void);
+extern void zap_list_push_ptr(void *l, void *v);
+/* subprocess */
+extern int64_t zap_popen_spawn(void *, void *, int64_t, void *, int64_t, int64_t, int64_t,
+                              void *, void *, int64_t, int64_t, int64_t);
+extern int64_t zap_popen_communicate(int64_t, void *, int64_t, double, int64_t);
+extern int64_t zap_popen_wait(int64_t, double, int64_t);
+extern int64_t zap_popen_write(int64_t, void *);
+extern void *zap_popen_read(int64_t, int64_t, int64_t);
+extern void *zap_popen_readline(int64_t, int64_t, int64_t);
+extern void *zap_popen_take(int64_t, int64_t);
+extern int64_t zap_popen_poll(int64_t);
+extern int64_t zap_popen_returncode(int64_t);
+extern void zap_popen_signal(int64_t, int64_t);
+extern void zap_popen_close_stream_at(int64_t, int64_t);
+extern void zap_popen_close(int64_t);
+#if defined(ZAP_WIN_PROC_TEST)
+extern int zap_win_proc_test_cancelled(int64_t, int);
+#endif
+extern void *zap_process_exec(void *, int64_t, void *, int64_t, void *, double, int64_t,
+                              void *, int64_t, int64_t, int64_t, int64_t, void *, void *,
+                              int64_t, int64_t);
+extern int64_t zap_process_result_code(void *);
+extern void *zap_process_result_stdout(void *);
 /* crypto */
 extern void *zap_crypto_file_digest(void *path, void *name);
 extern void *zap_crypto_hexdigest(void *handle);
@@ -105,6 +130,9 @@ extern void zap_net_close(void *s);
 /* scheduler + channels */
 extern void *zap_chan_new(int64_t cap);
 extern void zap_spawn(void *fn, void *arg);
+extern void *zap_scope_enter(int64_t);
+extern void zap_scope_exit_cancel(void *);
+extern void zap_spawn_scoped(void *, void *, void *, const char *);
 extern void zap_chan_send_i64(void *ch, int64_t v);
 extern int64_t zap_chan_recv_i64(void *ch);
 extern void zap_rt_join_all(void);
@@ -158,6 +186,7 @@ static int g_failures = 0;
             printf("FAIL - %s\n", label);                                                      \
             g_failures++;                                                                      \
         }                                                                                      \
+        fflush(stdout);                                                                        \
     } while (0)
 
 static void *s(const char *c) { return zap_str_new(c, (int64_t)strlen(c)); }
@@ -243,8 +272,156 @@ static int check_print_flush(int fd, void *stream) {
     return ok;
 }
 
+/* A child of this harness provides byte-exact I/O without a shell or a
+ * separately deployed fixture. stderr is flooded before each echoed block. */
+static int proc_child(const char *mode) {
+    _setmode(0, _O_BINARY);
+    _setmode(1, _O_BINARY);
+    _setmode(2, _O_BINARY);
+    if (strcmp(mode, "lines") == 0) {
+        fputs("ready\r", stdout);
+        fflush(stdout);
+        if (getchar() != 'x') return 20;
+        fputs("\nrest\r\n", stdout);
+        return 7;
+    }
+    if (strcmp(mode, "wait") == 0) {
+        Sleep(30000);
+        return 21;
+    }
+    if (strcmp(mode, "delayed-echo") == 0) Sleep(200);
+    if (strcmp(mode, "late") == 0) {
+        Sleep(100);
+        fputs("late output", stdout);
+        return 0;
+    }
+    if (strcmp(mode, "grandchild") == 0) {
+        char exe[32768], command[32768];
+        if (!GetModuleFileNameA(NULL, exe, sizeof exe)) return 24;
+        int n = snprintf(command, sizeof command, "\"%s\" --process-child late", exe);
+        if (n < 0 || (size_t)n >= sizeof command) return 25;
+        STARTUPINFOA si = {0};
+        si.cb = sizeof si;
+        PROCESS_INFORMATION pi;
+        if (!CreateProcessA(exe, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 26;
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        return 0;
+    }
+    char bytes[4096];
+    size_t n;
+    while ((n = fread(bytes, 1, sizeof bytes, stdin)) != 0) {
+        if (fwrite(bytes, 1, n, stderr) != n ||
+            fwrite(bytes, 1, n, stdout) != n || fflush(stdout) != 0) return 22;
+    }
+    return ferror(stdin) ? 23 : 0;
+}
+
+static void *proc_args(const char *mode) {
+    char exe[32768];
+    if (!GetModuleFileNameA(NULL, exe, sizeof exe)) abort();
+    void *args = zap_list_new();
+    zap_list_push_ptr(args, s(exe));
+    zap_list_push_ptr(args, s("--process-child"));
+    zap_list_push_ptr(args, s(mode));
+    return args;
+}
+
+static int64_t proc_start(const char *mode, int64_t in, int64_t out, int64_t err, int text) {
+    return zap_popen_spawn(proc_args(mode), NULL, 0, NULL, in, out, err, NULL, NULL, 0, -1, text);
+}
+
+#if defined(ZAP_WIN_PROC_TEST)
+typedef struct {
+    int64_t p;
+    void *ready;
+    int read_pipe;
+    int cancelled;
+} ProcWaitCase;
+
+static void *proc_park(void *arg) {
+    ProcWaitCase *test = arg;
+    zap_chan_send_i64(test->ready, 1);
+    test->cancelled = zap_win_proc_test_cancelled(test->p, test->read_pipe);
+    return NULL;
+}
+#endif
+
+static void test_process(void) {
+    char payload[1000000];
+    memset(payload, 'x', sizeof payload);
+    payload[0] = '\0';
+    int64_t p = proc_start("echo", -1, -1, -1, 0);
+    CHECK(zap_popen_communicate(p, zap_str_new(payload, sizeof payload), 1, 15, 1) == 1,
+          "T16 communicate moves 1 MB in and drains both outputs");
+    ZapStr *out = zap_popen_take(p, 1);
+    CHECK(out->len == sizeof payload && memcmp(out->data, payload, sizeof payload) == 0,
+          "T16 stdout is byte-exact");
+    ZapStr *err = zap_popen_take(p, 2);
+    CHECK(err->len == sizeof payload && memcmp(err->data, payload, sizeof payload) == 0,
+          "T16 stderr is byte-exact");
+    CHECK(zap_popen_poll(p) && zap_popen_returncode(p) == 0, "T16 poll caches exit status");
+
+    p = proc_start("delayed-echo", -1, -1, -3, 0);
+    CHECK(!zap_popen_communicate(p, zap_str_new(payload, sizeof payload), 1, 0.01, 1),
+          "T16 communicate can time out while feeding stdin");
+    CHECK(zap_popen_communicate(p, NULL, 0, 15, 1) == 1,
+          "T16 communicate finishes sending pending stdin on retry");
+    out = zap_popen_take(p, 1);
+    CHECK(out->len == sizeof payload && memcmp(out->data, payload, sizeof payload) == 0,
+          "T16 retry preserves every input byte exactly once");
+
+    p = proc_start("lines", -1, -1, -3, 1);
+    CHECK(streq(zap_popen_readline(p, 1, -1), "ready\n"), "T16 text readline translates CR");
+    CHECK(zap_popen_write(p, s("x")) == 1, "T16 streaming stdin.write");
+    zap_popen_close_stream_at(p, 0);
+    zap_popen_close_stream_at(p, 0);
+    CHECK(streq(zap_popen_read(p, 1, -1), "rest\n"), "T16 split CRLF and read to EOF");
+    CHECK(streq(zap_popen_read(p, 1, 1), ""), "T16 repeated EOF");
+    CHECK(zap_popen_wait(p, 15, 1) == 1 && zap_popen_wait(p, 0, 1) == 1 &&
+              zap_popen_returncode(p) == 7,
+          "T16 wait returns and caches the native exit code");
+    zap_popen_close(p);
+
+    p = proc_start("wait", -3, -1, -2, 0);
+    CHECK(zap_popen_wait(p, 0.01, 1) == 0 && !zap_popen_poll(p),
+          "T16 wait deadline leaves the child alive");
+    CHECK(!zap_popen_communicate(p, NULL, 0, 0.01, 1),
+          "T16 communicate deadline cancels an in-flight read");
+    zap_popen_signal(p, 15);
+    CHECK(zap_popen_communicate(p, NULL, 0, 15, 1) == 1,
+          "T16 communicate can resume after a timeout");
+    CHECK(streq(zap_popen_take(p, 1), "") && zap_popen_returncode(p) == 1,
+          "T16 terminate produces the Windows exit code");
+
+    void *run = zap_process_exec(proc_args("grandchild"), 0, NULL, 0, NULL, 15, 1, NULL, 0,
+                                 -3, -1, -3, NULL, NULL, 0, -1);
+    CHECK(zap_process_result_code(run) == 0 &&
+              streq(zap_process_result_stdout(run), "late output"),
+          "T16 run drains output written after the direct child exits");
+
+#if defined(ZAP_WIN_PROC_TEST)
+    p = proc_start("wait", -3, -1, -3, 0);
+    ProcWaitCase waits[2] = {{p, zap_chan_new(1), 0, 0}, {p, zap_chan_new(1), 1, 0}};
+    void *scope = zap_scope_enter(0);
+    zap_spawn_scoped((void *)proc_park, &waits[0], scope, "process wait");
+    zap_spawn_scoped((void *)proc_park, &waits[1], scope, "process read");
+    for (int i = 0; i < 2; i++) (void)zap_chan_recv_i64(waits[i].ready);
+    Sleep(50);
+    ULONGLONG start = GetTickCount64();
+    zap_scope_exit_cancel(scope);
+    CHECK(waits[0].cancelled && waits[1].cancelled && GetTickCount64() - start < 5000 &&
+              !zap_popen_poll(p),
+          "T16 scope cancellation wakes the parked wait and pipe read, leaving the child alive");
+    zap_popen_signal(p, 9);
+    CHECK(zap_popen_wait(p, 15, 1) == 1 && zap_popen_returncode(p) == 1,
+          "T16 kill and wait still work after cancellation");
+    zap_popen_close(p);
+#endif
+}
+
 int main(int argc, char **argv) {
-    (void)argv;
+    if (argc == 3 && strcmp(argv[1], "--process-child") == 0) return proc_child(argv[2]);
     if (argc > 1) {
         void *args = zap_sys_argv();
         CHECK(zap_list_len(args) == 5, "T0 Windows argv count");
@@ -498,6 +675,7 @@ int main(int argc, char **argv) {
     zap_spawn(check_coroutine_guard, guard_result);
     CHECK(zap_chan_recv_i64(guard_result) == 1, "T15 guard lies outside readable stack pages");
 
+    test_process();
     zap_rt_join_all();
 
     if (g_failures == 0) {

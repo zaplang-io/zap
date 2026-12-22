@@ -296,6 +296,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/process_windows.inc.c",
+        text: include_str!("runtime/process_windows.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/crypto.inc.c",
         text: include_str!("runtime/crypto.inc.c"),
         in_tu: true,

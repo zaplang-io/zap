@@ -968,6 +968,9 @@ call_expr     ::= postfix "(" [ arg_list ] ")" ;
                      separators, sort_keys and ensure_ascii. raw_decode
                      accepts s and idx, plus keyword-only parse_float.
                      json.JSONDecodeError is a qualified exception name. *)
+                  (* process.Popen and the run family use ordinary calls and
+                     keyword binding. On Windows process_group=0 creates a
+                     console group (#2535). *)
                   (* Hex codecs (#1932) use ordinary calls. The optional sep
                      and bytes_per_sep parameters of hex.encode and crypto.hex
                      can be positional or named. bytes_per_sep requires a sep

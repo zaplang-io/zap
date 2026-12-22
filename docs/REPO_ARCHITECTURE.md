@@ -279,6 +279,12 @@ addresses, `Ty::I64`). The IR `resolve_ty` maps each source spelling to that
 word. Module facets reject `module._name` outside a prelude body through
 `Checker::in_internal_fn`.
 
+On Windows, `runtime/process_windows.inc.c` connects subprocess streams and
+process handles to the IOCP poller. Each parent pipe end uses overlapped I/O
+and each child end is synchronous. Process-handle waits post completion
+packets to the same poller, which uses the scheduler's deadline and scope
+cancellation machinery.
+
 Streaming hash contexts have nominal reference types in ZIR. The portable
 digests (#1933) store their state in a tagged GC-managed atomic allocation.
 The scoped OpenSSL digests (#795) use an atomic wrapper around a C-owned
