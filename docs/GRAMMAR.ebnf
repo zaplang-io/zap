@@ -178,12 +178,11 @@ decorators    ::= { "@" decorator_name [ "(" [ arg_list ] ")" ] NEWLINE } ;
                      grammar; the compile-time reflection mechanism they drive is
                      specified in docs/COMPTIME.md (epic #1248). *)
 
-decorator_name ::= dotted_name | "range" ;
-                  (* `dotted_name`, except the leading segment may be the
-                     `range` keyword: the built-in `@range(...)` field decorator
-                     (D-0036/D-0101) would otherwise collide with the keyword.
-                     Only `range` is allowed; every other keyword stays
-                     reserved. *)
+decorator_name ::= dotted_name ;
+                  (* The built-in `@range(...)` field decorator (D-0036/D-0101)
+                     is an ordinary `dotted_name`: `range` is an IDENT, not a
+                     reserved word (#2525). Before #2525 this production had a
+                     special case for the `range` keyword. *)
 
 (* ---------- Functions (D-0003, D-0038) ---------- *)
 
@@ -596,10 +595,18 @@ target_elem   ::= [ "*" ] target                (* at most one "*" per tuple (se
    is strictly widening — every program that parsed before still parses — so it
    is backward-compatible.
 
-   `close` (#2525) is not reserved at all: it is the built-in channel function
-   `close(ch)`, an ordinary IDENT naming a built-in like `len`, so a type can
-   declare `def close(self)` and a program can use `close` as a name, field or
-   parameter (Python's `file.close()` / `sock.close()` spelling).
+   `close` and `range` (#2525) are not reserved at all. `close` is the built-in
+   channel function `close(ch)` and `range` is the built-in `range(...)` function
+   and the `range` type; both are ordinary IDENTs naming built-ins, like `len`.
+   So a type can declare `def close(self)` / `def range(self)`, and a program can
+   use either word as a method, field, parameter, keyword-argument label,
+   pattern label, import path segment or alias, or variable name (Python's
+   `file.close()` / `sock.close()`, `numpy.histogram(range=...)` spellings).
+   `range` in type position (`range r = range(3)`) is an ordinary `type_name`
+   that sema resolves to the built-in range type. An unqualified call
+   `close(...)` / `range(...)` always reaches the built-in, even where a
+   same-named local or top-level function is in scope; that is the rule for
+   every built-in name and is tracked in #2458.
 
    The disambiguating marker is a trailing ":" + indented block, except for
    `spawn` and `python` which have no ":" marker (noted below):
