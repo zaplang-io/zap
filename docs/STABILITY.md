@@ -658,7 +658,8 @@ matching per-section tier; this table is the cross-surface source of truth.
 **Standard library (per module; `crates/sema/src/modules/`, D-0056).**
 
 The `xml` module remains Experimental, including strict parsing, ElementPath,
-and pull parsing. [XML parity decision](../decisions/stdlib/2106-xml-parity.md)
+pull parsing, document wrappers, parser targets, and canonicalization.
+[XML decision](../decisions/stdlib/2530-2534-xml-document-and-stream-apis.md)
 
 
 | Surface | Tier |

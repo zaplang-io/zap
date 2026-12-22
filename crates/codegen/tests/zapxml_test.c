@@ -228,6 +228,66 @@ static void check_stream_encodings(void) {
     }
 }
 
+static void check_encoding_declaration(const char *doc, size_t len, const char *value,
+                                       int64_t code, const char *message) {
+    ZapXmlLex *cursor = zap_xml_lex_new(zap_str_new(doc, (int64_t)len), 1);
+    if (code) {
+        assert(zap_xml_lex_next(cursor) == ZAP_XTOK_ERR);
+        assert(cursor->error_code == code);
+        assert(!strcmp(cursor->error, message));
+        reset_allocations();
+        cursor = zap_xml_stream_new();
+        zap_xml_stream_feed(cursor, zap_str_new(doc, (int64_t)len), 1);
+        assert(zap_xml_lex_next(cursor) == ZAP_XTOK_ERR);
+        assert(!strcmp(cursor->error, message));
+    } else {
+        assert(zap_xml_lex_next(cursor) == ZAP_XTOK_OPEN);
+        assert(zap_xml_lex_next(cursor) == ZAP_XTOK_SCLOSE);
+        assert(zap_xml_lex_next(cursor) == ZAP_XTOK_TEXT);
+        ZapStr *result = zap_xml_lex_value(cursor);
+        assert(result->len == (int64_t)strlen(value));
+        assert(!memcmp(result->data, value, (size_t)result->len));
+        assert(zap_xml_lex_next(cursor) == ZAP_XTOK_CLOSE);
+        assert(zap_xml_lex_next(cursor) == ZAP_XTOK_END);
+    }
+    reset_allocations();
+    check_stream_encoding(doc, len, value, code);
+}
+
+static void check_encoding_aliases_and_errors(void) {
+    const char *latin[] = {"LATIN1", "Iso8859-1", "iso_8859_1", "l1"};
+    char doc[192];
+    for (size_t i = 0; i < sizeof latin / sizeof *latin; ++i) {
+        int len = snprintf(doc, sizeof doc, "<?xml version='1.0' encoding='%s'?><r>\xe9</r>", latin[i]);
+        check_encoding_declaration(doc, (size_t)len, "\xc3\xa9", 0, NULL);
+    }
+    const char ascii[] = "<?xml version='1.0' encoding='us_ascii'?><r>&#233;</r>";
+    check_encoding_declaration(ascii, sizeof ascii - 1, "\xc3\xa9", 0, NULL);
+
+    const char numeric[] = "<?xml version='1.0' encoding='646'?><r/>";
+    const char unknown[] = "<?xml version='1.0' encoding='cp1252'?><r/>";
+    const char mismatch[] = "<?xml version='1.0' encoding='UTF-16'?><r/>";
+    const char bom_mismatch[] = "\xef\xbb\xbf<?xml version='1.0' encoding='latin1'?><r/>";
+    check_encoding_declaration(numeric, sizeof numeric - 1, NULL, ZAP_XML_INVALID_DECL,
+                               "invalid XML declaration");
+    check_encoding_declaration(unknown, sizeof unknown - 1, NULL, ZAP_XML_UNKNOWN_ENCODING,
+                               "unknown XML encoding");
+    check_encoding_declaration(mismatch, sizeof mismatch - 1, NULL, ZAP_XML_INCORRECT_ENCODING,
+                               "encoding specified in XML declaration is incorrect");
+    check_encoding_declaration(bom_mismatch, sizeof bom_mismatch - 1, NULL, ZAP_XML_INCORRECT_ENCODING,
+                               "encoding specified in XML declaration is incorrect");
+    for (int be = 0; be <= 1; ++be) {
+        char wide[224];
+        size_t len = encode_utf16(wide, unknown, be, 1);
+        check_encoding_declaration(wide, len, NULL, ZAP_XML_UNKNOWN_ENCODING, "unknown XML encoding");
+        const char *opposite = be ? "utf-16le" : "utf-16be";
+        snprintf(doc, sizeof doc, "<?xml version='1.0' encoding='%s'?><r/>", opposite);
+        len = encode_utf16(wide, doc, be, 0);
+        check_encoding_declaration(wide, len, NULL, ZAP_XML_INCORRECT_ENCODING,
+                                   "encoding specified in XML declaration is incorrect");
+    }
+}
+
 static void check_encoded_values(void) {
     const char latin[] =
         "<?xml version='1.0' encoding='ISO-8859-1'?><a key='\xe9\r\n&#13;\t'>&#x0000000000041;</a>";
@@ -341,6 +401,7 @@ int main(void) {
     check_encoded_values();
     check_stream_bom();
     check_stream_encodings();
+    check_encoding_aliases_and_errors();
     check_misc_tokens();
     return 0;
 }

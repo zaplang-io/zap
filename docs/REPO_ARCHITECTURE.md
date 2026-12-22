@@ -160,6 +160,10 @@ XML keeps its tokenizer and incremental input cursor in
 `crates/codegen/src/runtime/xml.inc.c`. The cursor traces its source and
 stores token slices as offsets. `crates/syntax/src/xml_prelude.zap` implements
 the tree, namespace resolution, ElementPath, serialization, and file adapters.
+The runtime decodes streaming byte inputs before lexical probing and carries
+partial encoding markers and scalars across chunks. The prelude handles
+namespace event ordering, target dispatch, document I/O, and canonical
+serialization over the validated token stream.
 See the [XML design](../design/0033-xml.md).
 
 Built-in, compiler-known namespaced modules (`os`, `io`, `time`, `net`, …) are

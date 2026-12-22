@@ -719,7 +719,9 @@ def xml_review_stream():
     assert len(parser.close()) == 0
 
 def xml_inherited_prefix_mutation():
-    auto root = xml.fromstring("<r xmlns:ns0='urn:old'><ns0:item/><bare ns0:a='x'/><ns0:both ns0:a='x'/></r>")
+    auto root = xml.fromstring(
+        "<r xmlns:ns0='urn:old'><ns0:item/><bare ns0:a='x'/><ns0:both ns0:a='x'/></r>",
+    )
     for child in root.children:
         child.set_attr("{urn:new}b", "y")
         auto detached = xml.fromstring(xml.dumps(child))
@@ -751,18 +753,41 @@ def xml_extended_pull_events():
                 events.append(kind + ":" + payload.name + ":" + payload.text)
     auto root = parser.close()
     assert len(root) == 0 and root.text == "x"
-    assert events == [
-        "pi:pre:", "start-ns:p=urn:p", "start-ns:=urn:d", "start:a:",
-        "comment::inner", "start-ns:p=urn:q", "start-ns:=", "start:p:b:",
-        "end:p:b:", "end-ns:=", "end-ns:p=urn:q", "pi:post:raw&x",
-        "end:a:x", "end-ns:=urn:d", "end-ns:p=urn:p", "comment::after",
-    ]
+    assert events == ["pi:pre:", "start-ns:p=urn:p", "start-ns:=urn:d", "start:a:", "comment::inner", "start-ns:p=urn:q", "start-ns:=", "start:p:b:", "end:p:b:", "end-ns:=", "end-ns:p=urn:q", "pi:post:raw&x", "end:a:x", "end-ns:=urn:d", "end-ns:p=urn:p", "comment::after"]
     bool unknown = False
     try:
         xml.XMLPullParser(events=["comment", "invalid"])
     except ValueError:
         unknown = True
     assert unknown
+    auto ns_parser = xml.XMLPullParser(events=["start-ns"])
+    ns_parser.feed(b"<r xmlns:p='urn:p' xmlns='urn:d'/>")
+    auto parent = ns_parser.close()
+    for event, payload in ns_parser.read_events():
+        assert event == "start-ns"
+        bool not_child = False
+        try:
+            parent.append(payload)
+        except ValueError:
+            not_child = True
+        assert not_child and len(parent) == 0
+        for method in ["xml", "html", "text"]:
+            bool not_markup = False
+            try:
+                xml.dumps(payload, method=method)
+            except ValueError:
+                not_markup = True
+            assert not_markup
+        # Direct mutation through the public children list still gets
+        # validated by serialization.
+        parent.children.append(payload)
+        bool invalid_child = False
+        try:
+            xml.dumps(parent)
+        except ValueError:
+            invalid_child = True
+        assert invalid_child
+        parent.children.pop()
     auto mutable = xml.XMLPullParser(events=["start", "end-ns"])
     mutable.feed(b"<r xmlns:p='urn:p'>")
     mutable.read_events()[0][1].clear()
@@ -784,28 +809,128 @@ def xml_extended_pull_events():
 
 struct XmlGoldenTarget:
     list[str] calls
-    bool fail = False
+    str fail_on = ""
+    str reenter = ""
+    Optional[XmlParser] parser = None
+
+    def record(self, str kind, str detail):
+        self.calls.append(kind + detail)
+        if self.fail_on == kind:
+            raise KeyError("callback:" + kind)
 
     def start(self, XmlElement element):
-        self.calls.append("start:" + element.name)
-        if self.fail:
-            raise KeyError(element.name)
+        self.record("start", ":" + element.name)
+        if self.reenter == "feed":
+            self.parser.unwrap().feed(b"<never/>")
+        elif self.reenter == "close":
+            self.parser.unwrap().close()
 
     def data(self, str text):
-        self.calls.append("data:" + text)
+        self.record("data", ":" + text)
 
     def end(self, str name):
-        self.calls.append("end:" + name)
+        self.record("end", ":" + name)
 
     def comment(self, str text):
-        self.calls.append("comment:" + text)
+        self.record("comment", ":" + text)
 
     def pi(self, str target, str text):
-        self.calls.append("pi:" + target + ":" + text)
+        self.record("pi", ":" + target + ":" + text)
 
     def close(self) -> XmlElement:
-        self.calls.append("close")
+        self.record("close", "")
         return xml.Element("result")
+
+def xml_assert_parser_terminal(XmlParser parser):
+    bool feed_rejected = False
+    try:
+        parser.feed(b"<second/>")
+    except ValueError as error:
+        feed_rejected = str(error).contains("closed")
+    assert feed_rejected
+    bool close_rejected = False
+    try:
+        parser.close()
+    except ValueError as error:
+        close_rejected = str(error).contains("closed")
+    assert close_rejected
+
+def xml_target_failures():
+    for event in ["start", "data", "end", "comment", "pi", "close"]:
+        auto target = XmlGoldenTarget(calls=[], fail_on=event)
+        auto parser = xml.XMLParser(target=target)
+        bool caught = False
+        try:
+            parser.feed(b"<?before note?><!--before--><root>body</root>")
+            parser.close()
+        except KeyError as error:
+            caught = str(error).contains("callback:" + event)
+        assert caught and target.calls[-1].startswith(event)
+        xml_assert_parser_terminal(parser)
+    for call in ["feed", "close"]:
+        auto target = XmlGoldenTarget(calls=[], reenter=call)
+        auto parser = xml.XMLParser(target=target)
+        target.parser = Optional.Some(parser)
+        bool rejected = False
+        try:
+            parser.feed(b"<root>body</root>")
+        except ValueError as error:
+            rejected = str(error).contains("callback")
+        target.parser = Optional.None
+        assert rejected and target.calls == ["start:root"]
+        xml_assert_parser_terminal(parser)
+
+def xml_tree_builder_direct():
+    auto builder = xml.TreeBuilder(insert_comments=True, insert_pis=True)
+    bool data_without_element = False
+    try:
+        builder.data("stray")
+    except ValueError:
+        data_without_element = True
+    assert data_without_element
+    bool end_without_element = False
+    try:
+        builder.end("stray")
+    except ValueError:
+        end_without_element = True
+    assert end_without_element
+
+    builder.start(xml.Element("root"))
+    builder.data("before")
+    builder.comment("note")
+    builder.data("between")
+    builder.pi("target", "value")
+    builder.data("after")
+    bool incomplete = False
+    try:
+        builder.close()
+    except ValueError:
+        incomplete = True
+    assert incomplete
+    builder.end("root")
+    bool second_root = False
+    try:
+        builder.start(xml.Element("second"))
+    except ValueError:
+        second_root = True
+    assert second_root
+    auto root = builder.close()
+    assert root.text == "before" and len(root) == 2
+    assert root.children[0].text == "note" and root.children[0].tail == "between"
+    assert root.children[1].name == "target" and root.children[1].text == "value"
+    assert root.children[1].tail == "after"
+    bool already_closed = False
+    try:
+        builder.start(xml.Element("closed"))
+    except ValueError:
+        already_closed = True
+    assert already_closed
+    bool repeated_close = False
+    try:
+        builder.close()
+    except ValueError:
+        repeated_close = True
+    assert repeated_close
 
 def xml_target_factory(XmlElement node) -> XmlElement:
     node.set_attr("factory", "yes")
@@ -817,19 +942,22 @@ def xml_parser_targets():
     parser.feed(b"<!--before--><r>ab")
     parser.feed(b"<![CDATA[cd]]><?go now?><c/>ef</r><!--after-->")
     assert parser.close().name == "result"
-    assert target.calls == [
-        "comment:before", "start:r", "data:ab", "data:cd", "pi:go:now",
-        "start:c", "end:c", "data:ef", "end:r", "comment:after", "close",
-    ]
+    assert target.calls == ["comment:before", "start:r", "data:ab", "data:cd", "pi:go:now", "start:c", "end:c", "data:ef", "end:r", "comment:after", "close"]
     bool closed = False
     try:
         parser.feed(b"")
     except ValueError:
         closed = True
     assert closed
-    auto tree = xml.TreeBuilder(element_factory=xml_target_factory, insert_comments=True, insert_pis=True)
+    auto tree = xml.TreeBuilder(
+        element_factory=xml_target_factory,
+        insert_comments=True,
+        insert_pis=True,
+    )
     auto builder_parser = xml.XMLParser(target=tree)
-    builder_parser.feed(b"<!--outside--><r>A<!--kept-->B<?go now?>C<c/>D</r><?outside?>")
+    builder_parser.feed(
+        b"<!--outside--><r>A<!--kept-->B<?go now?>C<c/>D</r><?outside?>",
+    )
     auto root = builder_parser.close()
     assert len(root) == 3 and root.text == "A"
     assert root.children[0].text == "kept" and root.children[0].tail == "B"
@@ -839,19 +967,6 @@ def xml_parser_targets():
     auto regular = xml.XMLParser()
     regular.feed(b"<r>A<!--dropped-->B<?dropped?>C</r>")
     assert regular.close().text == "ABC"
-    auto failed = xml.XMLParser(target=XmlGoldenTarget(calls=[], fail=True))
-    bool callback_error = False
-    try:
-        failed.feed(b"<root/>")
-    except KeyError:
-        callback_error = True
-    assert callback_error
-    bool failed_closed = False
-    try:
-        failed.close()
-    except ValueError:
-        failed_closed = True
-    assert failed_closed
     auto missing = xml.XMLParser()
     missing.feed(b"<a>")
     bool truncated = False
@@ -877,8 +992,15 @@ def xml_document_wrapper():
         auto root = xml.Element("{urn:document}r").set_text("café 🌍")
         tree = xml.ElementTree(element=root)
         assert tree.getroot().unwrap().text == "café 🌍"
-        tree.write(file=path, encoding="utf-16be", default_namespace="urn:document", xml_declaration=True)
-        auto readback = xml.ElementTree(file=path)
+        tree.write(
+            path,
+            "utf-16be",
+            True,
+            "urn:document",
+            "xml",
+            short_empty_elements=False,
+        )
+        auto readback = xml.ElementTree(element=xml.Element("replaced"), file=path)
         assert readback.getroot().unwrap().namespace == "urn:document"
         assert readback.getroot().unwrap().text == root.text
         tree.write(stream=output, encoding="utf-8", short_empty_elements=False)
@@ -920,9 +1042,154 @@ def xml_document_wrapper():
         os.remove(path)
         os.rmdir(dir)
 
+def xml_canonical_output():
+    # W3C C14N 2.0 examples 1–3 (PIs, comments, and document boundaries).
+    auto w3c = "<?xml version='1.0'?>\n\n<?xml-stylesheet   href=\"doc.xsl\"\n   type=\"text/xsl\"   ?>\n\n<!DOCTYPE doc SYSTEM \"doc.dtd\">\n\n<doc>Hello, world!<!-- Comment 1 --></doc>\n\n<?pi-without-data     ?>\n<!-- Comment 2 -->\n\n<!-- Comment 3 -->"
+    auto prolog = "<?xml-stylesheet href=\"doc.xsl\"\n   type=\"text/xsl\"   ?>\n"
+    assert xml.canonicalize(xml_data=w3c) == prolog + "<doc>Hello, world!</doc>\n<?pi-without-data?>"
+    assert xml.canonicalize(w3c, with_comments=True) == prolog + "<doc>Hello, world!<!-- Comment 1 --></doc>\n<?pi-without-data?>\n<!-- Comment 2 -->\n<!-- Comment 3 -->"
+    # Namespace push-down and URI/local-name ordering as in W3C examples 7–8.
+    auto a = "<d xmlns:x='urn:z' xmlns:y='urn:a'><x:e x:b='z' y:z='a' a='1' x:a='c' xmlns:unused='urn:unused'/></d>"
+    auto b = "<d><x:e xmlns:y='urn:a' y:z='a' xmlns:x='urn:z' a='1' x:a='c' x:b='z'></x:e></d>"
+    auto expected = "<d><x:e xmlns:x=\"urn:z\" xmlns:y=\"urn:a\" a=\"1\" y:z=\"a\" x:a=\"c\" x:b=\"z\"></x:e></d>"
+    assert xml.canonicalize(a) == expected
+    assert xml.canonicalize(b) == expected
+    assert xml.dumps(xml.fromstring(a)).contains("xmlns:unused")
+    # ElementTree differential cases for escapes, xml:space and prefix rewriting.
+    assert xml.canonicalize("<r a='&gt;&#9;&#10;&#13;&quot;'>&gt;&amp;&#13;</r>") == "<r a=\">&#x9;&#xA;&#xD;&quot;\">&gt;&amp;&#xD;</r>"
+    assert xml.canonicalize("<r xmlns='urn:u'><child xmlns=''/></r>") == "<r xmlns=\"urn:u\"><child xmlns=\"\"></child></r>"
+    assert xml.canonicalize("<r> A <!-- drop --> B <k xml:space='preserve'> C <l xml:space='default'> D </l> E </k> F </r>", strip_text=True) == "<r>A  B<k xml:space=\"preserve\"> C <l xml:space=\"default\">D</l> E </k>F</r>"
+    auto one = "<r xmlns:p='urn:ns'><p:c/></r>"
+    auto two = "<r xmlns:q='urn:ns'><q:c/></r>"
+    auto rewritten = "<n0:r xmlns:n0=\"\"><n1:c xmlns:n1=\"urn:ns\"></n1:c></n0:r>"
+    assert xml.canonicalize(one, rewrite_prefixes=True) == rewritten
+    assert xml.canonicalize(two, rewrite_prefixes=True) == rewritten
+    # C14N emits the literal PI and comment data. XML-space trimming
+    # preserves nonbreaking spaces.
+    auto misc = "<a><?p a<b&c?><!--x<y&z--></a>"
+    assert xml.canonicalize(misc, with_comments=True) == misc
+    assert xml.canonicalize(misc) == "<a><?p a<b&c?></a>"
+    auto nbsp_text = "<a>" + str(chr(160)) + "x" + str(chr(160)) + "</a>"
+    assert xml.canonicalize(nbsp_text, strip_text=True) == nbsp_text
+    auto buffer = io.StringIO()
+    assert xml.canonicalize(stream=io.BytesIO(b"<r/>"), out=buffer) == "<r></r>"
+    assert buffer.getvalue() == "<r></r>"
+    bool invalid = False
+    try:
+        xml.canonicalize("<r>&missing;</r>")
+    except xml.ParseError as error:
+        invalid = error.code == 11
+    assert invalid
+    bool invalid_source = False
+    try:
+        xml.canonicalize("<r/>", from_file="ignored")
+    except ValueError:
+        invalid_source = True
+    assert invalid_source
+
+def xml_canonical_chunked():
+    # The second start tag begins two bytes before the first 8192-byte
+    # boundary, its attribute exceeds one chunk, and the tail spans another.
+    auto head = "a" * 8184
+    auto attr = "b" * 8200
+    auto tail = "tail" * 3000
+    auto partial = "<root>" + head + "<item val='" + attr + "'/>" + tail
+    auto document = partial + "</root>"
+    auto expected = "<root>" + head + "<item val=\"" + attr + "\"></item>" + tail + "</root>"
+    auto reader = io.BytesIO(bytes(document))
+    assert xml.canonicalize(stream=reader) == expected
+    assert reader.tell() == len(document)
+    auto writer = io.StringIO()
+    bool truncated = False
+    try:
+        xml.canonicalize(stream=io.BytesIO(bytes(partial)), out=writer)
+    except xml.ParseError as error:
+        truncated = error.code == 3
+    assert truncated and writer.getvalue() == ""
+
+    auto dir = fs.mkdtemp()
+    auto path = dir + "/canonical.xml"
+    try:
+        with open(path, "wb") as file:
+            file.write_bytes(bytes(document))
+        assert xml.canonicalize(from_file=path, out=writer) == expected
+        assert writer.getvalue() == expected
+        bool missing = False
+        try:
+            xml.canonicalize(from_file=path + ".missing")
+        except FileNotFoundError:
+            missing = True
+        assert missing
+    finally:
+        os.remove(path)
+        os.rmdir(dir)
+
+def xml_stream_encodings():
+    auto root = xml.Element("r").set_text("café 🌍")
+    for alias in ["latin1", "ISO8859-1", "iso_8859_1", "l1", "us_ascii", "646"]:
+        assert xml.fromstring(xml.tostring(root, encoding=alias, xml_declaration=True)).text == root.text
+    for raw, code in [(b"<?xml version='1.0' encoding='cp1252'?><r/>", 18), (b"<?xml version='1.0' encoding='UTF-16'?><r/>", 19), (b"<?xml version='1.0' encoding='646'?><r/>", 30)]:
+        bool whole = False
+        try:
+            xml.fromstring(raw)
+        except xml.ParseError as error:
+            whole = error.code == code
+        assert whole
+        auto rejected = xml.XMLPullParser()
+        bool pull_error = False
+        try:
+            rejected.feed(raw)
+        except xml.ParseError as error:
+            pull_error = error.code == code
+        assert pull_error
+    for encoding in ["utf-16", "utf-16le", "utf-16be", "iso-8859-1", "us-ascii", "utf-8"]:
+        auto raw = xml.tostring(root, encoding=encoding, xml_declaration=True)
+        auto parser = xml.XMLPullParser()
+        for index in range(len(raw)):
+            parser.feed(raw[index:index + 1])
+        assert parser.close().text == root.text
+        assert parser.read_events()[0][1].text == root.text
+    auto truncated = xml.XMLPullParser()
+    truncated.feed(b"\xff\xfe<\0r\0>\0\x3c\xd8")
+    bool short_scalar = False
+    try:
+        truncated.close()
+    except xml.ParseError as error:
+        short_scalar = error.code == 4 and error.position == (1, 3)
+    assert short_scalar
+    auto dir = fs.mkdtemp()
+    auto path = dir + "/wide.xml"
+    try:
+        xml.write(root, path, encoding="utf-16be")
+        auto reader = xml.iterparse(path)
+        list[str] text = []
+        for event, payload in reader:
+            text.append(payload.text)
+        assert text == [root.text]
+        auto latin = b"<?xml version='1.0' encoding='latin1'?><r>caf\xe9</r>"
+        with open(path, "wb") as file:
+            file.write_bytes(latin)
+        auto pull = xml.XMLPullParser()
+        for i in range(len(latin)):
+            pull.feed(latin[i:i + 1])
+        assert pull.close().text == "café"
+        assert xml.fromstring(latin).text == "café"
+        text.clear()
+        for event, payload in xml.iterparse(path):
+            text.append(payload.text)
+        assert text == ["café"]
+    finally:
+        os.remove(path)
+        os.rmdir(dir)
+
 def main():
+    xml_stream_encodings()
+    xml_canonical_output()
+    xml_canonical_chunked()
     xml_document_wrapper()
     xml_parser_targets()
+    xml_target_failures()
+    xml_tree_builder_direct()
     xml_extended_pull_events()
     xml_inherited_prefix_mutation()
     xml_review_errors()

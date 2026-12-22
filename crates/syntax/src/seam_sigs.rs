@@ -1506,6 +1506,19 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
             "default_namespace",
         ],
     ),
+    (
+        "xml",
+        "canonicalize",
+        &[
+            "xml_data",
+            "out",
+            "from_file",
+            "stream",
+            "with_comments",
+            "strip_text",
+            "rewrite_prefixes",
+        ],
+    ),
     ("xml", "ElementTree", &["element", "file", "stream"]),
     ("xml", "XMLParser", &["target"]),
     (

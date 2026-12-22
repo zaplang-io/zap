@@ -3,6 +3,8 @@
 Zap's dependency-free XML module handles document parsing, tree operations,
 ElementPath searches, and deterministic output. See the [XML design](../design/0033-xml.md)
 and [parity decision](../decisions/stdlib/2106-xml-parity.md).
+The [follow-up decision](../decisions/stdlib/2530-2534-xml-document-and-stream-apis.md)
+describes the document, target, pull and canonicalization APIs.
 
 ## Parse and navigate
 
@@ -23,7 +25,21 @@ instructions, and an optional DOCTYPE before the root. It validates matching
 tags, names, attribute uniqueness, namespace bindings, and character references.
 It skips DTD declarations without resolving them or fetching external resources.
 Predefined and numeric references are decoded. Unknown references raise.
-Byte input supports UTF-8, UTF-16 (either byte order), US-ASCII, and ISO-8859-1.
+Whole-document and incremental byte parsing accept the following
+case-insensitive encoding declaration names.
+
+| Encoding | Declaration names |
+| --- | --- |
+| UTF-8 | `utf-8`, `utf8` |
+| UTF-16 | `utf-16`, `utf-16le`, `utf-16be` |
+| US-ASCII | `us-ascii`, `us_ascii`, `ascii` |
+| ISO-8859-1 | `iso-8859-1`, `iso8859-1`, `iso_8859_1`, `latin-1`, `latin1`, `l1` |
+
+A declaration name begins with a letter. For serialization, the codec
+alias `646` selects US-ASCII and writes `us-ascii` in the declaration.
+Windows-1252 (`cp1252`) is a separate codec outside this profile.
+An unknown declaration raises `xml.ParseError` with code 18. A known
+declaration that conflicts with the byte signature raises code 19.
 Input newlines and literal attribute whitespace follow XML 1.0 normalization.
 
 On malformed input, catch `xml.ParseError` (`ValueError`). The error
@@ -108,6 +124,48 @@ tabs and newlines and text CRs for value-preserving round-trips.
 Serialization raises `ValueError` for trees deeper than 256 elements, including
 cycles.
 
+## Work with a document
+
+```zap
+auto tree = xml.ElementTree(file="input.xml")
+auto root = tree.getroot().unwrap()
+root.set("version", "2")
+tree.write(file="output.xml", encoding="utf-8", xml_declaration=True)
+```
+
+`ElementTree(element=None, file=None, *, stream=None)` can start with an
+existing element, parse a path or read a binary stream. A successful read
+replaces an element supplied to the constructor. An empty tree returns
+`None` from `getroot()` and raises `ValueError` from `write()`.
+`tree.parse(source=path)` and `tree.parse(stream=reader)` return the new root.
+A failed read or parse leaves the previous root in place.
+
+The positional arguments to `tree.write` are `file`, `encoding`,
+`xml_declaration`, `default_namespace`, and `method`, in that order.
+`short_empty_elements` and the alternative destination `stream` are
+keyword-only. Borrowed binary streams, such as `File` and `io.BytesIO`,
+remain open and are read or written at their current position.
+
+## Canonicalize an XML document
+
+`xml.canonicalize(xml_data=...)` takes decoded XML text. Use
+`from_file=path` or `stream=reader` for XML bytes. The function returns
+canonical text and also writes it to a caller-owned `TextWriter` if supplied
+with `out=writer`. Examples include `io.StringIO` and a text-mode `File`.
+Supply exactly one input. Parse and I/O errors propagate.
+
+Canonical XML 2.0 output places visible namespace declarations before
+attributes, orders declarations by prefix and attributes by namespace URI
+and local name, expands empty elements to tag pairs, and emits canonical
+character escapes. It preserves processing instructions and omits the XML
+declaration and DOCTYPE. Use `with_comments=True` to include comments,
+`strip_text=True` to trim XML whitespace while honoring `xml:space`, or
+`rewrite_prefixes=True` to assign sequential prefixes by namespace URI.
+The input parser skips DTD content, so DTD-derived default attributes and
+entity replacement are outside the supported profile. QName-aware rewriting of
+text or attribute values and ElementTree's exclusion filters are also outside
+this profile. For ordinary serialization, use `xml.dumps` or `xml.tostring`.
+
 ## Process a stream
 
 ```zap
@@ -120,13 +178,33 @@ parser.feed(b"</r>")
 auto root = parser.close()
 ```
 
-Pull parsers take UTF-8 bytes. `feed(data)` accepts arbitrary chunk boundaries.
-`read_events()` drains pending `(event, element)` pairs, defaulting to end
-events. Start events have attributes available. An element's tail can arrive
-after its end event. `close()` validates completion and returns the root.
-Truncation raises `xml.ParseError`. `iterparse(source, events, retain_tree)`
-reads a path lazily and exposes `root` at EOF. Call `close()` to release
-the file early.
+Pull parsers accept the same byte encodings as whole-document parsing.
+`feed(data)` accepts arbitrary boundaries, including inside a BOM,
+declaration, UTF-16 surrogate pair, or XML token. Invalid and incomplete
+input raises `xml.ParseError`.
+
+`read_events()` drains pending `(event, payload)` pairs. By default only
+`end` is enabled. These are the available events.
+
+| Event | Payload and order |
+| --- | --- |
+| `start`, `end` | The element. A start has attributes available. Its tail can arrive after its end. |
+| `start-ns` | One event for each declaration in source order immediately before its element's start. |
+| `end-ns` | One event for each declaration in reverse order immediately after its element's end. |
+| `comment` | A comment node, with its contents in `text`. |
+| `pi` | A processing-instruction node, with its target in `name` and its data in `text`. |
+
+The namespace events expose `payload.namespace_binding().unwrap()`, an
+`XmlNamespaceBinding` with `prefix` and `uri`. The empty prefix identifies a
+default binding, and an empty URI identifies a default namespace undeclaration.
+These payloads describe bindings. Adding one as a child or serializing it as
+markup raises `ValueError`.
+Comments and processing instructions can occur before, inside, or after the
+root, and appear in source order without changing the pull parser's tree.
+
+`close()` validates completion and returns the root.
+`iterparse(source, events, retain_tree)` reads a path lazily and exposes
+`root` after input ends. Call `close()` to release the file early.
 
 To stream with bounded retained tree memory, pass `retain_tree=False` and
 drain events after each feed. The builder detaches completed direct
@@ -134,6 +212,31 @@ children of the document root. Their end events still expose their entire
 subtree, so a record handler can read nested fields before releasing it.
 Memory scales with the current chunk, outstanding events, the largest
 unfinished token, and the largest direct-child subtree.
+
+## Push events to a target
+
+`xml.XMLParser()` accepts byte chunks and returns the root from `close()`.
+Pass `target=xml.TreeBuilder(insert_comments=True, insert_pis=True)` to keep
+comments and processing instructions inside the root. Text before a retained
+node stays with its parent or previous sibling. Text after the node becomes
+its tail. An optional `element_factory` receives a fresh validated
+`XmlElement` for each start tag and returns the element to put in the tree.
+`insert_comments` and `insert_pis` are keyword-only. When driving
+`TreeBuilder` directly, pair each `start` with an `end`, call `data` within
+an open element, and call `close` once the single root is complete.
+
+A custom target implements the structural `XmlParserTarget` interface.
+`start(element)` receives a snapshot with resolved namespaces and attributes.
+`data(text)` receives decoded content in order and may be called several
+times between tags. `end(name)` receives the source name.
+`comment(text)` and `pi(target, text)` receive markup inside and outside the
+root. Implement either callback as a no-op when the data is unnecessary.
+After successful validation the parser calls `close() -> XmlElement` on
+the target and returns its result. Exceptions from any target callback
+propagate unchanged. A finished or failed parser rejects further feeds and
+close calls with `ValueError`. Calling `feed` or `close` from inside a
+target callback also raises `ValueError`. If it propagates out of the
+callback, the parser enters its failed state.
 
 ## Python differences
 
@@ -147,8 +250,23 @@ uses compact `<tag/>` where ElementTree emits `<tag />`.
 An `attrib` dict does not set attribute order, because Zap dicts are unordered.
 `parse` takes content and `parse_file` takes a path.
 
-Follow-up issues track [canonicalization](https://github.com/zaplang-io/zap/issues/2530),
-[parser targets and TreeBuilder](https://github.com/zaplang-io/zap/issues/2531),
-[ElementTree](https://github.com/zaplang-io/zap/issues/2532),
-[namespace, comment, and PI events](https://github.com/zaplang-io/zap/issues/2533),
-and [pull input encodings](https://github.com/zaplang-io/zap/issues/2534).
+- `ElementTree.getroot()` returns an optional root. Call `iter`, `find`,
+  `findall`, `findtext`, and `iterfind` on that root. Document-level
+  delegation is tracked in [#2549](https://github.com/zaplang-io/zap/issues/2549).
+  The document methods use a path or an explicit borrowed `stream=` argument.
+- `XMLParser.feed` takes bytes. The parser uses the byte signature and
+  declaration to determine encoding. Whole-document `fromstring` also accepts
+  decoded text. `XMLParser` has no `encoding=` override.
+- A typed parser target receives an element snapshot at start and returns an
+  `XmlElement` at close. Pull events expose namespace declarations and
+  withdrawals, including their binding in `end-ns`. Custom targets lack
+  `start_ns` and `end_ns` callbacks. `TreeBuilder` uses built-in comment and
+  PI factories. Text feeds, encoding overrides, namespace callbacks, and
+  custom comment and PI factories are tracked in
+  [#2548](https://github.com/zaplang-io/zap/issues/2548).
+- `XMLPullParser.close()` returns the root. `canonicalize` always returns
+  text, and its optional `out` must implement `TextWriter`.
+- Canonicalization preserves the original prefix by default and preserves
+  literal `&`, `<`, and `>` inside comments and processing-instruction data.
+  CPython writes character references for those characters. Zap's `strip_text`
+  trims space, tab, CR, and LF. CPython also trims Unicode whitespace such as NBSP. See [C14N 2.0 sections 4.6–4.8](https://www.w3.org/TR/xml-c14n2/).

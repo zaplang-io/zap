@@ -8662,6 +8662,7 @@ fn xml_parser_targets_bind_keywords_and_check_types() {
     assert_code(&prog("    xml.XMLParser(target=42)"), "ZAP4022");
     assert_code(&prog("    xml.TreeBuilder(element_fatory=None)"), "ZAP4023");
     assert_code(&prog("    xml.TreeBuilder(insert_pis=42)"), "ZAP4022");
+    assert_code(&prog("    xml.TreeBuilder(None, True)"), "ZAP4029");
 }
 
 #[test]
@@ -8670,12 +8671,33 @@ fn xml_element_tree_binds_keywords_and_checks_sources() {
         r#"    auto tree = xml.ElementTree(file="in.xml", element=xml.Element("initial"))
     tree.parse(source="more.xml")
     tree.write(encoding="utf-16", file="out.xml", xml_declaration=True)
+    tree.write("out.xml", "utf-8", True)
+    tree.write("out.xml", "utf-8", None, "urn:d", "xml", short_empty_elements=False)
     auto stream = io.BytesIO(b"<root/>")
     tree.parse(stream=stream)
     tree.write(stream=stream)"#,
     ));
-    assert_code(&prog("    xml.ElementTree(root=xml.Element(\"r\"))"), "ZAP4023");
+    assert_code(
+        &prog("    xml.ElementTree(root=xml.Element(\"r\"))"),
+        "ZAP4023",
+    );
     assert_code(&prog("    xml.ElementTree(file=42)"), "ZAP4022");
     assert_code(&prog("    xml.ElementTree().parse(stream=42)"), "ZAP4022");
     assert_code(&prog("    xml.ElementTree().write(stream=42)"), "ZAP4022");
+    assert_code(
+        &prog(r#"    xml.ElementTree().write("out.xml", "utf-8", None, None, "xml", False)"#),
+        "ZAP4029",
+    );
+}
+
+#[test]
+fn xml_canonicalize_binds_keyword_only_options_and_checks_streams() {
+    assert_ok(&prog(
+        r#"    str string_unused = xml.canonicalize(with_comments=True, xml_data="<r/>", rewrite_prefixes=True, out=io.StringIO())
+    str text = xml.canonicalize(strip_text=True, stream=io.BytesIO(b"<r/>"))
+    print(text)"#,
+    ));
+    assert_code(&prog("    xml.canonicalize(xml_data=42)"), "ZAP4022");
+    assert_code(&prog("    xml.canonicalize(comments=True)"), "ZAP4023");
+    assert_code(&prog("    xml.canonicalize(out=io.BytesIO())"), "ZAP4022");
 }

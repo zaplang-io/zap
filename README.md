@@ -649,7 +649,8 @@ and [Python compatibility notes](docs/PYTHON_DIFFERENCES.md#os-environment-and-f
 
 `xml.fromstring` parses XML content with located `xml.ParseError` diagnostics.
 The module supports mixed content, namespace-aware ElementPath, deterministic
-serialization, and streaming start and end events. [XML usage guide](docs/XML.md)
+serialization, document wrappers, customizable parser targets, canonical output,
+and multiencoding pull streams. [XML usage guide](docs/XML.md)
 
 ## License
 

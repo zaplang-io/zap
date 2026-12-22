@@ -1241,7 +1241,10 @@ dotted_name   ::= IDENT { "." IDENT } ;
 
 (* XML module, ElementPath string grammar (#2106).
    These productions describe strings interpreted by xml, independently of
-   Zap source syntax. Qualified-name and Clark tokens use XML names. *)
+   Zap source syntax. Qualified-name and Clark tokens use XML names.
+   XML parser targets, document operations, encodings, and Canonical XML 2.0
+   output use ordinary calls. Pull event selectors use the following strings. *)
+xml_pull_event = "start" | "end" | "start-ns" | "end-ns" | "comment" | "pi" ;
 xml_path       = xml_step , { ( "/" | "//" ) , xml_step } , [ "/" | "//" ] ;
 xml_step       = "." | ".." | xml_test , { "[" , xml_predicate , "]" } ;
 xml_test       = XML_NAME | "*" | "{" , [ XML_URI | "*" ] , "}" , ( XML_NAME | "*" ) ;

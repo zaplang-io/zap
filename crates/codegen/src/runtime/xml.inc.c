@@ -11,13 +11,15 @@
  * tokenizer (D-0059). The high-level tree build (`xml.parse`) and serialize walk
  * (`xml.dumps`) are Zap prelude functions that drive this cursor, so the runtime
  * never depends on the XmlElement layout. The tokenizer checks lexical XML
- * rules and reports comments, processing instructions, DOCTYPE and CDATA so the builder can enforce the document grammar. Byte input is decoded
- * before tokenization. Pull input uses the same tokenizer after a readiness
- * probe has found a complete lexical unit. See docs/XML.md.
+ * rules and reports comments, processing instructions, DOCTYPE and CDATA so
+ * the builder can enforce the document grammar. Byte input is decoded before
+ * tokenization. Pull input uses the same tokenizer after a readiness probe
+ * has found a complete lexical unit. See docs/XML.md.
  * ======================================================================== */
 
 typedef enum {
-    ZAP_XML_UTF8, ZAP_XML_UTF16LE, ZAP_XML_UTF16BE, ZAP_XML_LATIN1, ZAP_XML_ASCII
+    ZAP_XML_UTF8, ZAP_XML_UTF16LE, ZAP_XML_UTF16BE, ZAP_XML_LATIN1, ZAP_XML_ASCII,
+    ZAP_XML_UTF16, ZAP_XML_UNKNOWN /* unresolved declaration values */
 } ZapXmlEncoding;
 
 enum {
@@ -271,19 +273,44 @@ static int64_t zap_xml_declaration(const char *d, int64_t n, int64_t start,
     return zap_xml_match(d, n, i, "?>") ? i + 2 : -1;
 }
 
-static int zap_xml_encoding_is(const char *d, int64_t size, ZapXmlEncoding enc) {
-    switch (enc) {
-        case ZAP_XML_UTF8: return zap_xml_ascii_eq(d, size, "utf-8") ||
-                                  zap_xml_ascii_eq(d, size, "utf8");
-        case ZAP_XML_UTF16LE: return zap_xml_ascii_eq(d, size, "utf-16") ||
-                                     zap_xml_ascii_eq(d, size, "utf-16le");
-        case ZAP_XML_UTF16BE: return zap_xml_ascii_eq(d, size, "utf-16") ||
-                                     zap_xml_ascii_eq(d, size, "utf-16be");
-        case ZAP_XML_ASCII: return zap_xml_ascii_eq(d, size, "ascii") ||
-                                   zap_xml_ascii_eq(d, size, "us-ascii");
-        case ZAP_XML_LATIN1: return zap_xml_ascii_eq(d, size, "iso-8859-1") ||
-                                    zap_xml_ascii_eq(d, size, "latin-1");
+static ZapXmlEncoding zap_xml_declared_encoding(const char *name, int64_t len) {
+    static const struct {
+        const char *name;
+        ZapXmlEncoding encoding;
+    } aliases[] = {
+        {"utf-8", ZAP_XML_UTF8}, {"utf8", ZAP_XML_UTF8},
+        {"utf-16", ZAP_XML_UTF16},
+        {"utf-16le", ZAP_XML_UTF16LE}, {"utf-16be", ZAP_XML_UTF16BE},
+        {"ascii", ZAP_XML_ASCII}, {"us-ascii", ZAP_XML_ASCII}, {"us_ascii", ZAP_XML_ASCII},
+        {"iso-8859-1", ZAP_XML_LATIN1}, {"iso8859-1", ZAP_XML_LATIN1}, {"iso_8859_1", ZAP_XML_LATIN1},
+        {"latin-1", ZAP_XML_LATIN1}, {"latin1", ZAP_XML_LATIN1}, {"l1", ZAP_XML_LATIN1},
+    };
+    for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++) {
+        if (zap_xml_ascii_eq(name, len, aliases[i].name)) return aliases[i].encoding;
     }
+    return ZAP_XML_UNKNOWN;
+}
+
+/* Resolve a byte declaration against the physical byte signature. Without a BOM,
+ * a UTF-8 probe also admits an ASCII-compatible single-byte codec. Generic UTF-16
+ * requires a byte signature to supply its byte order. */
+static int zap_xml_resolve_encoding(ZapXmlLex *lx, ZapXmlEncoding *actual,
+                                    int bom, int64_t offset, int64_t len) {
+    if (!len) return 1;
+    ZapXmlEncoding declared = zap_xml_declared_encoding(lx->src->data + offset, len);
+    if (declared == ZAP_XML_UNKNOWN) {
+        zap_xml_bad_code(lx, offset, ZAP_XML_UNKNOWN_ENCODING, "unknown XML encoding");
+        return 0;
+    }
+    if (declared == *actual ||
+        (declared == ZAP_XML_UTF16 && (*actual == ZAP_XML_UTF16LE || *actual == ZAP_XML_UTF16BE)))
+        return 1;
+    if (*actual == ZAP_XML_UTF8 && !bom && (declared == ZAP_XML_LATIN1 || declared == ZAP_XML_ASCII)) {
+        *actual = declared;
+        return 1;
+    }
+    zap_xml_bad_code(lx, offset, ZAP_XML_INCORRECT_ENCODING,
+                     "encoding specified in XML declaration is incorrect");
     return 0;
 }
 
@@ -310,16 +337,8 @@ static void zap_xml_prepare(ZapXmlLex *lx, int raw_bytes) {
         zap_xml_bad_code(lx, start, ZAP_XML_INVALID_DECL, "invalid XML declaration");
         return;
     }
-    if (!utf16 && raw_bytes && enc_len && !zap_xml_encoding_is(d + enc_start, enc_len, enc)) {
-        if (!utf8_bom && zap_xml_encoding_is(d + enc_start, enc_len, ZAP_XML_LATIN1)) {
-            enc = ZAP_XML_LATIN1;
-        } else if (!utf8_bom && zap_xml_encoding_is(d + enc_start, enc_len, ZAP_XML_ASCII)) {
-            enc = ZAP_XML_ASCII;
-        } else {
-            zap_xml_bad_code(lx, enc_start, ZAP_XML_UNKNOWN_ENCODING, "unsupported or conflicting XML encoding");
-            return;
-        }
-    }
+    if (!utf16 && raw_bytes && !zap_xml_resolve_encoding(lx, &enc, utf8_bom, enc_start, enc_len))
+        return;
     /* Keep the input object for the common case. Normalization and conversion
      * each need at most two UTF-8 bytes per input byte. */
     int convert = utf16 || enc == ZAP_XML_LATIN1 || memchr(d, '\r', (size_t)n) != NULL;
@@ -360,9 +379,7 @@ static void zap_xml_prepare(ZapXmlLex *lx, int raw_bytes) {
     int64_t body = zap_xml_declaration(lx->src->data, lx->len, start, &enc_start, &enc_len);
     if (body < 0) {
         zap_xml_bad_code(lx, start, ZAP_XML_INVALID_DECL, "invalid XML declaration");
-    } else if (utf16 && enc_len && !zap_xml_encoding_is(lx->src->data + enc_start, enc_len, enc)) {
-        zap_xml_bad_code(lx, enc_start, ZAP_XML_INCORRECT_ENCODING, "conflicting UTF-16 declaration");
-    } else {
+    } else if (!utf16 || zap_xml_resolve_encoding(lx, &enc, 0, enc_start, enc_len)) {
         lx->pos = body;
     }
 }
@@ -621,22 +638,8 @@ static void zap_xml_stream_declaration(ZapXmlLex *lx) {
     int64_t offset = 0, size = 0;
     if (zap_xml_declaration(d, n, 0, &offset, &size) < 0) {
         zap_xml_bad_code(lx, 0, ZAP_XML_INVALID_DECL, "invalid XML declaration");
-    } else if (size && !zap_xml_encoding_is(d + offset, size, lx->encoding)) {
-        if (lx->encoding == ZAP_XML_UTF8 && !lx->stream_bom &&
-            zap_xml_encoding_is(d + offset, size, ZAP_XML_LATIN1)) {
-            lx->encoding = ZAP_XML_LATIN1;
-        } else if (lx->encoding == ZAP_XML_UTF8 && !lx->stream_bom &&
-                   zap_xml_encoding_is(d + offset, size, ZAP_XML_ASCII)) {
-            lx->encoding = ZAP_XML_ASCII;
-        } else {
-            int known = zap_xml_encoding_is(d + offset, size, ZAP_XML_UTF8) ||
-                        zap_xml_encoding_is(d + offset, size, ZAP_XML_UTF16LE) ||
-                        zap_xml_encoding_is(d + offset, size, ZAP_XML_UTF16BE) ||
-                        zap_xml_encoding_is(d + offset, size, ZAP_XML_LATIN1) ||
-                        zap_xml_encoding_is(d + offset, size, ZAP_XML_ASCII);
-            zap_xml_bad_code(lx, offset, known ? ZAP_XML_INCORRECT_ENCODING : ZAP_XML_UNKNOWN_ENCODING,
-                             "unsupported or conflicting XML stream encoding");
-        }
+    } else {
+        zap_xml_resolve_encoding(lx, &lx->encoding, lx->stream_bom, offset, size);
     }
 }
 
