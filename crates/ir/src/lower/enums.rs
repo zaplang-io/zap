@@ -80,7 +80,7 @@ impl<'a> FnLower<'a> {
             .clone();
         let sid = info.sid.expect("tier-3 enum has a struct id");
         // Niche optimization (I#154, D-0064 #4): the one-field variant of a niche
-        // enum (`Optional.Some(p)`) IS the payload pointer — no allocation, no tag.
+        // enum (`Optional.Some(p)`) IS the payload pointer, with no enum wrapper.
         // The value keeps the enum's ZIR type so method dispatch resolves; it is
         // physically the payload pointer (both are opaque pointers to codegen).
         if let Some(n) = &info.niche {
@@ -98,13 +98,14 @@ impl<'a> FnLower<'a> {
                 // the reference null (`lower_none_expr`), and a bare payload
                 // auto-wraps where accepted (#1262) — instead of bailing at the
                 // generic `ZAP6001` on a typeless `self.expr(None)`.
-                let val =
-                    self.expr_coerced(&args[0].value, payload, zapc_diag::ErrorCode::ZAP4001)?;
+                let arg = &args[0].value;
+                let val = self.expr_coerced(arg, payload, zapc_diag::ErrorCode::ZAP4001)?;
                 // The niche value IS the payload pointer, so it is stored exactly
-                // like a tagged payload field: an interface pair or inline value
-                // aggregate in a stack slot gets a heap copy, or the `Optional`
-                // dangles once this frame returns (#2552).
-                let val = self.copy_field_value(val, payload, &args[0].value);
+                // like a tagged payload field: a stack-backed interface pair or
+                // inline aggregate gets a traced heap copy, or the `Optional`
+                // dangles once this frame returns (#2552). A null payload stays
+                // null, which is the `None` niche (#2566).
+                let val = self.copy_field_value(val, payload, arg);
                 return Ok((val, Ty::Struct(sid)));
             }
         }

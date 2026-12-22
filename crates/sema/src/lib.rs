@@ -4512,20 +4512,17 @@ impl Checker {
                 }
             }
         }
-        // Function values: when BOTH sides are a concrete `Ty::Func`, require
-        // exact signature compatibility (`fn_sigs_compatible`) rather than the
-        // universally-permissive `assignable` rule. Two concrete function types
-        // that disagree on arity, a parameter type, or the return type are the
-        // exact miscompile the ZIR backstop (`check_fn_coercion`) rejects — the
-        // monomorphic `$fnval` thunk has a fixed ABI — so surfacing it here
-        // reports it at check time (B / D-0067 "full checking"). This NEVER
-        // over-rejects relative to the backstop: it fires only when both sides
-        // are known concrete functions, so a `lambda` (infers to `Unknown`), a
-        // signature-erased value read back from a collection (`Unknown`/`ptr`),
-        // a `py` handle, or any one-sided `Ty::Func` pairing all fall through to
-        // the permissive `assignable` path below, exactly as before.
-        if let (Ty::Func(a), Ty::Func(b)) = (from, to) {
-            return fn_sigs_compatible(a, b);
+        // Check known callable signatures before `assignable` treats them as
+        // wildcards. An optional callable slot (at any `Optional` depth) checks
+        // both a bare callback (which implicitly wraps) and the payload of an
+        // existing Optional; a callable nested in a collection, tuple or
+        // Optional element is checked position by position (#2567). Unknown or
+        // erased signatures still reach the lowering backstop.
+        if Self::first_callable_mismatch(from, to).is_some() {
+            return false;
+        }
+        if let (Ty::Func(_), Ty::Func(_)) = Self::callable_coercion_types(from, to) {
+            return true;
         }
         if assignable(from, to) {
             return true;
@@ -4659,6 +4656,68 @@ impl Checker {
         }
     }
 
+    /// The callable pair a coercion into an optional callable slot compares:
+    /// every `Optional` layer of `to` is peeled (`Optional[Optional[fn]]`,
+    /// #2567), and `from` loses a matching layer whenever it has one (a bare
+    /// callback implicitly wraps). Any other pairing is returned unchanged.
+    fn callable_coercion_types<'t>(from: &'t Ty, to: &'t Ty) -> (&'t Ty, &'t Ty) {
+        let (mut actual, mut expected) = (from, to);
+        while let Ty::Optional(inner) = expected {
+            expected = inner;
+            if let Ty::Optional(payload) = actual {
+                actual = payload;
+            }
+        }
+        if std::ptr::eq(expected, to) || !matches!(expected, Ty::Func(_)) {
+            return (from, to);
+        }
+        (actual, expected)
+    }
+
+    /// Whether `t` mentions a function type anywhere (an element, payload,
+    /// key, value or tuple field).
+    fn ty_has_callable(t: &Ty) -> bool {
+        match t {
+            Ty::Func(_) => true,
+            Ty::Optional(e)
+            | Ty::List(e)
+            | Ty::Set(e)
+            | Ty::Deque(e)
+            | Ty::OSet(e)
+            | Ty::Heap(e)
+            | Ty::VarTuple(e) => Self::ty_has_callable(e),
+            Ty::Dict(k, v) => Self::ty_has_callable(k) || Self::ty_has_callable(v),
+            Ty::Tuple(xs) => xs.iter().any(Self::ty_has_callable),
+            _ => false,
+        }
+    }
+
+    /// The first pair of concrete callables, at matching positions of `from`
+    /// and `to`, whose signatures are incompatible (`fn_sigs_compatible`).
+    /// Walks `Optional` (including an implicit wrap of a bare value), list-like
+    /// elements, dict keys and values, and tuple fields (#2567). Positions whose
+    /// shapes differ are left to `assignable`; `Unknown`/`Py` never mismatch.
+    fn first_callable_mismatch<'t>(from: &'t Ty, to: &'t Ty) -> Option<(&'t Ty, &'t Ty)> {
+        match (from, to) {
+            (Ty::Func(a), Ty::Func(b)) => (!fn_sigs_compatible(a, b)).then_some((from, to)),
+            (Ty::Optional(f), Ty::Optional(t)) => Self::first_callable_mismatch(f, t),
+            (_, Ty::Optional(t)) => Self::first_callable_mismatch(from, t),
+            (Ty::List(f), Ty::List(t))
+            | (Ty::Set(f), Ty::Set(t))
+            | (Ty::Deque(f), Ty::Deque(t))
+            | (Ty::OSet(f), Ty::OSet(t))
+            | (Ty::Heap(f), Ty::Heap(t))
+            | (Ty::VarTuple(f), Ty::VarTuple(t)) => Self::first_callable_mismatch(f, t),
+            (Ty::Dict(fk, fv), Ty::Dict(tk, tv)) => Self::first_callable_mismatch(fk, tk)
+                .or_else(|| Self::first_callable_mismatch(fv, tv)),
+            (Ty::Tuple(fs), Ty::Tuple(ts)) if fs.len() == ts.len() => fs
+                .iter()
+                .zip(ts)
+                .find_map(|(f, t)| Self::first_callable_mismatch(f, t)),
+            _ => None,
+        }
+    }
+
     /// Element-level compatibility for a **tuple-destructure slot** (#2193): the
     /// same tightening `coercible` applies at the scalar coercion sites, reduced
     /// to exactly the function-value case. When *both* the destructured value's
@@ -4702,6 +4761,13 @@ impl Checker {
     /// from one (D-0139/#806), e.g. "missing method '__eq__' (required by
     /// supertype 'Equatable')".
     fn conformance_detail(&self, from: &Ty, to: &Ty) -> String {
+        // A callable mismatch nested in an Optional, collection or tuple
+        // explains itself by the first incompatible signature pair (#2567).
+        if let Some((a, b)) = Self::first_callable_mismatch(from, to) {
+            if !(std::ptr::eq(a, from) && std::ptr::eq(b, to)) {
+                return self.conformance_detail(a, b);
+            }
+        }
         match (from, to) {
             (Ty::Named(s, _), Ty::Named(i, _)) if self.is_interface(i) => {
                 if let Err(reasons) = self.conforms(s, i) {
@@ -6617,6 +6683,27 @@ impl Checker {
     /// (`Box[int64]`'s `T v` takes an `int64`). `field_ty` is the target as
     /// inferred (the field read type). Only a declared data field of a user
     /// struct is checked; every other target keeps its existing handling.
+    /// An indexed store (`xs[i] = f`, `d[k] = f`) of a callable whose signature
+    /// does not match the element's (#2567). Only callables are checked here:
+    /// other element mismatches keep their existing lowering diagnostics.
+    fn check_callable_element_store(&mut self, target: &Expr, value: &Expr, vt: &Ty, elem: &Ty) {
+        if !matches!(target, Expr::Index { .. }) {
+            return;
+        }
+        if Self::first_callable_mismatch(vt, elem).is_some() {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!(
+                    "cannot assign value of type {} to an element of type {}{}",
+                    vt.display(),
+                    elem.display(),
+                    self.conformance_detail(vt, elem),
+                ),
+                expr_span(value),
+            );
+        }
+    }
+
     fn check_struct_field_store(&mut self, target: &Expr, value: &Expr, vt: &Ty, field_ty: &Ty) {
         let Expr::Attr { base, name, .. } = target else {
             return;
@@ -9736,6 +9823,7 @@ impl Checker {
                 } else if !self.check_builtin_property_store(target, value, &vt) {
                     let tt = self.infer(target);
                     self.check_struct_field_store(target, value, &vt, &tt);
+                    self.check_callable_element_store(target, value, &vt, &tt);
                 }
             }
             Stmt::AssignChain { targets, value, .. } => {
@@ -20998,17 +21086,38 @@ impl Checker {
     fn check_list_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Option<Ty> {
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
-            if !assignable(&vt, elem)
-                && !s.exception_upcast(&vt, elem)
+            // A callable element is checked by signature, which `assignable`
+            // treats as a wildcard (#2567).
+            if (!assignable(&vt, elem) && !s.exception_upcast(&vt, elem)
+                || Self::first_callable_mismatch(&vt, elem).is_some())
                 && !matches!(vt, Ty::Unknown)
             {
                 s.error(
                     ErrorCode::ZAP4024,
-                    format!("list[{}] element has type {}", elem.display(), vt.display()),
+                    format!(
+                        "list[{}] element has type {}{}",
+                        elem.display(),
+                        vt.display(),
+                        s.conformance_detail(&vt, elem)
+                    ),
                     expr_span(&a.value),
                 );
             }
         };
+        // `append` stays on the loose path the lowerer validates (D-0009),
+        // except that a callable element is checked by signature here so the
+        // mismatch is located (#2567). The argument is inferred once: when it
+        // is not a mismatched callable the call is typed as `None` like the
+        // other mutators.
+        if name == "append" {
+            if let [a] = args {
+                if a.name.is_none() && a.spread == ArgSpread::None && Self::ty_has_callable(elem) {
+                    check_val(self, a);
+                    return Some(Ty::Unit);
+                }
+            }
+            return None;
+        }
         Some(match name {
             "extend" => {
                 if args.len() != 1 {
@@ -22991,17 +23100,12 @@ impl Checker {
             );
         }
         let mut pos = 0usize;
-        // For the prelude `Optional[T]` enum (#1452), capture the first positional
-        // payload's inferred type so the result is the un-erased `Ty::Optional(T)`
-        // (the value side of the un-erasure). Defaulted so an untyped literal
-        // concretizes (`Optional.Some(5)` → `Optional[int64]`), exactly as mono
-        // monomorphizes the payload, keeping sema and lowering in lock-step.
+        // For the prelude `Optional[T]` enum (#1452), retain the inferred type
+        // of the `Some` field, including a payload provided by name. Default
+        // untyped literals as monomorphization does.
         let mut optional_payload: Option<Ty> = None;
         for a in args {
             let at = self.infer(&a.value);
-            if enum_name == "Optional" && variant == "Some" && a.name.is_none() && pos == 0 {
-                optional_payload = Some(default_type(at.clone()));
-            }
             let field = match &a.name {
                 Some(fname) => {
                     let f = v.fields.iter().find(|f| &f.name == fname);
@@ -23021,6 +23125,9 @@ impl Checker {
                 }
             };
             if let Some(field) = field {
+                if enum_name == "Optional" && variant == "Some" {
+                    optional_payload = Some(default_type(at.clone()));
+                }
                 if !assignable(&at, &field.ty) {
                     self.error(
                         ErrorCode::ZAP4064,
@@ -23036,7 +23143,7 @@ impl Checker {
             }
         }
         // `Optional` is un-erased (#1452): `Some(e)` carries the payload; `None`
-        // (and a malformed `Some` with no positional argument) carries `Unknown`,
+        // (and a malformed `Some` with no payload argument) carries `Unknown`,
         // a wildcard payload. Every other enum stays the opaque `Named` type.
         if enum_name == "Optional" {
             return Ty::Optional(Box::new(optional_payload.unwrap_or(Ty::Unknown)));
