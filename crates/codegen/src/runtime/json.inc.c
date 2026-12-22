@@ -64,6 +64,7 @@ typedef struct {
                         * pointer — #1799), so the exact literal can be recovered
                         * for an arbitrary-precision integer or an exact Decimal
                         * (#1806) without the i64/double round-trip losing it. */
+    int yaml_numbers; /* private normalized YAML cursor only */
     int64_t nlen;      /* ZAP_JTOK_INT/FLOAT: raw number token length */
 } ZapJsonLex;
 
@@ -423,6 +424,29 @@ void *zap_json_byte_input(void *src) {
         ? zap_str_new(z->data + 3, z->len - 3) : src;
 }
 
+/* YAML's event adapter also produces a validated internal token stream. */
+static void *zap_json_cursor(void *s, int64_t start, int64_t end, int64_t end_chars,
+                             int yaml_numbers) {
+    /* zap_obj (unlike the old zap_buf leaf) gives the cursor a traced `src`
+     * slot. No safepoint runs inside this C call, so `s` is still the valid
+     * source pointer after the allocation; store it, and the collector takes
+     * over keeping it live / relocating it from here on. */
+    ZapJsonLex *lx = (ZapJsonLex *)zap_obj(&zap_desc_jsonlex);
+    lx->src = s;
+    lx->pos = start;
+    lx->end = end;
+    lx->end_chars = end_chars;
+    lx->kind = ZAP_JTOK_END;
+    lx->ival = 0;
+    lx->soff = 0;
+    lx->slen = 0;
+    lx->has_esc = 0;
+    lx->noff = 0;
+    lx->nlen = 0;
+    lx->yaml_numbers = yaml_numbers;
+    return lx;
+}
+
 static void *zap_json_open(void *s, int prefix, int64_t idx) {
     ZapStr *z = (ZapStr *)s;
     ZapJsonCheck check = { (const unsigned char *)z->data, z->len, 0, NULL };
@@ -462,23 +486,8 @@ static void *zap_json_open(void *s, int prefix, int64_t idx) {
             zap_json_raise_error(s, &check);
         }
     }
-    /* zap_obj (unlike the old zap_buf leaf) gives the cursor a traced `src`
-     * slot. No safepoint runs inside this C call, so `s` is still the valid
-     * source pointer after the allocation; store it, and the collector takes
-     * over keeping it live / relocating it from here on. */
-    ZapJsonLex *lx = (ZapJsonLex *)zap_obj(&zap_desc_jsonlex);
-    lx->src = s;
-    lx->pos = start;
-    lx->end = check.pos;
-    lx->end_chars = prefix ? idx + zap_json_count_chars(check.data, start, check.pos) : 0;
-    lx->kind = ZAP_JTOK_END;
-    lx->ival = 0;
-    lx->soff = 0;
-    lx->slen = 0;
-    lx->has_esc = 0;
-    lx->noff = 0;
-    lx->nlen = 0;
-    return lx;
+    int64_t chars = prefix ? idx + zap_json_count_chars(check.data, start, check.pos) : 0;
+    return zap_json_cursor(s, start, check.pos, chars, 0);
 }
 
 void *zap_json_lex_new(void *s) { return zap_json_open(s, 0, 0); }
@@ -550,7 +559,29 @@ int64_t zap_json_lex_next(void *h) {
         lx->kind = ZAP_JTOK_FALSE;
         return lx->kind;
     }
-    if (c == '-' || (c >= '0' && c <= '9')) {
+    if (lx->yaml_numbers) {
+        int64_t special = c == 'N' ? 3 : c == 'I' ? 8 :
+                          c == '-' && i + 1 < n && d[i + 1] == 'I' ? 9 : 0;
+        if (special) {
+            lx->noff = i;
+            lx->nlen = special;
+            lx->pos = i + special;
+            lx->kind = ZAP_JTOK_FLOAT;
+            return lx->kind;
+        }
+        if (c == '0' && i + 1 < n && (d[i + 1] == 'o' || d[i + 1] == 'x')) {
+            int64_t start = i;
+            i += 2;
+            while (i < n && ((d[i] >= '0' && d[i] <= '9') ||
+                   (d[i] >= 'A' && d[i] <= 'F') || (d[i] >= 'a' && d[i] <= 'f'))) i++;
+            lx->noff = start;
+            lx->nlen = i - start;
+            lx->pos = i;
+            lx->kind = ZAP_JTOK_INT;
+            return lx->kind;
+        }
+    }
+    if (c == '-' || (c >= '0' && c <= '9') || (lx->yaml_numbers && c == '.')) {
         int64_t start = i;
         int is_float = 0;
         if (d[i] == '-') {

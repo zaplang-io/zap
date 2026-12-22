@@ -260,6 +260,13 @@ writers and `io.StringIO` buffers (`json.load` also reads `io.BytesIO`), and
 See the [JSON API](design/0010-json.md#2-dynamic-dom--jsonvalue) and
 [Python differences](docs/PYTHON_DIFFERENCES.md#json-values-1812).
 
+The `yaml` module reads YAML 1.2 core values into `JsonValue` and raises
+`yaml.YAMLError` with the original line and column on invalid input. Use
+`yaml.safe_load` for one document, `yaml.safe_load_all` for a stream, and
+`yaml.safe_dump(data, sort_keys=True)` for deterministic output. The same API
+supports files and in-memory streams. See the
+[YAML API and supported syntax](decisions/stdlib/2119-yaml-parity.md).
+
 The `bisect` module searches sorted sequences with `bisect_left` and
 `bisect_right` and inserts into mutable sequences with `insort_left` and
 `insort_right`. The aliases `bisect` and `insort` use the right edge.

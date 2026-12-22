@@ -1249,6 +1249,7 @@ const BUILTINS: &[&str] = &[
     "process.SubprocessError",
     "process.CalledProcessError",
     "process.TimeoutExpired",
+    "yaml.YAMLError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1441,6 +1442,7 @@ fn is_exception_type(name: &str) -> bool {
             | "process.SubprocessError"
             | "process.CalledProcessError"
             | "process.TimeoutExpired"
+            | "yaml.YAMLError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -1468,6 +1470,7 @@ fn has_typed_exception_fields(name: &str) -> bool {
     matches!(
         name,
         "json.JSONDecodeError"
+            | "yaml.YAMLError"
             | "xml.ParseError"
             | "process.CalledProcessError"
             | "process.TimeoutExpired"
@@ -1512,7 +1515,8 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "AttributeError"
         | "zlib.error"
         | "concurrent.CancelledError"
-        | "concurrent.InvalidStateError" => "Exception",
+        | "concurrent.InvalidStateError"
+        | "yaml.YAMLError" => "Exception",
         "IndexError" | "KeyError" => "LookupError",
         "FileNotFoundError"
         | "ResponseTooLargeError"
@@ -12093,6 +12097,13 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
+                if matches!(&b, Ty::Named(class, _) if class == "yaml.YAMLError") {
+                    match name.as_str() {
+                        "problem" | "msg" => return Ty::Str,
+                        "lineno" | "colno" => return Ty::Int64,
+                        _ => {}
+                    }
+                }
                 if matches!(&b, Ty::Named(class, _) if class == "xml.ParseError") {
                     match name.as_str() {
                         "line" | "column" | "code" => return Ty::Int64,

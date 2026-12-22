@@ -369,6 +369,13 @@ handles own bounded buffers and zlib state. The `gzip_file.zap` prelude holds
 the file wrappers, descriptor and borrowed stream dispatch, and text
 translation. See the [gzip parity decision](../decisions/stdlib/2091-gzip-parity.md).
 
+The `yaml` module embeds the [libyaml event parser](../third_party/libyaml/README.md)
+as C source in the runtime manifest for AOT and JIT. Its adapter in
+`crates/codegen/src/runtime/yaml.inc.c` validates and bounds each document,
+resolves YAML core scalars, and opens the shared traced token cursor. The
+prelude builds and writes the `JsonValue` DOM. See the
+[YAML parity decision](../decisions/stdlib/2119-yaml-parity.md).
+
 The bundled `queue` module lives in `crates/driver/stdlib_zap/queue.zap`. The
 module linker loads it as Zap code. It uses a typed deque and the sync
 condition lock for storage and synchronization.

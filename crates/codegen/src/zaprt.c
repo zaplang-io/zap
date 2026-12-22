@@ -1346,6 +1346,8 @@ enum {
     ZAP_EXC_SUBPROCESS_ERROR = 61,
     ZAP_EXC_CALLED_PROCESS_ERROR = 62,
     ZAP_EXC_TIMEOUT_EXPIRED = 63,
+    /* #2129: `yaml.YAMLError` sits directly under Exception, as in PyYAML. */
+    ZAP_EXC_YAML_ERROR = 64,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1479,6 +1481,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_ZLIB_ERROR:
     case ZAP_EXC_CANCELLED_ERROR: case ZAP_EXC_INVALID_STATE_ERROR:
         return ZAP_EXC_EXCEPTION;
+    case ZAP_EXC_YAML_ERROR: return ZAP_EXC_EXCEPTION;
     case ZAP_EXC_INDEX_ERROR: case ZAP_EXC_KEY_ERROR: return ZAP_EXC_LOOKUP_ERROR;
     /* TimeoutError ⊂ OSError (CPython parity; socket.timeout is an alias) and the
      * HTTP protocol error + response-size cap live under OSError too (#1992). */
