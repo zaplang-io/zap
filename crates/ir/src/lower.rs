@@ -21587,6 +21587,9 @@ impl<'a> FnLower<'a> {
             func: format!("zap_dict_get_{}_{}", rkk.key_suffix(), rvk.val_suffix()),
             args: rget,
         });
+        // A `char` value is read back as its `i64` word: narrow it so a `char`
+        // against a `str` value compares by value (#2559), as list elements do.
+        let (lval, lvty, rval, rvty) = self.text_elem_pair(lval, lvk, lvty, rval, rvk, rvty);
         let (veq, _) = self.binop(AstBin::Eq, lval, lvty, rval, rvty)?;
         self.set_term(Term::BrIf {
             cond: veq,

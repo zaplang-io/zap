@@ -126,7 +126,9 @@ Python compares the two containers of one-character strings.
   that is not one codepoint narrows to -1, which no `char` equals), so the
   equal-length-plus-membership argument still holds.
 - `dict` keys likewise (`dict[char, V] == dict[str, V]`, in either order and
-  with `char`/`str` values); values already compared through `==`.
+  with `char`/`str` values). A `char` value is read back as its `i64` word,
+  so it is narrowed before the value `==`, as list elements are; without that
+  `dict[K, char] == dict[K, str]` was a constant `False`.
 - `oset` compares element by element through `==`, like a `list` (#2541), so
   osets of different element kinds no longer need to match.
 - Fixed tuples of different layouts compare field by field through `==` and

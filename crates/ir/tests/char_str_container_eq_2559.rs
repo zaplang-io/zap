@@ -292,12 +292,40 @@ fn dict_equality_re_keys_char_and_str_keys() {
 }
 
 #[test]
-fn dict_value_only_char_str_needs_no_re_key() {
+fn dict_values_of_char_and_str_compare_by_value() {
+    // Keys of one kind probe directly; the `char` value (read back as its
+    // `i64` word) must still be narrowed and compared with the `str` value by
+    // value. Before the fix it was folded to a constant `False` (the #2179
+    // cross-type rule saw a bare word against a pointer).
+    for (params, expr) in [
+        ("dict[int64, char] a, dict[int64, str] b", "a == b"),
+        ("dict[int64, str] a, dict[int64, char] b", "a == b"),
+        ("dict[int64, char] a, dict[int64, str] b", "a != b"),
+        ("dict[char, char] a, dict[str, str] b", "a == b"),
+        ("dict[str, str] a, dict[char, char] b", "a == b"),
+        (
+            "dict[tuple[char, int64], char] a, dict[tuple[str, int64], str] b",
+            "a == b",
+        ),
+    ] {
+        let m = probe(params, expr);
+        let f = func(&m, "probe");
+        assert!(
+            has_call(f, "zap_str_as_char"),
+            "{params}: `{expr}` should compare the values by value: {:?}",
+            calls(f)
+        );
+        assert_eq!(
+            char_to_str_fed_raw_i64(&m),
+            Vec::<String>::new(),
+            "{params}"
+        );
+    }
     let m = probe("dict[int64, char] a, dict[int64, str] b", "a == b");
     let f = func(&m, "probe");
     assert!(
         !has_call(f, "zap_char_to_str"),
-        "same-kind keys probe directly: {:?}",
+        "same-kind keys probe without re-keying: {:?}",
         calls(f)
     );
 }
