@@ -2,6 +2,8 @@
 title: Mixed numeric keys in set and dict comparisons
 status: Locked
 issue: 2590
+pr: 2597
+date: 2026-12-23
 domain: lang
 ---
 
