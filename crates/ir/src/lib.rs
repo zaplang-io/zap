@@ -5050,7 +5050,13 @@ def main():\n    \
         // destructures it with `fieldget`. The literal return tuple and the
         // declared return type intern to the same struct id.
         let m = lower_ok(include_str!("../../../tests/golden/tuple_multiret.zap"));
-        let divmod = m.funcs.iter().find(|f| f.name == "divmod").expect("divmod");
+        // The fixture's own `divmod` shadows the built-in (#2458), so it is the
+        // renamed program function.
+        let divmod = m
+            .funcs
+            .iter()
+            .find(|f| f.name == "__zr_divmod")
+            .expect("divmod");
         assert!(matches!(divmod.ret, Ty::Struct(_)), "ret: {:?}", divmod.ret);
         let text = format!("{m}");
         assert!(text.contains("fieldget"), "text:\n{text}");

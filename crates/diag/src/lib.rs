@@ -643,6 +643,13 @@ define_codes! {
          matches a one-character string literal by value, and an integer literal \
          by codepoint). Use a literal of the scrutinee's type, or convert the \
          scrutinee (`str(c)`).";
+    ZAP4100 = 4100 : "value is not callable",
+        "A call `name(...)` whose `name` is an in-scope local or parameter calls \
+         that value, even when a built-in function has the same name (#2458): a \
+         local shadows a built-in exactly as in Python. A value of a \
+         non-callable type (a number, a string, a collection, ...) cannot be \
+         called. Rename the local, or call a function value or a callable \
+         struct (one with `__call__`).";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",

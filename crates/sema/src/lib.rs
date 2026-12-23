@@ -372,6 +372,49 @@ fn expand_prelude(module: &Module) -> (Module, usize) {
     (expanded, prelude_count)
 }
 
+/// A diagnostic names a renamed shadowing definition (#2458) as written.
+fn demangle_message(message: String) -> String {
+    match zapc_syntax::shadow::demangle_text(&message) {
+        std::borrow::Cow::Borrowed(_) => message,
+        std::borrow::Cow::Owned(s) => s,
+    }
+}
+
+/// A type whose values can never be called: a call through a local of this
+/// type is a located `ZAP4100` (#2458). Loosely typed values (`Unknown`, a
+/// Python handle, a function value, a struct with `__call__`) are not listed.
+fn is_plainly_not_callable(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Int64
+            | Ty::Int32
+            | Ty::Int16
+            | Ty::Int8
+            | Ty::Uint8
+            | Ty::Uint16
+            | Ty::Uint32
+            | Ty::Uint64
+            | Ty::Usize
+            | Ty::Float64
+            | Ty::Float32
+            | Ty::Bool
+            | Ty::Str
+            | Ty::Bytes
+            | Ty::ByteArray
+            | Ty::Char
+            | Ty::Bigint
+            | Ty::Complex
+            | Ty::UntypedInt
+            | Ty::UntypedFloat
+            | Ty::Range
+            | Ty::List(_)
+            | Ty::Dict(..)
+            | Ty::Set(_)
+            | Ty::Tuple(_)
+            | Ty::Optional(_)
+    )
+}
+
 /// Type-check a module, returning any errors.
 pub fn check(module: &Module) -> Vec<TypeError> {
     analyze(module).0
@@ -1055,8 +1098,8 @@ const BUILTINS: &[&str] = &[
     // program linking OpenSSL (or anything else that opens a file) crashes when
     // its C call lands in Zap's `open`. The built-in desugars to the prelude
     // factory `__zap_open`, which wraps the `io._file_*` fd in a `File` — so no
-    // `open` symbol is ever emitted. (Hardening the general case — a *user*
-    // `def open` still collides — is tracked separately.)
+    // `open` symbol is ever emitted. A *user* `def open` shadows this built-in
+    // and is emitted as the renamed internal `__zr_open` (#2454, #2458).
     "open",
     "range",
     "len",
@@ -2847,7 +2890,9 @@ impl Checker {
     fn error(&mut self, code: ErrorCode, message: impl Into<String>, span: Span) {
         self.errors.push(TypeError {
             code,
-            message: message.into(),
+            // A program definition that shadows a built-in is renamed internally
+            // (#2458); a diagnostic names it as written.
+            message: demangle_message(message.into()),
             span,
         });
     }
@@ -2855,7 +2900,7 @@ impl Checker {
     fn warn(&mut self, code: ErrorCode, message: impl Into<String>, span: Span) {
         self.warnings.push(TypeError {
             code,
-            message: message.into(),
+            message: demangle_message(message.into()),
             span,
         });
     }
@@ -11150,7 +11195,7 @@ impl Checker {
     /// conversion/format-spec validated against that type. The literal itself
     /// is a `str`. Errors inside a field land at the field's source location
     /// (best-effort span inside the literal).
-    fn check_fstring(&mut self, value: &str, span: Span) -> Ty {
+    fn check_fstring(&mut self, value: &str, span: Span, recorded: &[Expr]) -> Ty {
         // The literal's content begins after the one-char `f` prefix and the
         // opening quote; triple/raw-prefixed f-strings shift this by a little,
         // which only nudges field diagnostics within the literal.
@@ -11159,6 +11204,15 @@ impl Checker {
         for e in errors {
             self.error(e.code, e.message, e.span);
         }
+        // Field expressions recorded on the literal (the built-in shadowing
+        // rename, #2458) replace the re-parsed ones positionally, as in
+        // monomorphization and lowering.
+        let field_count = parts
+            .iter()
+            .filter(|p| matches!(p, FStringPart::Field { .. }))
+            .count();
+        let use_recorded = !recorded.is_empty() && recorded.len() == field_count;
+        let mut field_idx = 0usize;
         for part in &parts {
             if let FStringPart::Field {
                 expr,
@@ -11168,6 +11222,12 @@ impl Checker {
                 ..
             } = part
             {
+                let expr = if use_recorded {
+                    &recorded[field_idx]
+                } else {
+                    expr
+                };
+                field_idx += 1;
                 let ty = self.infer(expr);
                 self.check_renderable(&ty, *field_span);
                 if matches!(conv, Some('r') | Some('a')) {
@@ -11394,10 +11454,11 @@ impl Checker {
                 fstring,
                 value,
                 span,
+                fstring_fields,
                 ..
             } => {
                 if *fstring {
-                    return self.check_fstring(value, *span);
+                    return self.check_fstring(value, *span, fstring_fields);
                 }
                 if *bytes {
                     Ty::Bytes
@@ -15735,7 +15796,16 @@ impl Checker {
             }
         }
         if let Expr::Name(fname, _) = callee {
-            match fname.as_str() {
+            // A local binding (parameter, variable, loop target, ...) shadows
+            // every built-in of the same name, as in Python (#2458): `len(x)`
+            // with a local `len` calls that value. Skip the built-in arms so the
+            // call reaches the local-value path in the `_` arm.
+            let dispatch = if self.lookup(fname).is_some() {
+                ""
+            } else {
+                fname.as_str()
+            };
+            match dispatch {
                 name if is_exception_type(name) => {
                     self.check_builtin_exception_constructor(name, args, span);
                     // An exception object (#2070), raised or kept as a value.
@@ -18934,6 +19004,23 @@ impl Checker {
                     // prelude needle (e.g. a `"http"` string literal) fires — but it
                     // is a general lexical-scoping bug reproducible in pure user code.
                     if let Some(vt) = self.lookup(fname) {
+                        // A value of a plainly non-callable type (#2458): Python
+                        // raises `TypeError: 'int' object is not callable`; the
+                        // type is known here, so it is a located error.
+                        if is_plainly_not_callable(&vt) {
+                            self.error(
+                                ErrorCode::ZAP4100,
+                                format!(
+                                    "'{fname}' is a local of type {}, which is not callable",
+                                    vt.display()
+                                ),
+                                span,
+                            );
+                            for a in args {
+                                self.infer(&a.value);
+                            }
+                            return Ty::Unknown;
+                        }
                         // A callable user struct held in a variable (D-0047):
                         // `f(args)` desugars to `f.__call__(args)`.
                         if self.struct_info(&vt).is_some() {
@@ -35106,6 +35193,28 @@ mod exception_hierarchy_2070_tests {
             let parent = builtin_exception_parent(name)
                 .unwrap_or_else(|| panic!("built-in exception {name} has no parent"));
             assert!(is_exception_type(parent), "{name} -> {parent}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod builtin_shadowing_2458_tests {
+    use super::{is_exception_type, BUILTINS};
+
+    /// Every built-in callable the checker knows is in the syntax crate's
+    /// shared list, so a program definition with that name is renamed to
+    /// shadow it (#2458). A dotted module name (`argparse.ArgumentError`) and
+    /// an exception class (a user type of that name already wins) are exempt.
+    #[test]
+    fn builtin_callables_cover_every_sema_builtin() {
+        for name in BUILTINS {
+            if name.contains('.') || is_exception_type(name) {
+                continue;
+            }
+            assert!(
+                zapc_syntax::shadow::is_builtin_callable(name),
+                "built-in `{name}` is missing from zapc_syntax::shadow::BUILTIN_CALLABLES"
+            );
         }
     }
 }

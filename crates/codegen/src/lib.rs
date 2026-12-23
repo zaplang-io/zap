@@ -5689,7 +5689,12 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         let (type_id, name_ptr) = match type_name {
             Some(tn) => {
                 let id = zir::lower::type_name_hash(tn);
-                let s = self.emit_cstr_global(tn, &format!("{name}.tyname"));
+                // The recorded name is the one the program wrote (#2458); the
+                // id stays the hash of the internal name, like every other use.
+                let s = self.emit_cstr_global(
+                    zapc_syntax::shadow::display_name(tn),
+                    &format!("{name}.tyname"),
+                );
                 (id, s)
             }
             None => (0u64, p.const_null()),
@@ -8527,7 +8532,10 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         let i32t = self.ctx.i32_type();
         let p = self.ctx.ptr_type(AddressSpace::default());
         let type_id = zir::lower::type_name_hash(&name);
-        let name_ptr = self.emit_cstr_global(&name, &format!("{sym}.tyname"));
+        let name_ptr = self.emit_cstr_global(
+            zapc_syntax::shadow::display_name(&name),
+            &format!("{sym}.tyname"),
+        );
         let desc = self.td_type().const_named_struct(&[
             i64t.const_int(0, false).into(), // size (identity-only; Boehm ignores)
             i32t.const_int(0, false).into(), // kind ZAP_TD_PRECISE (unused by Boehm)

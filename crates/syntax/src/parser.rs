@@ -8610,7 +8610,7 @@ fn build_process_prelude() -> String {
     src
 }
 
-fn prelude_items_with_opts(gzip: bool, stats: bool, xml: bool) -> Vec<crate::ast::Item> {
+pub(crate) fn prelude_items_with_opts(gzip: bool, stats: bool, xml: bool) -> Vec<crate::ast::Item> {
     let mut source = PRELUDE_SRC.to_string();
     source.push('\n');
     source.push_str(process_prelude_src());
@@ -9288,6 +9288,12 @@ fn references_prelude_derivable(module: &Module) -> bool {
 }
 
 pub fn with_prelude(module: &Module) -> Module {
+    // The program's own top-level names that shadow a built-in, a runtime seam
+    // or a prelude function are renamed in the program's items only (#2458,
+    // #2457), so the prelude appended below keeps reaching the real built-in.
+    // A program with no such name is left untouched.
+    let mut user_items = module.items.clone();
+    crate::shadow::rename_shadowing_items(&mut user_items);
     // A routed `@derive` to a prelude-registered `@derivable` (#1596) pulls in the
     // whole prelude, exactly like the needle surface, so the generator body and
     // its interface are present for sema/lowering. Inert while the prelude
@@ -9331,7 +9337,7 @@ pub fn with_prelude(module: &Module) -> Module {
     // program references it (so struct indices and output stay byte-identical
     // otherwise, ticket #77).
     if !full && !optional_only {
-        items.extend(module.items.iter().cloned());
+        items.extend(user_items);
         return Module {
             items,
             span: module.span,
@@ -9398,7 +9404,7 @@ pub fn with_prelude(module: &Module) -> Module {
                 }),
         );
     }
-    items.extend(module.items.iter().cloned());
+    items.extend(user_items);
     Module {
         items,
         span: module.span,

@@ -27,10 +27,10 @@ extern "c":
 
 # --- Zap functions deliberately named like libc / POSIX entry points ---
 
-# Defined (and emitted as a program function named `open`) but not called by
-# name: a call `open(...)` still resolves to the builtin io.open, not to this def
-# (zaplang-io/zap#2458). Its emitted symbol alone was enough to hijack libc
-# `open` before #2454.
+# Defined but not called by name. Its emitted symbol alone was enough to hijack
+# libc `open` before #2454. Since #2458 it shadows the built-in `open` (a call
+# `open(...)` in this file would reach this def), and it is emitted as the
+# renamed program function `__zr_open`, so no program symbol is named `open`.
 def open(str path) -> int64:
     return len(path) + 1000
 

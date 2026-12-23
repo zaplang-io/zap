@@ -73,7 +73,9 @@ fn define_line<'a>(ir: &'a str, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no define for @{name} in:\n{ir}"))
 }
 
-/// Program functions named like libc entry points (#2454 repro shape).
+/// Program functions named like libc entry points (#2454 repro shape). `open`
+/// is also a Zap built-in, so the program's `open` is the renamed shadowing
+/// definition `__zr_open` (#2458) and `main`'s `open(\"abc\")` calls it.
 const LIBC_NAMED_PROGRAM: &str = "\
 def open(str p) -> int64:
     return len(p)
@@ -109,7 +111,7 @@ fn aot_program_functions_have_internal_linkage_2454() {
     // `open()` landed in Zap code). Every non-`main` program function — user,
     // prelude, `$fnval`/`$cfn` thunks, `@multiversion` clones — is internal.
     let ir = llvm_ir_for(LIBC_NAMED_PROGRAM, LINUX_X86, false);
-    for name in ["open", "read", "write", "apply", "read$fnval"] {
+    for name in ["__zr_open", "read", "write", "apply", "read$fnval"] {
         let line = define_line(&ir, name);
         assert!(
             line.starts_with("define internal "),
@@ -231,7 +233,7 @@ fn assert_linux_aliases(ir: &str) {
         .filter_map(|l| alias_name(l).map(|n| (n, l)))
         .collect();
     for name in [
-        "open",
+        "__zr_open",
         "read",
         "write",
         "apply",
@@ -273,7 +275,7 @@ fn aot_non_linux_emits_no_aliases_but_stays_internal_2454() {
             !ir.contains(" = alias "),
             "{triple}: unexpected alias:\n{ir}"
         );
-        for name in ["open", "read", "write", "getenv"] {
+        for name in ["__zr_open", "read", "write", "getenv"] {
             let line = define_line(&ir, name);
             assert!(
                 line.starts_with("define internal "),
@@ -289,11 +291,86 @@ fn jit_keeps_internal_linkage_and_emits_no_aliases_2454() {
     // and never emits aliases (re-emitted entry modules would collide on them).
     let ir = llvm_ir_for(LIBC_NAMED_PROGRAM, LINUX_X86, true);
     assert!(!ir.contains(" = alias "), "{ir}");
-    for name in ["open", "read", "getenv"] {
+    for name in ["__zr_open", "read", "getenv"] {
         let line = define_line(&ir, name);
         assert!(line.starts_with("define internal "), "@{name}: {line}");
     }
     assert!(!define_line(&ir, "main").contains("internal"));
+}
+
+/// The body of the `define` of `@name` in `ir`, up to its closing brace.
+fn define_body<'a>(ir: &'a str, name: &str) -> &'a str {
+    let head = define_line(ir, name);
+    let start = ir.find(head).expect("define line is in the module");
+    let rest = &ir[start..];
+    let end = rest.find("\n}\n").map_or(rest.len(), |e| e + 3);
+    &rest[..end]
+}
+
+#[test]
+fn shadowing_open_is_called_and_never_a_libc_symbol_2458() {
+    // A user `open` shadows the built-in (#2458): `main` calls the program's
+    // own function, renamed `__zr_open`, which is an internal, `nobuiltin`
+    // definition. No definition named `open` (the libc symbol) exists, so the
+    // #2454 interposition cannot come back through the rename, and the
+    // built-in `zap_io_open` is not reached.
+    for (triple, jit) in [
+        (LINUX_X86, false),
+        ("aarch64-apple-darwin", false),
+        (LINUX_X86, true),
+    ] {
+        let ir = llvm_ir_for(LIBC_NAMED_PROGRAM, triple, jit);
+        let line = define_line(&ir, "__zr_open");
+        assert!(line.starts_with("define internal "), "{triple}: {line}");
+        assert!(
+            !ir.lines()
+                .any(|l| l.starts_with("define ") && l.contains("@open(")),
+            "{triple}: a definition named `open` would interpose libc:\n{ir}"
+        );
+        let main = define_body(&ir, "main");
+        assert!(
+            main.contains("@__zr_open("),
+            "{triple}: main must call the user open:\n{main}"
+        );
+        assert!(
+            !main.contains("@zap_io_open("),
+            "{triple}: built-in open reached:\n{main}"
+        );
+    }
+}
+
+#[test]
+fn user_function_named_like_a_runtime_seam_does_not_replace_it_2457() {
+    // A user `def zap_str_concat` used to overwrite the runtime declaration in
+    // codegen's function table, so every compiler-generated `a + b` string
+    // concat called the user function. It is now the renamed program function
+    // `__zr_zap_str_concat`; the generated concat keeps the runtime symbol.
+    let src = "\
+def zap_str_concat(str a, str b) -> str:
+    return \"hijacked\"
+
+def main():
+    auto x = \"a\"
+    print(x + \"b\")
+    print(zap_str_concat(\"p\", \"q\"))
+";
+    let ir = llvm_ir_for(src, LINUX_X86, false);
+    let user = define_line(&ir, "__zr_zap_str_concat");
+    assert!(user.starts_with("define internal "), "{user}");
+    assert!(
+        ir.lines()
+            .any(|l| l.starts_with("declare ") && l.contains("@zap_str_concat(")),
+        "the runtime concat must stay an external declaration:\n{ir}"
+    );
+    let main = define_body(&ir, "main");
+    assert!(
+        main.contains("@zap_str_concat("),
+        "generated concat:\n{main}"
+    );
+    assert!(
+        main.contains("@__zr_zap_str_concat("),
+        "explicit user call:\n{main}"
+    );
 }
 
 #[test]
@@ -444,8 +521,10 @@ fn reference_struct_keeps_pointer_abi() {
          def id(Pt p) -> Pt:\n    return p\n\
          def main():\n    auto a = Pt(x=1.0, y=2.0)\n    print(id(a).x)\n",
     );
+    // `id` is a built-in name, so the program's `id` shadows it and is the
+    // renamed program function `__zr_id` (#2458).
     assert!(
-        ir.contains("define internal ptr @id(ptr"),
+        ir.contains("define internal ptr @__zr_id(ptr"),
         "a reference struct must pass/return as a pointer:\n{ir}"
     );
 }
@@ -458,8 +537,10 @@ fn tuple_return_uses_by_value_abi() {
         "def divmod(int64 a, int64 b) -> (int64, int64):\n    return a // b, a % b\n\
          def main():\n    auto (q, r) = divmod(17, 5)\n    print(q)\n",
     );
+    // `divmod` is a built-in name, so the program's `divmod` shadows it and is
+    // the renamed program function `__zr_divmod` (#2458).
     assert!(
-        ir.contains("define internal { i64, i64 } @divmod("),
+        ir.contains("define internal { i64, i64 } @__zr_divmod("),
         "a flat tuple should be returned by value:\n{ir}"
     );
 }

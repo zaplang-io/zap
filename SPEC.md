@@ -1557,6 +1557,21 @@ import python "numpy" as np    # CPython interop (design/0003)
 One file = one module; a directory = a package. Everything is public **except**
 names starting with `_`, which are private and enforced at compile time.
 
+**Name resolution and built-ins (#2458).** A bare name resolves as in Python:
+first to the enclosing callable's local (a parameter, a variable, a loop target,
+a `with`/`except`/pattern binding, a lambda parameter or comprehension
+variable), then to the module's own top-level definition, then to the
+built-in. A program's top-level function, variable, struct, enum, interface or
+type alias named like a built-in (`len`, `open`, `close`, `range`, `print`,
+...) therefore shadows it for every use in that module: calls, function values,
+`key=` arguments, `for` headers, f-string fields, annotations and patterns. A
+local shadows a built-in inside its scope, and calling a local whose type can
+never be called (`int64 len = 3; len(x)`) is a compile error (ZAP4100). A
+program name that matches a runtime seam (`zap_*`) or a prelude function
+(`new_counter`) shadows it the same way and never replaces it for the calls the
+compiler or the stdlib make. The stdlib always reaches the real built-ins
+(decisions/lang/2458-program-names-shadow-builtins.md).
+
 **Packaging (D-0052).** Dependencies are declared in **`zap.toml`** and pinned in
 **`zap.lock`**; the resolver is **MVS** (minimal version selection, Go-style —
 reproducible, no dependency-hell), and sources are **decentralized** (VCS URL +

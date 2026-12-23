@@ -41,3 +41,11 @@ in-memory streams, `NamedTemporaryFile`, `GzipFile`, `TarFile`, `ZipFile`, and
 
 - A user-defined free function named `close` shadows the built-in, as a
   function named `len` does.
+
+## Amendment (2026-12-23, #2458)
+
+The Consequences line "A user-defined free function named `close` shadows the
+built-in, as a function named `len` does" was not true when it was written:
+an unqualified `close(...)` (and `len(...)`) still reached the built-in.
+It holds from [2458-program-names-shadow-builtins](2458-program-names-shadow-builtins.md)
+on. The decision above is otherwise unchanged.

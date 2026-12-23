@@ -17,11 +17,15 @@ impl<'a> FnLower<'a> {
     // numeric lowering.
 
     /// A fresh string object holding `s` (via the runtime string constructor).
+    /// A compiler-generated string constant (a type / function / field name,
+    /// a `repr` prefix, a message). A program definition renamed to shadow a
+    /// built-in (#2458) is shown as written. User string literals do not come
+    /// through here, so their text is never altered.
     pub(super) fn strconst(&mut self, s: &str) -> Value {
         let d = self.new_value(Ty::Ptr);
         self.emit(Inst::StrConst {
             dest: d,
-            bytes: s.as_bytes().to_vec(),
+            bytes: zapc_syntax::shadow::demangle_text(s).as_bytes().to_vec(),
         });
         d
     }

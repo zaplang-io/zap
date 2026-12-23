@@ -1,0 +1,38 @@
+-- call --
+3
+-- function_value --
+2
+-- key_argument --
+bbbbbb,a,aaa
+-- fstring_field --
+3
+-- comprehension --
+[2, 1, 0]
+-- lambda_parameter --
+8
+2
+-- for_range --
+3
+30
+-- close_open --
+42
+opened x
+-- struct_and_enum --
+3
+zip(a=1, b=2)
+hex.GREEN
+-- module_variable --
+8
+-- local_and_parameter --
+15
+3
+6
+-- runtime_seam --
+ab
+hijacked
+-- prelude_function --
+3
+4
+-- prelude_keeps_builtins --
+3.0
+2.0

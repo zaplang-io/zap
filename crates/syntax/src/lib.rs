@@ -14,6 +14,7 @@ pub mod lexer;
 pub mod parser;
 pub mod seam;
 pub mod seam_sigs;
+pub mod shadow;
 pub mod span;
 pub mod token;
 pub mod trivia;
