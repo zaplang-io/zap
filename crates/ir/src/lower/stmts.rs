@@ -700,7 +700,11 @@ impl<'a> FnLower<'a> {
         }
         let mangled = format!("{}__{}", self.ctx.names[sid as usize], name);
         if self.ctx.generators.contains_key(&mangled)
-            || self.ctx.deferred_methods.get(&mangled) == Some(&true)
+            || self
+                .ctx
+                .deferred_methods
+                .get(&mangled)
+                .is_some_and(|method| method.is_generator)
         {
             return Err(err_code(
                 zapc_diag::ErrorCode::ZAP5076,

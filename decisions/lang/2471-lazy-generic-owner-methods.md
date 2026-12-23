@@ -2,7 +2,7 @@
 title: Specialize generic struct and enum method bodies on demand
 status: Accepted
 issue: 2471
-pr:
+pr: 2583
 date: 2026-12-23
 domain: lang
 supersedes:
@@ -25,9 +25,30 @@ addresses, and concrete interface table slots. Subsequent specialization
 rounds include transitive dependencies of each requested body. Provisional
 lowering passes can request more bodies before their diagnostics or ZIR are
 returned. Ordinary source-level checking still applies to every method
-declaration.
+declaration. Specialization and lowering diagnostics are reported only for
+specialized bodies, including diagnostics that are independent of the concrete
+type arguments. Reflection includes declared defaults on deferred signatures.
+
+A chain of direct calls on known concrete receivers normally specializes in
+one round. Interface slots, renderers, implicit protocols and operator
+overloads can require another round. The review at `02d672a5` measured one
+round for 427 of 433 passing golden programs and two rounds for the other six.
+A host test checks that a chain of 41 direct calls needs just the initial
+monomorphization worklist. Polymorphic recursion that keeps growing an instance
+hits a located specialization limit (#2584). The guards bound type nesting,
+mangled type components, and the number of lowering rounds independently.
 
 Generator methods on generic owners retain the synthetic iterator type in the
 checker’s generic method surface (#2582). A call requests the generator body
 before lowering the iterator state, whose element type comes from the
-specialized yields.
+specialized yields. Generator calls evaluate explicit arguments in source order
+and fill omitted parameters before constructing the state (#2585). A generator
+default can refer to earlier parameters.
+
+Associated functions on generic owners use the same concrete signatures and
+worklist. The caller can write owner arguments explicitly or infer them from
+arguments or the declared destination (#2586). Collection ordering checks use
+the instance's substituted `__cmp__` or `__lt__` signature (#2587). A
+same-type `__cmp__` supplies the three-way result directly. When it is absent, a
+same-type `__lt__` supplies strict order and lowering synthesizes a callback
+for runtime operations that need a three-way result.

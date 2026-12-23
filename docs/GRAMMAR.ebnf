@@ -273,7 +273,9 @@ struct_def    ::= decorators [ "value" ] "struct" IDENT [ generics ] ":" NEWLINE
                      whose first parameter is NOT `self` (or that has none) is an
                      ASSOCIATED function (I#1260): no receiver, called only as
                      `Type.func(...)` — including through an import,
-                     `pkg.Type.func(...)` — never on an instance. The canonical use
+                     `pkg.Type.func(...)` — never on an instance. A generic
+                     owner can use its type-argument subscript, as in
+                     `Type[int64].func(...)` (#2586). The canonical use
                      is named / alternate constructors returning the declaring type.
                      No new syntax and no `@staticmethod`/`@classmethod`: the
                      explicit `self` distinguishes the two, and the type name is

@@ -7136,12 +7136,12 @@ impl Checker {
                             self.deprecated
                                 .insert(format!("{}.{}", s.name, m.name), msg);
                         }
-                        self.record_generic_method(&s.name, m);
+                        self.record_generic_method(&s.name, &s.generics, m);
                     }
                 }
                 Item::Enum(e) => {
                     for m in &e.methods {
-                        self.record_generic_method(&e.name, m);
+                        self.record_generic_method(&e.name, &e.generics, m);
                     }
                 }
                 // `extern "c":` foreign functions (FFI-3 / #543): bind each under
@@ -7192,11 +7192,17 @@ impl Checker {
     /// keep their type variables un-erased (`resolve_type_scoped`, with the type
     /// name in scope for `Self`) so a `Type[T]`/`T` pairing binds and checks. A
     /// non-generic method is not recorded.
-    fn record_generic_method(&mut self, type_name: &str, m: &Function) {
-        if m.generics.is_empty() {
+    fn record_generic_method(&mut self, type_name: &str, owner_params: &[TypeParam], m: &Function) {
+        let params = if m.generics.is_empty() && !m.params.first().is_some_and(|p| p.name == "self")
+        {
+            owner_params
+        } else {
+            &m.generics
+        };
+        if params.is_empty() {
             return;
         }
-        let generics: Vec<String> = m.generics.iter().map(|g| g.name.clone()).collect();
+        let generics: Vec<String> = params.iter().map(|g| g.name.clone()).collect();
         let params = m
             .params
             .iter()
@@ -13925,10 +13931,8 @@ impl Checker {
     /// `t` without a `key=` (#2490)? The rule lowering's sort plan implements:
     /// an integer, float, `bool`, `char`, `str` or `bytes` word; a tier-1
     /// enum (its tag); a tuple whose fields are all orderable (compared field
-    /// by field); a value with a same-type `__cmp__` (`@derive(Ord)` or
-    /// hand-written, D-0047). A list, an `Optional`, a sum enum, a complex
-    /// number or an interface value is not orderable. An erased element stays
-    /// permissive.
+    /// by field); a value with a same-type `__cmp__` or `__lt__` (D-0047).
+    /// An erased element stays permissive.
     fn sort_orderable(&self, t: &Ty) -> bool {
         match t {
             Ty::Unknown | Ty::Py => true,
@@ -13956,7 +13960,7 @@ impl Checker {
                 format!(
                     "{fname} over elements of type {} needs a key= projection to an \
                      orderable key (an int, float, str, bytes, char, bool or a tuple of \
-                     those), or — for a struct — @derive(Ord) (or a __cmp__)",
+                     those), or — for an aggregate — @derive(Ord), __cmp__, or __lt__",
                     elem.display()
                 ),
                 span,
@@ -14129,9 +14133,18 @@ impl Checker {
     }
 
     fn has_same_type_order(&self, ty: &Ty) -> bool {
-        self.lookup_dunder(ty, "__cmp__").is_some_and(|sig| {
-            sig.ret == Ty::Int64 && sig.params.len() == 2 && sig.params[1].ty == *ty
-        })
+        [("__cmp__", Ty::Int64), ("__lt__", Ty::Bool)]
+            .into_iter()
+            .any(|(name, ret)| {
+                self.instance_method_sig(ty, name)
+                    .or_else(|| self.lookup_dunder(ty, name))
+                    .is_some_and(|sig| {
+                        sig.ret == ret && sig.params.len() == 2
+                            && (sig.params[1].ty == *ty
+                                || matches!((&sig.params[1].ty, ty),
+                                    (Ty::Named(param, args), Ty::Named(owner, _)) if args.is_empty() && param == owner))
+                    })
+            })
     }
 
     /// Resolve an operator through a bounded type parameter (#1199). If
@@ -15037,8 +15050,47 @@ impl Checker {
             ..
         } = callee
         {
-            if let Expr::Index { base: ibase, .. } = base.as_ref() {
+            if let Expr::Index {
+                base: ibase, index, ..
+            } = base.as_ref()
+            {
                 if let Expr::Name(g, _) = ibase.as_ref() {
+                    if let Some(params) = self.generic_type_params.get(g) {
+                        if self
+                            .generic_type_surface
+                            .get(g)
+                            .is_some_and(|surface| surface.methods.contains_key(variant))
+                            && self.lookup(g).is_none()
+                        {
+                            let indices = match index.as_ref() {
+                                Expr::Tuple(xs, _) if params.len() != 1 => xs.iter().collect(),
+                                one => vec![one],
+                            };
+                            if indices.len() != params.len() {
+                                self.error(
+                                    ErrorCode::ZAP4020,
+                                    format!("type '{g}' expects {} type argument(s)", params.len()),
+                                    expr_span(index),
+                                );
+                                return Ty::Unknown;
+                            }
+                            let owner = Ty::Named(
+                                g.clone(),
+                                indices
+                                    .into_iter()
+                                    .map(|expr| {
+                                        ctor_type_expr(expr)
+                                            .map_or(Ty::Unknown, |ty| self.resolve_type(&ty))
+                                    })
+                                    .collect(),
+                            );
+                            if let Some(ty) =
+                                self.check_associated_call(g, Some(&owner), variant, args, span)
+                            {
+                                return ty;
+                            }
+                        }
+                    }
                     if self.generic_enums.contains(g) {
                         let info = self.enums.get(g).cloned().expect("generic enum registered");
                         return self.check_variant_construction(g, variant, &info, args, span);
@@ -15061,7 +15113,7 @@ impl Checker {
                 // name, so `tyname` is a known type. Returns `None` when `name` is
                 // not a source method, so the existing special cases below still
                 // run (a derived `from_json`, an enum variant, a built-in module).
-                if let Some(ty) = self.check_associated_call(tyname, name, args, span) {
+                if let Some(ty) = self.check_associated_call(tyname, None, name, args, span) {
                     return ty;
                 }
                 // `bytes.maketrans(frm, to)` → `bytes` (ticket #1099): an
@@ -16031,7 +16083,7 @@ impl Checker {
                                 ErrorCode::ZAP4024,
                                 format!(
                                     "{fname}() takes numeric scalar arguments (int, uint, or float) \
-                                     or values of one type with __cmp__; got {}",
+                                     or values of one type with __cmp__ or __lt__; got {}",
                                     bad.display()
                                 ),
                                 span,
@@ -22321,6 +22373,7 @@ impl Checker {
     fn check_associated_call(
         &mut self,
         tyname: &str,
+        instance: Option<&Ty>,
         name: &str,
         args: &[Arg],
         span: Span,
@@ -22330,12 +22383,15 @@ impl Checker {
         if self.lookup(tyname).is_some() {
             return None;
         }
-        let sig = self
-            .structs
-            .get(tyname)
-            .and_then(|i| i.methods.get(name))
-            .or_else(|| self.enums.get(tyname).and_then(|i| i.methods.get(name)))
-            .cloned()?;
+        let sig = instance
+            .and_then(|ty| self.instance_method_sig(ty, name))
+            .or_else(|| {
+                self.structs
+                    .get(tyname)
+                    .and_then(|i| i.methods.get(name))
+                    .or_else(|| self.enums.get(tyname).and_then(|i| i.methods.get(name)))
+                    .cloned()
+            })?;
         // An instance method (a `self` receiver, or a synthesized `@derive`d
         // dunder's unnamed receiver) is not callable through the type; it needs a
         // receiver. Only a genuine receiverless user `def` dispatches as an
@@ -22357,7 +22413,8 @@ impl Checker {
         // An associated function: type-check the call site against its full
         // parameter list (no implicit `self`), reusing the free-function checker
         // so arity, argument types, and keyword arguments are all validated.
-        Some(self.check_user_call(&sig, &format!("{tyname}.{name}"), args, span))
+        let owner = instance.map_or_else(|| tyname.to_owned(), Ty::display);
+        Some(self.check_user_call(&sig, &format!("{owner}.{name}"), args, span))
     }
 
     fn check_user_call(&mut self, sig: &FnSig, fname: &str, args: &[Arg], span: Span) -> Ty {
