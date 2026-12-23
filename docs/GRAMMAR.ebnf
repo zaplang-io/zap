@@ -914,7 +914,12 @@ comp_op       ::= "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not" "in"
                      the ordering operators, chains, `in` / `not in` (a
                      substring test against a `str`; by value against any
                      container of the other text type), and `Optional`
-                     operands. A `char` against a number compares its
+                     operands. Containers of `char` and of `str` compare the
+                     same way (#2559): `set`/`dict`/`oset`/`list`/`deque`
+                     equality, set subset ordering, and fixed tuples, which
+                     compare field by field across layouts (Python's sequence
+                     rule: different lengths are unequal, and a prefix sorts
+                     first). A `char` against a number compares its
                      codepoint (C style). See
                      decisions/lang/2541-char-str-value-comparison.md.
 

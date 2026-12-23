@@ -20725,11 +20725,41 @@ impl<'a> FnLower<'a> {
         Ok((dest, Ty::Struct(sid)))
     }
 
+    /// The field types of the two fixed tuples `ls` and `rs` being compared:
+    /// the same layout, or two different tuple layouts (#2559). A non-tuple
+    /// struct on the right (an `Optional`, a view, a user struct) is not a
+    /// tuple to compare against.
+    fn tuple_cmp_fields(&self, ls: u32, rs: u32) -> Result<(Vec<Ty>, Vec<Ty>), LowerError> {
+        if ls == rs {
+            let f = self
+                .ctx
+                .tuples
+                .borrow()
+                .fields(ls)
+                .ok_or_else(|| err("not a tuple"))?;
+            return Ok((f.clone(), f));
+        }
+        let fields = |sid: u32| {
+            if optional_layout(self.ctx, Ty::Struct(sid)).is_some() {
+                None
+            } else {
+                self.plain_tuple_fields(sid)
+            }
+        };
+        match (fields(ls), fields(rs)) {
+            (Some(a), Some(b)) => Ok((a, b)),
+            (None, _) => Err(err("not a tuple")),
+            (Some(_), None) => Err(err("a tuple can only be compared with another tuple")),
+        }
+    }
+
     /// Element-wise tuple comparison (D-0049). `op` is `==` or `!=`; the result
     /// is the conjunction of the per-element `==` results (then negated for
     /// `!=`). Elements are compared by recursing through [`binop`], so nested
-    /// tuples and scalar elements work; a reference-typed element (e.g. `str`)
-    /// currently surfaces `binop`'s "unsupported reference type" error.
+    /// tuples, `str` and scalar elements work. The two tuples may be different
+    /// layouts (#2559): the same arity compares field by field through the
+    /// ordinary `==` (a `char` against a `str` by value, numbers joined), and a
+    /// different arity is never equal.
     fn tuple_cmp(
         &mut self,
         op: AstBin,
@@ -20741,25 +20771,26 @@ impl<'a> FnLower<'a> {
         let Ty::Struct(rs) = rt else {
             return Err(err("a tuple can only be compared with another tuple"));
         };
-        if ls != rs {
-            return Err(err("cannot compare tuples of different types"));
+        let (lfields, rfields) = self.tuple_cmp_fields(ls, rs)?;
+        // Tuples of different lengths are never equal (Python `(1, 2) == (1, 2, 3)`
+        // is `False`); no field is read.
+        if lfields.len() != rfields.len() {
+            return Ok(self.const_eq_result(op));
         }
-        let field_tys = self
-            .ctx
-            .tuples
-            .borrow()
-            .fields(ls)
-            .ok_or_else(|| err("not a tuple"))?;
-        // Start from `true` and AND each element's equality.
+        // Start from `true` and AND each element's equality. Two layouts of one
+        // arity (`tuple[char, int64]` against `tuple[str, int64]`, or `int64`
+        // against `float64` fields) compare field by field through the ordinary
+        // `==`, which compares a `char` with a `str` by value and joins numbers
+        // (#2559).
         let mut acc = self.new_value(Ty::I1);
         self.emit(Inst::BConst {
             dest: acc,
             val: true,
         });
-        for (i, fty) in field_tys.iter().enumerate() {
-            let lf = self.field_get(l, ls, i as u32, *fty);
-            let rf = self.field_get(r, rs, i as u32, *fty);
-            let (eq, _) = self.binop(AstBin::Eq, lf, *fty, rf, *fty)?;
+        for (i, (lft, rft)) in lfields.iter().zip(&rfields).enumerate() {
+            let lf = self.field_get(l, ls, i as u32, *lft);
+            let rf = self.field_get(r, rs, i as u32, *rft);
+            let (eq, _) = self.binop(AstBin::Eq, lf, *lft, rf, *rft)?;
             let next = self.new_value(Ty::I1);
             self.emit(Inst::Bin {
                 dest: next,
@@ -20785,11 +20816,11 @@ impl<'a> FnLower<'a> {
     /// `>=` compare two tuples element by element — the first differing pair
     /// decides (via that element's own `<` / `>`) — matching Python's sequence
     /// ordering, which `decisions/lang/1475-vartuple-ordering-concat-slice.md`
-    /// already specifies a `tuple[T]` follows "like a fixed tuple". Both operands
-    /// are the *same* interned tuple layout (sema types `t1 < t2` as `bool` only
-    /// when the element types match and are themselves orderable), so the two
-    /// tuples always have equal arity and no trailing length comparison is
-    /// needed; the comparison is fully unrolled over the known fields.
+    /// already specifies a `tuple[T]` follows "like a fixed tuple". The two
+    /// operands may be different tuple layouts (#2559: `tuple[char, int64]`
+    /// against `tuple[str, int64]`, or different lengths); the comparison is
+    /// fully unrolled over the shared fields, and when those are all equal the
+    /// shorter tuple sorts first, as in Python.
     ///
     /// A 3-way sign is accumulated in a slot (`-1` / `0` / `1`), like `zap_str_cmp`
     /// and [`FnLower::list_order_cmp`]; each still-undecided field compares its two
@@ -20817,15 +20848,11 @@ impl<'a> FnLower<'a> {
                 "a tuple's `< <= > >=` (lexicographic) compares only with another tuple",
             ));
         }
-        if ls != rs {
-            return Err(err("cannot compare tuples of different types"));
-        }
-        let field_tys = self
-            .ctx
-            .tuples
-            .borrow()
-            .fields(ls)
-            .ok_or_else(|| err("not a tuple"))?;
+        // Two different layouts (`tuple[char, int64]` against
+        // `tuple[str, int64]`, or different lengths) order like Python: field by
+        // field over the shorter length, each pair through its own `<` / `>`, and
+        // a tuple that is a prefix of the other sorts first (#2559).
+        let (lfields, rfields) = self.tuple_cmp_fields(ls, rs)?;
 
         // `cmp` holds the running 3-way sign; `0` until the first differing
         // element sets it to `-1` (left smaller) or `1` (left greater).
@@ -20834,7 +20861,7 @@ impl<'a> FnLower<'a> {
         self.store(cmp, zero);
         let final_bb = self.new_block();
 
-        for (i, fty) in field_tys.iter().enumerate() {
+        for (i, (lft, rft)) in lfields.iter().zip(&rfields).enumerate() {
             let body_bb = self.new_block();
             let neg_bb = self.new_block();
             let checkgt_bb = self.new_block();
@@ -20858,9 +20885,9 @@ impl<'a> FnLower<'a> {
             });
 
             self.position(body_bb);
-            let lf = self.field_get(l, ls, i as u32, *fty);
-            let rf = self.field_get(r, rs, i as u32, *fty);
-            let (lt_bit, _) = self.binop(AstBin::Lt, lf, *fty, rf, *fty)?;
+            let lf = self.field_get(l, ls, i as u32, *lft);
+            let rf = self.field_get(r, rs, i as u32, *rft);
+            let (lt_bit, _) = self.binop(AstBin::Lt, lf, *lft, rf, *rft)?;
             self.set_term(Term::BrIf {
                 cond: lt_bit,
                 then_bb: neg_bb,
@@ -20873,7 +20900,7 @@ impl<'a> FnLower<'a> {
             self.set_term(Term::Br(cont_bb));
 
             self.position(checkgt_bb);
-            let (gt_bit, _) = self.binop(AstBin::Gt, lf, *fty, rf, *fty)?;
+            let (gt_bit, _) = self.binop(AstBin::Gt, lf, *lft, rf, *rft)?;
             self.set_term(Term::BrIf {
                 cond: gt_bit,
                 then_bb: pos_bb,
@@ -20887,6 +20914,27 @@ impl<'a> FnLower<'a> {
 
             // Positioned at the continuation so the next field's guard emits here.
             self.position(cont_bb);
+        }
+        // Every shared field is equal: the shorter tuple sorts first.
+        if lfields.len() != rfields.len() {
+            let tie_bb = self.new_block();
+            let cur = self.load(cmp, Ty::I64);
+            let still_zero = self.new_value(Ty::I1);
+            self.emit(Inst::ICmp {
+                dest: still_zero,
+                pred: CmpPred::Eq,
+                lhs: cur,
+                rhs: zero,
+            });
+            self.set_term(Term::BrIf {
+                cond: still_zero,
+                then_bb: tie_bb,
+                else_bb: final_bb,
+            });
+            self.position(tie_bb);
+            let sign = if lfields.len() < rfields.len() { -1 } else { 1 };
+            let sign = self.iconst(Ty::I64, sign);
+            self.store(cmp, sign);
         }
         self.set_term(Term::Br(final_bb));
 
@@ -20944,6 +20992,93 @@ impl<'a> FnLower<'a> {
             (Elem::Ptr, Elem::Char) => (le, lety, self.coerce(re, rety, Ty::Char), Ty::Char),
             _ => (le, lety, re, rety),
         }
+    }
+
+    /// Whether a key or member of kind `from` can be re-keyed by value to
+    /// probe a hashed collection keyed by `to` (#2559): a `char` and a `str`,
+    /// or two fixed-tuple layouts that differ only in `char`/`str` fields. A
+    /// `char` hashes as an `i64` word and a `str` by its bytes, so a direct
+    /// probe across the two never matches; the probe is brought to the other
+    /// side's text type first ([`FnLower::rekey_elem`]).
+    pub(super) fn text_rekeyable(&self, from: Elem, to: Elem) -> bool {
+        match (from, to) {
+            (Elem::Char, Elem::Ptr) | (Elem::Ptr, Elem::Char) => true,
+            (Elem::Struct(a), Elem::Struct(b)) => self.text_tuple_pair(a, b),
+            _ => false,
+        }
+    }
+
+    /// Two distinct fixed-tuple layouts of one arity whose fields are pairwise
+    /// equal or differ only as `char` against `str` (recursing into nested
+    /// tuples). An `Optional` and a borrowed view are not plain tuples here.
+    pub(super) fn text_tuple_pair(&self, a: u32, b: u32) -> bool {
+        if a == b
+            || optional_layout(self.ctx, Ty::Struct(a)).is_some()
+            || optional_layout(self.ctx, Ty::Struct(b)).is_some()
+        {
+            return false;
+        }
+        let (Some(fa), Some(fb)) = (self.plain_tuple_fields(a), self.plain_tuple_fields(b)) else {
+            return false;
+        };
+        fa.len() == fb.len()
+            && fa.iter().zip(&fb).all(|(x, y)| {
+                x == y
+                    || match (x, y) {
+                        (Ty::Char, Ty::Ptr) | (Ty::Ptr, Ty::Char) => true,
+                        (Ty::Struct(p), Ty::Struct(q)) => self.text_tuple_pair(*p, *q),
+                        _ => false,
+                    }
+            })
+    }
+
+    /// `v` (logical type `vt`) brought by value to the text type `to` (#2559):
+    /// a `char` widens to its one-codepoint `str`, a `str` narrows to the
+    /// `char` it holds (or to a codepoint no `char` equals when it is not one
+    /// codepoint), and a fixed tuple is rebuilt field by field in the layout
+    /// `to`. Any other pair is returned unchanged.
+    pub(super) fn rekey_text(&mut self, v: Value, vt: Ty, to: Ty) -> Value {
+        match (vt, to) {
+            (Ty::Char, Ty::Ptr) => self.char_as_str(v),
+            (Ty::Ptr, Ty::Char) => self.text_as_char(v),
+            (Ty::Struct(a), Ty::Struct(b)) if self.text_tuple_pair(a, b) => {
+                let fa = self.plain_tuple_fields(a).unwrap_or_default();
+                let fb = self.plain_tuple_fields(b).unwrap_or_default();
+                let dest = self.new_value(Ty::Struct(b));
+                self.emit(Inst::StructNew { dest, sid: b });
+                for (i, (fx, fy)) in fa.into_iter().zip(fb).enumerate() {
+                    let f = self.field_get(v, a, i as u32, fx);
+                    let g = self.rekey_text(f, fx, fy);
+                    self.emit(Inst::FieldSet {
+                        base: dest,
+                        sid: b,
+                        idx: i as u32,
+                        val: g,
+                    });
+                }
+                dest
+            }
+            _ => v,
+        }
+    }
+
+    /// A key or member read back from a collection of kind `from` (its
+    /// physical read type), re-keyed by value to probe a collection keyed by
+    /// `to` (#2559, see [`FnLower::text_rekeyable`]). A `char` is read as an
+    /// `i64` word and is narrowed to its `i32` codepoint before widening, and a
+    /// narrowed `char` probe is widened back to the `i64` key word, so neither
+    /// runtime call sees the other's width.
+    pub(super) fn rekey_elem(&mut self, v: Value, from: Elem, to: Elem) -> Value {
+        let (v, vt) = match from {
+            Elem::Char => (self.coerce(v, self.elem_ty(from), Ty::Char), Ty::Char),
+            _ => (v, self.elem_ty(from)),
+        };
+        let tt = match to {
+            Elem::Char => Ty::Char,
+            _ => self.elem_ty(to),
+        };
+        let k = self.rekey_text(v, vt, tt);
+        self.coerce_probe_key(k, tt, to)
     }
 
     fn list_cmp(
@@ -21346,8 +21481,11 @@ impl<'a> FnLower<'a> {
     /// equality (pigeonhole). Lowered entirely in-IR as a short-circuiting loop —
     /// no runtime entry point and no new ZIR `Inst` variant. `!=` negates.
     ///
-    /// The key kinds must match (the hashing/identity of a key is per key kind);
-    /// the two value kinds may differ in representation (e.g. `int64` vs
+    /// The key kinds must match (the hashing/identity of a key is per key kind),
+    /// except that `char` and `str` keys (and tuple keys differing only in
+    /// `char`/`str` fields) compare by value: the left key is re-keyed to the
+    /// right key kind for the right-hand probe (#2559). The two value kinds may
+    /// differ in representation (e.g. `int64` vs
     /// `float64`), since `binop(Eq, ..)` applies the numeric join, matching
     /// Python's `{"x": 1} == {"x": 1.0}`.
     #[allow(clippy::too_many_arguments)]
@@ -21363,7 +21501,10 @@ impl<'a> FnLower<'a> {
         let Ty::Dict(rkk, rvk) = rt else {
             return Err(err("a dict compares for equality only with another dict"));
         };
-        if lkk != rkk {
+        // A `char`-keyed dict against a `str`-keyed one (or tuple keys that
+        // differ only in `char`/`str` fields) compares by value (#2559): each
+        // left key is re-keyed to the right key kind before the probe.
+        if lkk != rkk && !self.text_rekeyable(lkk, rkk) {
             return Err(err(
                 "cannot compare dicts with different key types for equality",
             ));
@@ -21447,14 +21588,19 @@ impl<'a> FnLower<'a> {
         // pass none. The key comes from an existing dict, so a float key is never
         // NaN — `key_rt_call` keeps the (here-inert) NaN guard for uniformity.
         let kfns = self.key_fn_args(lkk)?;
+        let (rkey, rkfns) = if lkk == rkk {
+            (key, kfns.clone())
+        } else {
+            (self.rekey_elem(key, lkk, rkk), self.key_fn_args(rkk)?)
+        };
         let present_word = self.new_value(Ty::I64);
-        let mut cargs = vec![r, key];
-        cargs.extend_from_slice(&kfns);
+        let mut cargs = vec![r, rkey];
+        cargs.extend_from_slice(&rkfns);
         self.key_rt_call(
             Some(present_word),
-            format!("zap_dict_contains_{}", lkk.key_suffix()),
+            format!("zap_dict_contains_{}", rkk.key_suffix()),
             cargs,
-            lkk,
+            rkk,
         );
         let present = self.new_value(Ty::I1);
         let zc = self.iconst(Ty::I64, 0);
@@ -21484,13 +21630,16 @@ impl<'a> FnLower<'a> {
         });
         let rvty = self.elem_ty(rvk);
         let rval = self.new_value(rvty);
-        let mut rget = vec![r, key];
-        rget.extend_from_slice(&kfns);
+        let mut rget = vec![r, rkey];
+        rget.extend_from_slice(&rkfns);
         self.emit(Inst::Call {
             dest: Some(rval),
             func: format!("zap_dict_get_{}_{}", rkk.key_suffix(), rvk.val_suffix()),
             args: rget,
         });
+        // A `char` value is read back as its `i64` word: narrow it so a `char`
+        // against a `str` value compares by value (#2559), as list elements do.
+        let (lval, lvty, rval, rvty) = self.text_elem_pair(lval, lvk, lvty, rval, rvk, rvty);
         let (veq, _) = self.binop(AstBin::Eq, lval, lvty, rval, rvty)?;
         self.set_term(Term::BrIf {
             cond: veq,
@@ -21553,7 +21702,13 @@ impl<'a> FnLower<'a> {
         let Ty::Set(relem) = rt else {
             return Err(err("a set compares for equality only with another set"));
         };
-        if lelem != relem {
+        // A `set[char]` against a `set[str]` (or tuple members differing only
+        // in `char`/`str` fields) compares by value (#2559): each left member is
+        // re-keyed to the right member kind before the probe. The map is
+        // one-to-one on the members it can find, so the pigeonhole argument
+        // below still holds; a `str` that is not one codepoint narrows to a
+        // codepoint no `char` equals and is simply not found.
+        if lelem != relem && !self.text_rekeyable(lelem, relem) {
             return Err(err(
                 "cannot compare sets with different element types for equality",
             ));
@@ -21629,15 +21784,20 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", lelem.val_suffix()),
             args: vec![items, i],
         });
-        let kfns = self.key_fn_args(lelem)?;
+        let e = if lelem == relem {
+            e
+        } else {
+            self.rekey_elem(e, lelem, relem)
+        };
+        let kfns = self.key_fn_args(relem)?;
         let present_word = self.new_value(Ty::I64);
         let mut cargs = vec![r, e];
         cargs.extend_from_slice(&kfns);
         self.key_rt_call(
             Some(present_word),
-            format!("zap_set_contains_{}", lelem.key_suffix()),
+            format!("zap_set_contains_{}", relem.key_suffix()),
             cargs,
-            lelem,
+            relem,
         );
         let present = self.new_value(Ty::I1);
         let zc = self.iconst(Ty::I64, 0);
@@ -21831,7 +21991,13 @@ impl<'a> FnLower<'a> {
     /// `x` that `y` lacks. The empty set is a subset of everything, so the result
     /// starts True. Used by [`FnLower::set_order_cmp`] (#1334). Leaves the builder
     /// positioned at the join block, with the result loaded from a slot.
-    fn set_subset(&mut self, x: Value, xelem: Elem, y: Value) -> Result<Value, LowerError> {
+    fn set_subset(
+        &mut self,
+        x: Value,
+        xelem: Elem,
+        y: Value,
+        yelem: Elem,
+    ) -> Result<Value, LowerError> {
         let result = self.alloca(Ty::I1);
         let t = self.new_value(Ty::I1);
         self.emit(Inst::BConst { dest: t, val: true });
@@ -21883,15 +22049,21 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", xelem.val_suffix()),
             args: vec![items, i],
         });
-        let kfns = self.key_fn_args(xelem)?;
+        // A member of the other text kind is re-keyed by value (#2559).
+        let e = if xelem == yelem {
+            e
+        } else {
+            self.rekey_elem(e, xelem, yelem)
+        };
+        let kfns = self.key_fn_args(yelem)?;
         let present_word = self.new_value(Ty::I64);
         let mut cargs = vec![y, e];
         cargs.extend_from_slice(&kfns);
         self.key_rt_call(
             Some(present_word),
-            format!("zap_set_contains_{}", xelem.key_suffix()),
+            format!("zap_set_contains_{}", yelem.key_suffix()),
             cargs,
-            xelem,
+            yelem,
         );
         let present = self.new_value(Ty::I1);
         let zc = self.iconst(Ty::I64, 0);
@@ -21956,7 +22128,9 @@ impl<'a> FnLower<'a> {
         let Ty::Set(relem) = rt else {
             return Err(err("a set's `< <= > >=` compares only with another set"));
         };
-        if lelem != relem {
+        // `set[char]` against `set[str]` orders by value (#2559): the subset
+        // probe re-keys each member to the other side's kind.
+        if lelem != relem && !self.text_rekeyable(lelem, relem) {
             return Err(err(
                 "cannot order-compare sets with different element types",
             ));
@@ -21976,8 +22150,8 @@ impl<'a> FnLower<'a> {
         // Subset in the direction the operator needs; `<`/`<=` ask `l ⊆ r`,
         // `>`/`>=` ask `r ⊆ l`.
         let subset = match op {
-            AstBin::Le | AstBin::Lt => self.set_subset(l, lelem, r)?,
-            AstBin::Ge | AstBin::Gt => self.set_subset(r, relem, l)?,
+            AstBin::Le | AstBin::Lt => self.set_subset(l, lelem, r, relem)?,
+            AstBin::Ge | AstBin::Gt => self.set_subset(r, relem, l, lelem)?,
             _ => unreachable!("set_order_cmp only handles < <= > >="),
         };
         // Non-strict operators are the subset test alone; strict operators AND in
@@ -23745,13 +23919,16 @@ impl<'a> FnLower<'a> {
                 });
                 self.position(body_bb);
                 let i = self.load(idx, Ty::I64);
-                let e = self.new_value(elem.ty());
+                // The element's full type: a nested collection or tuple element
+                // read as a bare `ptr` compared as a `str` (#2559).
+                let ety = self.elem_ty(elem);
+                let e = self.new_value(ety);
                 self.emit(Inst::Call {
                     dest: Some(e),
                     func: format!("zap_list_get_{}", elem.val_suffix()),
                     args: vec![recv, i],
                 });
-                let (eq, _) = self.binop(AstBin::Eq, e, elem.ty(), x, xt)?;
+                let (eq, _) = self.binop(AstBin::Eq, e, ety, x, xt)?;
                 let bump_bb = self.new_block();
                 self.set_term(Term::BrIf {
                     cond: eq,
@@ -23831,13 +24008,16 @@ impl<'a> FnLower<'a> {
                 });
                 self.position(body_bb);
                 let i = self.load(idx, Ty::I64);
-                let e = self.new_value(elem.ty());
+                // The element's full type: a nested collection or tuple element
+                // read as a bare `ptr` compared as a `str` (#2559).
+                let ety = self.elem_ty(elem);
+                let e = self.new_value(ety);
                 self.emit(Inst::Call {
                     dest: Some(e),
                     func: format!("zap_list_get_{}", elem.val_suffix()),
                     args: vec![recv, i],
                 });
-                let (eq, _) = self.binop(AstBin::Eq, e, elem.ty(), x, xt)?;
+                let (eq, _) = self.binop(AstBin::Eq, e, ety, x, xt)?;
                 let del_bb = self.new_block();
                 self.set_term(Term::BrIf {
                     cond: eq,
@@ -23979,13 +24159,16 @@ impl<'a> FnLower<'a> {
                 });
                 self.position(body_bb);
                 let i = self.load(idx, Ty::I64);
-                let e = self.new_value(elem.ty());
+                // The element's full type: a nested collection or tuple element
+                // read as a bare `ptr` compared as a `str` (#2559).
+                let ety = self.elem_ty(elem);
+                let e = self.new_value(ety);
                 self.emit(Inst::Call {
                     dest: Some(e),
                     func: format!("zap_list_get_{}", elem.val_suffix()),
                     args: vec![recv, i],
                 });
-                let (eq, _) = self.binop(AstBin::Eq, e, elem.ty(), x, xt)?;
+                let (eq, _) = self.binop(AstBin::Eq, e, ety, x, xt)?;
                 self.set_term(Term::BrIf {
                     cond: eq,
                     then_bb: found_bb,

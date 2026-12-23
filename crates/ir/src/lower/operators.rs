@@ -91,6 +91,57 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// Two DIFFERENT types of one container or tuple kind (`set[char]` and
+    /// `set[str]`, two tuple layouts, ...): their `==` compares by value, never
+    /// by reinterpreting one as the other (#2559). Numbers, `str` and `bytes`
+    /// are not containers: their cross-type `==` already has its own arms.
+    fn same_container_kind(&self, a: &Ty, b: &Ty) -> bool {
+        a != b
+            && match (self.eq_kind(a), self.eq_kind(b)) {
+                (Some(x), Some(y)) => {
+                    x == y && !matches!(x, EqKind::Numeric | EqKind::Str | EqKind::Bytes)
+                }
+                _ => false,
+            }
+    }
+
+    /// `opt == v` where `v` (type `vt`) is a container of the payload's kind
+    /// but not the payload type (#2559): `False` when `opt` is `None`, else
+    /// the payload compared with `v` through the ordinary `==`.
+    fn optional_eq_value(
+        &mut self,
+        opt: &OptionalLayout,
+        o: Value,
+        v: Value,
+        vt: Ty,
+    ) -> Result<Value, LowerError> {
+        let none = gen_opt_is_none(self, opt, o);
+        let slot = self.alloca(Ty::I1);
+        let none_bb = self.new_block();
+        let some_bb = self.new_block();
+        let end_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: none,
+            then_bb: none_bb,
+            else_bb: some_bb,
+        });
+        self.position(none_bb);
+        let f = self.new_value(Ty::I1);
+        self.emit(Inst::BConst {
+            dest: f,
+            val: false,
+        });
+        self.store(slot, f);
+        self.set_term(Term::Br(end_bb));
+        self.position(some_bb);
+        let p = gen_opt_payload(self, opt, o);
+        let (pe, _) = self.binop(AstBin::Eq, p, opt.payload_ty, v, vt)?;
+        self.store(slot, pe);
+        self.set_term(Term::Br(end_bb));
+        self.position(end_bb);
+        Ok(self.load(slot, Ty::I1))
+    }
+
     /// `!bit` for `!=`, `bit` for `==`.
     fn negate_for_ne(&mut self, op: AstBin, bit: Value) -> (Value, Ty) {
         if matches!(op, AstBin::Ne) {
@@ -132,8 +183,26 @@ impl<'a> FnLower<'a> {
             })
     }
 
+    /// A tuple probe whose layout differs from a hashed collection's tuple key
+    /// only in `char`/`str` fields, rebuilt by value in the key's layout so it
+    /// hashes like the stored keys (#2559). Any other probe is returned as is.
+    fn rekey_text_probe(
+        &mut self,
+        v: Value,
+        vt: Ty,
+        want: Elem,
+    ) -> Result<(Value, Ty), LowerError> {
+        if let (Ty::Struct(_), Elem::Struct(to)) = (vt, want) {
+            let from = elem_kind(vt, &self.ctx.nested)?;
+            if from != want && self.text_rekeyable(from, want) {
+                return Ok((self.rekey_text(v, vt, Ty::Struct(to)), Ty::Struct(to)));
+            }
+        }
+        Ok((v, vt))
+    }
+
     /// `str(c)`: the one-codepoint string a `char` renders to.
-    fn char_as_str(&mut self, c: Value) -> Value {
+    pub(super) fn char_as_str(&mut self, c: Value) -> Value {
         let d = self.new_value(Ty::Ptr);
         self.emit(Inst::Call {
             dest: Some(d),
@@ -146,7 +215,7 @@ impl<'a> FnLower<'a> {
     /// The `char` a `str` holds when it is exactly one codepoint, else a value
     /// no `char` equals (#2541). A string literal folds at compile time; any
     /// other string narrows with the non-allocating `zap_str_as_char`.
-    fn text_as_char(&mut self, s: Value) -> Value {
+    pub(super) fn text_as_char(&mut self, s: Value) -> Value {
         if let Some(text) = self.strconst_text(s) {
             let mut it = text.chars();
             let cp = match (it.next(), it.next()) {
@@ -247,7 +316,7 @@ impl<'a> FnLower<'a> {
     /// Emit the constant result of a provably-unequal cross-type `==` / `!=`:
     /// `false` for `==`, `true` for `!=` (#2179). CPython never raises for such a
     /// pair, and the two operands' kinds guarantee inequality.
-    fn const_eq_result(&mut self, op: AstBin) -> (Value, Ty) {
+    pub(super) fn const_eq_result(&mut self, op: AstBin) -> (Value, Ty) {
         let d = self.new_value(Ty::I1);
         self.emit(Inst::BConst {
             dest: d,
@@ -316,9 +385,14 @@ impl<'a> FnLower<'a> {
                 if lo.sid == ro.sid {
                     // Same `Optional[T]`: the existing structural path (#1368).
                     Ok(Some(self.optional_binop(op, &lo, l, r, rt)?))
-                } else if is_text_pair(lo.payload_ty, ro.payload_ty) {
-                    // `Optional[char] == Optional[str]` (#2541): both `None`, or
-                    // both `Some` with payloads equal by value.
+                } else if is_text_pair(lo.payload_ty, ro.payload_ty)
+                    || self.same_container_kind(&lo.payload_ty, &ro.payload_ty)
+                {
+                    // `Optional[char] == Optional[str]` (#2541), and two
+                    // `Optional`s of the same container kind with different
+                    // element types (`Optional[set[char]] == Optional[set[str]]`,
+                    // #2559): both `None`, or both `Some` with payloads equal
+                    // by value.
                     let bit = self.optional_eq_pair(&lo, l, &ro, r)?;
                     Ok(Some(self.negate_for_ne(op, bit)))
                 } else {
@@ -337,6 +411,14 @@ impl<'a> FnLower<'a> {
                 if let Some((rv, rty)) = self.text_to_payload(lo.payload_ty, r, rt) {
                     return Ok(Some(self.optional_binop(op, &lo, l, rv, rty)?));
                 }
+                // A container of another element type (`Optional[tuple[char,
+                // int64]] == tuple[str, int64]`, #2559) is not the payload type,
+                // so it must not be coerced (reinterpreted) to it: compare the
+                // payload with it by value instead.
+                if self.same_container_kind(&lo.payload_ty, &rt) {
+                    let bit = self.optional_eq_value(&lo, l, r, rt)?;
+                    return Ok(Some(self.negate_for_ne(op, bit)));
+                }
                 match (self.eq_kind(&lo.payload_ty), self.eq_kind(&rt)) {
                     (Some(pk), Some(rk)) if pk == rk => {
                         Ok(Some(self.optional_binop(op, &lo, l, r, rt)?))
@@ -350,6 +432,10 @@ impl<'a> FnLower<'a> {
                 // (`==` / `!=` are symmetric).
                 if let Some((lv, lty)) = self.text_to_payload(ro.payload_ty, l, lt) {
                     return Ok(Some(self.optional_binop(op, &ro, r, lv, lty)?));
+                }
+                if self.same_container_kind(&ro.payload_ty, &lt) {
+                    let bit = self.optional_eq_value(&ro, r, l, lt)?;
+                    return Ok(Some(self.negate_for_ne(op, bit)));
                 }
                 match (self.eq_kind(&ro.payload_ty), self.eq_kind(&lt)) {
                     (Some(pk), Some(lk)) if pk == lk => {
@@ -1622,11 +1708,10 @@ impl<'a> FnLower<'a> {
                 };
                 (r, re, l, le)
             };
-            if le != re {
-                return Err(err(
-                    "cannot compare osets with different element types for equality",
-                ));
-            }
+            // Like a list, an `oset` of one element kind compares with an `oset`
+            // of another element by element through the ordinary `==` (so an
+            // `oset[char]` equals the `oset[str]` of the same one-codepoint
+            // strings, #2559, and provably different kinds are simply unequal).
             return self.ordered_seq_cmp(op, dl, le, dr, re, "zap_oset_len", "zap_oset_get");
         }
 
@@ -1941,6 +2026,7 @@ impl<'a> FnLower<'a> {
                         }
                     }
                 }
+                let (l, lt) = self.rekey_text_probe(l, lt, kk)?;
                 let l = self.coerce_probe_key(l, lt, kk);
                 let kfns = self.key_fn_args(kk)?;
                 let word = self.new_value(Ty::I64);
@@ -2013,13 +2099,17 @@ impl<'a> FnLower<'a> {
 
                 self.position(body_bb);
                 let i = self.load(idx, Ty::I64);
-                let e = self.new_value(elem.ty());
+                // Read the element back at its full type: a nested collection or
+                // tuple element read as a bare `ptr` (a `str`) made `[1] in [[1]]`
+                // a constant `False` (#2559).
+                let ety = self.elem_ty(elem);
+                let e = self.new_value(ety);
                 self.emit(Inst::Call {
                     dest: Some(e),
                     func: format!("zap_list_get_{}", elem.val_suffix()),
                     args: vec![r, i],
                 });
-                let (eq, _) = self.binop(AstBin::Eq, e, elem.ty(), l, lt)?;
+                let (eq, _) = self.binop(AstBin::Eq, e, ety, l, lt)?;
                 let found_bb = self.new_block();
                 self.set_term(Term::BrIf {
                     cond: eq,
@@ -2189,6 +2279,7 @@ impl<'a> FnLower<'a> {
                 return Err(err("'in' is only supported with a set on the right"));
             };
             let (l, lt) = self.lift_optional_member(l, lt, elem);
+            let (l, lt) = self.rekey_text_probe(l, lt, elem)?;
             if !self.key_member_ok(lt, elem, elem_kind(lt, &self.ctx.nested)?) {
                 return Err(err("'in' element has the wrong type for this set"));
             }

@@ -103,10 +103,54 @@ Options weighed:
   `list[str].append(ch)` keep their typed signatures (located errors, except
   the last, which fails unlocated in lowering: #2558).
 - Equality between a `set`/`dict`/`oset`/fixed tuple of `char` and one of `str`
-  is still rejected in lowering (loud, unlocated): #2559.
+  was still rejected in lowering (loud, unlocated): #2559, resolved by the
+  2026-12-23 amendment below.
 
 ## Python parity
 
 Matches CPython for every char/str form above. Diverges for char vs int
 (Python: `"/" == 47` is `False`, `"/" < 47` raises `TypeError`; Zap compares
 the codepoint) — recorded in `docs/PYTHON_DIFFERENCES.md`.
+
+## Amendment 2026-12-23: containers of `char` and of `str` (#2559)
+
+The rule extends to every container comparison, with no new design choice:
+a container of `char` compares with the same container of `str` exactly as
+Python compares the two containers of one-character strings.
+
+- `set[char]` against `set[str]`: `==`, `!=` and the subset/superset orders
+  `< <= > >=`. Each member of the walked set is re-keyed to the other side's
+  member kind (`zap_char_to_str`, or `zap_str_as_char`) before the hash probe;
+  a `char` hashes as an `i64` word and a `str` by its bytes, so a direct probe
+  could never match. The map is one-to-one on the members it can find (a `str`
+  that is not one codepoint narrows to -1, which no `char` equals), so the
+  equal-length-plus-membership argument still holds.
+- `dict` keys likewise (`dict[char, V] == dict[str, V]`, in either order and
+  with `char`/`str` values). A `char` value is read back as its `i64` word,
+  so it is narrowed before the value `==`, as list elements are; without that
+  `dict[K, char] == dict[K, str]` was a constant `False`.
+- `oset` compares element by element through `==`, like a `list` (#2541), so
+  osets of different element kinds no longer need to match.
+- Fixed tuples of different layouts compare field by field through `==` and
+  order field by field through `<`/`>`: `("a", 1) == (s[0], 1)` is `True`.
+  This is Python's sequence rule in general: different lengths are never
+  equal, and when the shared fields are equal the shorter tuple sorts first
+  (`(1, 2) < (1, 2, 3)`); `(1, 2) == (1.0, 2)` is `True`.
+- A tuple probe of another text layout (`("a", 1) in set[tuple[char, int64]]`,
+  or a `dict` key test) is rebuilt by value in the key's layout before the
+  probe.
+- `Optional` operands: two `Optional`s of one container kind with different
+  element types (`Optional[set[char]] == Optional[set[str]]`) are equal when
+  both are `None` or both payloads are equal; an `Optional` container against
+  a bare container of another element type compares the payload by value.
+  Both forms used to lower silently wrong (a "both None" test, and a
+  reinterpretation of one tuple layout as the other).
+- Nested containers follow, since every element, key and value pair goes
+  through the same `==`. List membership and `list.index`/`count`/`remove`
+  now read an element back at its full type: a nested collection or tuple
+  element used to be read as a `str`, so `[1] in [[1]]` was a constant `False`
+  (#2588).
+
+Out of scope, tracked separately: ordering operands sema never checks
+(`1 < "a"`, #2589), and `set`/`dict` equality across other key kinds
+(`set[int64] == set[float64]`, #2590).
