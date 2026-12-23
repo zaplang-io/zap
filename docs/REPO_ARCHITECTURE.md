@@ -33,6 +33,8 @@ build/test on any host. Only `zapc_codegen` needs LLVM.
  [ parse ]    zapc_syntax::parse           crates/syntax/src/parser.rs → ast.rs
     │         cfg conditional compilation  crates/syntax/src/cfg.rs
     │         generator (yield) analysis   crates/syntax/src/genanalysis.rs
+    │         built-in shadowing rename    crates/syntax/src/shadow.rs
+    │                                      (run by parser.rs `with_prelude`, #2458)
     ▼
  [ type-check ]  zapc_sema::check          crates/sema/src/lib.rs
     │            type model & operations   crates/sema_types/      (Ty, *Info)

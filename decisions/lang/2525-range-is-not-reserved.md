@@ -57,3 +57,12 @@ uses those spellings (`numpy.histogram(a, bins, range=(lo, hi))`, the S3
 - Removing a reserved word is strictly widening. The remaining type keywords
   (`channel`, `list`, `set`, `bytes`, ...) stay reserved because they are used
   in type position; accepting them in declaration slots is #2544.
+
+## Amendment (2026-12-23, #2458)
+
+The first Consequences item ("An unqualified call `range(...)` always reaches
+the built-in, also where a local or top-level function named `range` is in
+scope") is superseded by
+[2458-program-names-shadow-builtins](2458-program-names-shadow-builtins.md):
+a local or a program-level `range` (function, variable or type) now shadows
+the built-in, as in Python. The decision above is otherwise unchanged.

@@ -94,11 +94,14 @@ fn range_field_decorator_is_unchanged() {
 }
 
 #[test]
-fn local_named_range_does_not_hide_the_builtin_call() {
-    // Every built-in name follows this rule today (#2458): an unqualified call
-    // reaches the built-in even with a same-named local in scope.
-    assert_ok(
+fn local_named_range_hides_the_builtin_call() {
+    // A local shadows the built-in, as in Python (#2458,
+    // decisions/lang/2458-program-names-shadow-builtins.md): `range(range)`
+    // calls the `int64` local, which is not callable. This test pinned the
+    // opposite (the built-in won) before #2458.
+    assert_err(
         "def main():\n    int64 range = 3\n    int64 total = 0\n    for i in range(range):\n        total += i\n",
+        "ZAP4100",
     );
 }
 

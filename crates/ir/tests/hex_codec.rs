@@ -86,7 +86,9 @@ def main():
     );
     let main = module.funcs.iter().find(|f| f.name == "main").unwrap();
     assert!(expect_invokes(main, "zap_bytes_fromhex", 2).is_empty());
-    for symbol in ["Reader__fromhex", "bytearray__fromhex"] {
+    // The program's `struct bytearray` shadows the built-in (#2458), so its
+    // associated function is the renamed `__zr_bytearray__fromhex`.
+    for symbol in ["Reader__fromhex", "__zr_bytearray__fromhex"] {
         assert!(
             main.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(
                 i, Inst::Call { func, .. } | Inst::Invoke { func, .. } if func == symbol

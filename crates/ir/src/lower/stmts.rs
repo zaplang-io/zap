@@ -4780,7 +4780,11 @@ impl<'a> FnLower<'a> {
         let message = self.new_value(Ty::Ptr);
         self.emit(Inst::StrConst {
             dest: message,
-            bytes: format!("invalid value for enum {}", info.enum_name).into_bytes(),
+            bytes: format!(
+                "invalid value for enum {}",
+                zapc_syntax::shadow::display_name(&info.enum_name)
+            )
+            .into_bytes(),
         });
         self.throwing_call(None, "zap_panic", vec![message]);
         if !self.terminated() {

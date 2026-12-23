@@ -5349,7 +5349,7 @@ fn gen_field_check(
     let m = b.new_value(Ty::Ptr);
     b.emit(Inst::StrConst {
         dest: m,
-        bytes: msg.into_bytes(),
+        bytes: zapc_syntax::shadow::demangle_text(&msg).as_bytes().to_vec(),
     });
     let value_error = b.iconst(Ty::I64, 3); // ZAP_EXC_VALUE_ERROR (see zaprt.c)
     b.throwing_call(None, "zap_panic_typed", vec![value_error, m]);
@@ -8690,7 +8690,7 @@ impl<'a> FnLower<'a> {
         let m = self.new_value(Ty::Ptr);
         self.emit(Inst::StrConst {
             dest: m,
-            bytes: msg.into_bytes(),
+            bytes: zapc_syntax::shadow::demangle_text(&msg).as_bytes().to_vec(),
         });
         let null_ref_error = self.iconst(Ty::I64, 22); // ZAP_EXC_NULL_REFERENCE_ERROR
         self.throwing_call(None, "zap_panic_typed", vec![null_ref_error, m]);
@@ -12227,6 +12227,45 @@ impl<'a> FnLower<'a> {
         Ok(())
     }
 
+    /// A call `name(args)` whose `name` is an in-scope local (#2409, #2458):
+    /// an indirect call through a function value, a callable struct's
+    /// `__call__`, or a Python callable. `None` when `name` is not a local.
+    fn lower_local_callee_call(
+        &mut self,
+        fname: &str,
+        callee: &Expr,
+        args: &[ast::Arg],
+    ) -> Option<Result<(Value, Ty), LowerError>> {
+        let (slot, lty) = self.lookup(fname)?;
+        Some(match lty {
+            Ty::Func(idx) => {
+                let cv = self.load(slot, Ty::Func(idx));
+                self.lower_closure_call(cv, idx, args)
+            }
+            Ty::Struct(sid) => {
+                // A tuple is an anonymous struct with no `__call__` and no
+                // `ctx.names` entry: reject the call cleanly rather than indexing
+                // out of bounds (#2059). CPython raises `TypeError` here.
+                if self.ctx.tuples.borrow().is_tuple(sid) {
+                    return Some(Err(err("a tuple is not callable")));
+                }
+                let recv = self.load(slot, Ty::Struct(sid));
+                let mangled = format!("{}____call__", self.ctx.names[sid as usize]);
+                self.call_resolved_method(recv, "__call__", mangled, args)
+            }
+            // A Python callable held in a variable (`auto f = m.sqrt; f(2.0)`)
+            // (ticket #27, D-0012).
+            Ty::Py => match self.expr(callee) {
+                Ok((callable, _)) => self.lower_py_call(callable, args),
+                Err(e) => Err(e),
+            },
+            _ => Err(err(format!(
+                "'{}' is a local that is not callable",
+                zapc_syntax::shadow::display_name(fname)
+            ))),
+        })
+    }
+
     fn call(&mut self, callee: &Expr, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
         // Qualified tier-3 variant construction `Shape.Circle(2.0)` (D-0046):
         // the callee is `Enum.Variant`, intercepted before the plain-name and
@@ -12403,6 +12442,14 @@ impl<'a> FnLower<'a> {
             }
         }
         if let Expr::Name(fname, fspan) = callee {
+            // A local binding (parameter, variable, loop target, ...) shadows
+            // every built-in and `extern "c"` name of the same name, as in Python
+            // (#2458): `len(x)` with a local `len` calls that value. Decided
+            // before any built-in special case below, mirroring the sema call
+            // checker (which also reports a plainly non-callable local).
+            if let Some(r) = self.lower_local_callee_call(fname, callee, args) {
+                return r;
+            }
             // `extern "c":` foreign call (FFI-3 / #543): lower to a direct C
             // `call` wrapped in the FFI-0 GC-safe boundary bracket. Intercepted
             // before every built-in special case so an `extern` declaration is
@@ -14184,36 +14231,10 @@ impl<'a> FnLower<'a> {
             ) {
                 return self.lower_reflect_param_query(fname, args);
             }
-            // A local binding (parameter or `let`-bound variable) shadows any
-            // global function, enum, generator, or struct constructor of the same
-            // name (#2409): `f(args)` where `f` is an in-scope value is an indirect
-            // call through that value — a first-class function value (I#163) or a
-            // callable user struct (`f.__call__`, D-0047) — never a named-callee
-            // resolution. This precedence must be decided BEFORE the global
-            // interpretations below (enum conversion, generator/struct construction,
-            // `self.sigs`), mirroring the sema call checker; otherwise a user's
-            // global `def mk(...)` captures a call to an in-scope local `mk` and the
-            // defensive arity backstop reports a spurious `missing required
-            // argument`. The hand-written builtins above (`sum`/`len`/`print`/…) and
-            // `extern "c"` names still win, exactly as in sema (builtins are matched
-            // before the `_` user-name arm there). First surfaced inside the
-            // needle-injected prelude's `DefaultDict.__getitem__`, whose `mk()`
-            // invokes a local `fn() -> V`.
-            if let Some((slot, Ty::Func(idx))) = self.lookup(fname) {
-                let cv = self.load(slot, Ty::Func(idx));
-                return self.lower_closure_call(cv, idx, args);
-            }
-            if let Some((slot, Ty::Struct(sid))) = self.lookup(fname) {
-                // A tuple is an anonymous struct with no `__call__` and no
-                // `ctx.names` entry: reject the call cleanly rather than indexing
-                // out of bounds (#2059). CPython raises `TypeError` here.
-                if self.ctx.tuples.borrow().is_tuple(sid) {
-                    return Err(err("a tuple is not callable"));
-                }
-                let recv = self.load(slot, Ty::Struct(sid));
-                let mangled = format!("{}____call__", self.ctx.names[sid as usize]);
-                return self.call_resolved_method(recv, "__call__", mangled, args);
-            }
+            // A local binding was resolved before every built-in above
+            // (`lower_local_callee_call`, #2409/#2458), so a name reaching here is
+            // a global: enum conversion, generator/struct construction or a
+            // named function.
             // Tier-1 enum conversion `Color(x)` (D-0018/D-0020): the enum is its
             // backing `i64`, so this is just a coercion of the int argument.
             if let Some(info) = self.ctx.enums.get(fname) {
@@ -14381,12 +14402,9 @@ impl<'a> FnLower<'a> {
                 let mangled = format!("{}____call__", self.ctx.names[sid as usize]);
                 return self.call_resolved_method(recv, "__call__", mangled, args);
             }
-            // A Python callable held in a variable (`auto f = m.sqrt; f(2.0)`)
-            // or an imported module name used as a callable (ticket #27, D-0012).
-            if matches!(self.lookup(fname), Some((_, Ty::Py))) {
-                let (callable, _) = self.expr(callee)?;
-                return self.lower_py_call(callable, args);
-            }
+            // An imported Python module name used as a callable (ticket #27,
+            // D-0012). A Python callable held in a local was handled by
+            // `lower_local_callee_call`.
             if let Some(module) = self.ctx.py.get(fname).cloned() {
                 let callable = self.lower_py_import(&module);
                 return self.lower_py_call(callable, args);

@@ -4323,7 +4323,7 @@ impl Mono<'_> {
                 bytes,
                 fstring,
                 span,
-                ..
+                fstring_fields: recorded,
             } => {
                 let cty = self.prim(if *bytes { "bytes" } else { "str" });
                 // An f-string's replacement fields are re-parsed at lowering
@@ -4336,10 +4336,25 @@ impl Mono<'_> {
                     let base = span.start.saturating_add(2);
                     let (parts, errs) = zapc_syntax::fstring::split_fstring(value, base);
                     if errs.is_empty() {
+                        // Field expressions already recorded on the literal (the
+                        // built-in shadowing rename, #2458) replace the re-parsed
+                        // ones positionally.
+                        let parsed: Vec<&Expr> = parts
+                            .iter()
+                            .filter_map(|p| match p {
+                                zapc_syntax::fstring::FStringPart::Field { expr, .. } => Some(expr),
+                                zapc_syntax::fstring::FStringPart::Text(_) => None,
+                            })
+                            .collect();
+                        let sources: Vec<&Expr> = if recorded.len() == parsed.len() {
+                            recorded.iter().collect()
+                        } else {
+                            parsed
+                        };
                         let mut fields = Vec::new();
                         let mut ok = true;
-                        for part in &parts {
-                            if let zapc_syntax::fstring::FStringPart::Field { expr, .. } = part {
+                        for expr in sources {
+                            {
                                 match self.rewrite_expr(expr, env, None) {
                                     Ok((ne, _)) => fields.push(ne),
                                     Err(_) => {
