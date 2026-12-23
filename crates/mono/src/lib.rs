@@ -136,6 +136,39 @@ pub fn monomorphize_with_types(module: &Module, types: &TypeMap) -> Result<Modul
     Mono::new(module, types).run()
 }
 
+/// Specialize the requested generic-owner method bodies. Other methods on
+/// concrete owners contribute signatures so lowering can resolve overloads,
+/// protocol calls and interface slots before requesting their bodies.
+pub fn monomorphize_for_lowering(
+    module: &Module,
+    types: &TypeMap,
+    requested_bodies: &HashSet<String>,
+    deferred_methods: &mut HashMap<String, DeferredMethod>,
+) -> Result<Module, LowerError> {
+    let mut mono = Mono::new(module, types);
+    mono.method_bodies = Some((requested_bodies, deferred_methods));
+    mono.run()
+}
+
+/// Source information for a concrete method signature whose body is deferred.
+pub struct DeferredMethod {
+    pub span: Span,
+    pub is_generator: bool,
+}
+
+/// Bound a growing specialization before it can exhaust compiler resources.
+pub const SPECIALIZATION_LIMIT: usize = 64;
+
+/// ZIR name for an operator overload or ordinary method on a concrete owner.
+pub fn method_symbol(owner: &str, method: &str, prior_same_name: usize) -> String {
+    let base = format!("{owner}__{method}");
+    if prior_same_name > 0 && zapc_sema_types::is_overloadable_operator_dunder(method) {
+        format!("{base}$ov{prior_same_name}")
+    } else {
+        base
+    }
+}
+
 /// A concrete (fully type-param-free) type, the result of the pass's focused
 /// inferer. `Ty` wraps an ordinary concrete `ast::Type`; `NoneLit` is the bare
 /// `None` literal awaiting a sink; `Unknown` is anything the inferer cannot type
@@ -397,6 +430,10 @@ struct Mono<'a> {
     spec_methods: HashMap<String, Vec<Function>>,
     requested_methods: HashSet<String>,
     method_worklist: Vec<MethodInst>,
+    /// Requested body symbols and the deferred symbols discovered on this pass.
+    /// A deferred symbol's flag records whether its original body is a generator.
+    method_bodies: Option<(&'a HashSet<String>, &'a mut HashMap<String, DeferredMethod>)>,
+    instance_depths: HashMap<String, usize>,
     /// The module's items (snapshot) and span, so `run` can iterate without
     /// re-borrowing the source module while mutating `self`.
     src_items: Vec<Item>,
@@ -1408,6 +1445,8 @@ impl<'a> Mono<'a> {
             spec_methods: HashMap::new(),
             requested_methods: HashSet::new(),
             method_worklist: Vec::new(),
+            method_bodies: None,
+            instance_depths: HashMap::new(),
             src_items: module.items.clone(),
             span: module.span,
             cur_subst: HashMap::new(),
@@ -1602,12 +1641,47 @@ impl<'a> Mono<'a> {
         // method's owner-type instance exists before its methods are attached.
         loop {
             if let Some((name, args)) = self.worklist.pop() {
+                let span = self
+                    .gstructs
+                    .get(&name)
+                    .map(|s| s.span)
+                    .or_else(|| self.genums.get(&name).map(|e| e.span))
+                    .unwrap_or(self.span);
+                self.check_specialization_size(&name, &args, span)
+                    .map_err(|mut error| {
+                        let owner = self.instance_name(&name, &args);
+                        if let Some(request) = self.method_worklist.iter().rev().find(|request| {
+                            request.owner == name
+                                && self.instance_name(&name, &request.owner_args) == owner
+                        }) {
+                            error.message.push_str(&format!(
+                                " (required by method '{}.{}')",
+                                request.owner, request.method
+                            ));
+                            if let Some(method) = self.find_method(&name, &request.method) {
+                                error.span = Some(method.span);
+                            }
+                        }
+                        error
+                    })?;
                 self.emit_instance(&name, &args)?;
             } else if let Some((name, args)) = self.iface_worklist.pop() {
+                self.check_specialization_size(&name, &args, self.interfaces[&name].span)?;
                 self.emit_iface_instance(&name, &args);
             } else if let Some((name, args)) = self.func_worklist.pop() {
+                let span = self.gfuncs.get(&name).map_or(self.span, |f| f.span);
+                self.check_specialization_size(&name, &args, span)?;
                 self.emit_func_instance(&name, &args)?;
             } else if let Some(mi) = self.method_worklist.pop() {
+                let span = self
+                    .find_method(&mi.owner, &mi.method)
+                    .map_or(self.span, |m| m.span);
+                self.check_specialization_size(&mi.owner, &mi.owner_args, span)?;
+                self.check_specialization_size(
+                    &format!("{}.{}", mi.owner, mi.method),
+                    &mi.targs,
+                    span,
+                )?;
                 self.emit_method_instance(&mi)?;
             } else {
                 break;
@@ -1629,31 +1703,27 @@ impl<'a> Mono<'a> {
         for f in std::mem::take(&mut self.spec_funcs) {
             out.push(Item::Function(f));
         }
-        // Attach specialized generic methods (I#161) to their owner's concrete
-        // declaration, now that every owner instance (generic or not) is emitted.
+        // Install specialized bodies on their concrete owners. A method with
+        // its own type arguments has a new name. A direct call on a generic
+        // owner can instead have requested the body for an existing signature.
         let spec_methods = std::mem::take(&mut self.spec_methods);
         for (owner, methods) in spec_methods {
-            let mut attached = false;
-            for item in &mut out {
-                match item {
-                    Item::Struct(s) if s.name == owner => {
-                        s.methods.extend(methods.iter().cloned());
-                        attached = true;
-                        break;
-                    }
-                    Item::Enum(e) if e.name == owner => {
-                        e.methods.extend(methods.iter().cloned());
-                        attached = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if !attached {
+            let Some(owner_methods) = out.iter_mut().find_map(|item| match item {
+                Item::Struct(s) if s.name == owner => Some(&mut s.methods),
+                Item::Enum(e) if e.name == owner => Some(&mut e.methods),
+                _ => None,
+            }) else {
                 return Err(err(format!(
                     "internal error: no concrete declaration '{owner}' to attach \
                      its specialized generic methods to (I#161)"
                 )));
+            };
+            for method in methods {
+                if let Some(signature) = owner_methods.iter_mut().find(|m| m.name == method.name) {
+                    *signature = method;
+                } else {
+                    owner_methods.push(method);
+                }
             }
         }
         Ok(Module {
@@ -1766,9 +1836,59 @@ impl Mono<'_> {
     fn request(&mut self, generic: &str, args: &[Type]) -> String {
         let mangled = self.mangle_name(generic, args);
         if self.requested.insert(mangled.clone()) {
+            let depth = 1 + args
+                .iter()
+                .map(|arg| self.type_depth(arg))
+                .max()
+                .unwrap_or(0);
+            self.instance_depths.insert(mangled.clone(), depth);
             self.worklist.push((generic.to_string(), args.to_vec()));
         }
         mangled
+    }
+
+    fn type_depth(&self, ty: &Type) -> usize {
+        let deepest = |types: &[Type]| {
+            types
+                .iter()
+                .map(|ty| self.type_depth(ty))
+                .max()
+                .unwrap_or(0)
+        };
+        match ty {
+            Type::Named { name, args, .. } if args.is_empty() => {
+                self.instance_depths.get(name).copied().unwrap_or(0)
+            }
+            Type::Named { args, .. } => 1 + deepest(args),
+            Type::Tuple { elems, .. } => 1 + deepest(elems),
+            Type::Func { params, ret, .. } => {
+                1 + deepest(params).max(ret.as_ref().map_or(0, |ty| self.type_depth(ty)))
+            }
+        }
+    }
+
+    fn check_specialization_size(
+        &self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+    ) -> Result<(), LowerError> {
+        if args.is_empty() {
+            return Ok(());
+        }
+        let instance = self.mangle_name(name, args);
+        // A depth bound handles unary growth. The component bound also catches
+        // growing tuples and other types whose argument trees widen each step.
+        if args
+            .iter()
+            .any(|arg| self.type_depth(arg) >= SPECIALIZATION_LIMIT)
+            || instance.bytes().filter(|&byte| byte == b'$').count() > 1024
+        {
+            let mut error = err(format!("generic specialization limit exceeded for '{name}' while instantiating '{}'; check for polymorphic recursion", instance.chars().take(240).collect::<String>()));
+            error.span = Some(span);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// The concrete declaration name for a type `generic[args]`: the plain name
@@ -1816,10 +1936,9 @@ impl Mono<'_> {
         mangled
     }
 
-    /// Record a generic-method instantiation `owner[owner_args].method[targs]`
-    /// (I#161) and return the specialized *method* symbol (`method$arg…`) used at
-    /// the call site. The owner type instance is requested too, so the concrete
-    /// declaration the method attaches to is emitted. All args must be concrete.
+    /// Request a method body for a concrete owner. For a method with its own
+    /// type arguments (I#161), return its specialized name (`method$arg…`).
+    /// All supplied type arguments must be concrete.
     fn request_method(
         &mut self,
         owner: &str,
@@ -1833,7 +1952,7 @@ impl Mono<'_> {
             self.request(owner, owner_args);
         }
         let owner_mangled = self.instance_name(owner, owner_args);
-        let method_spec = self.mangle_name(method, targs);
+        let method_spec = self.instance_name(method, targs);
         let key = format!("{owner_mangled}::{method_spec}");
         if self.requested_methods.insert(key) {
             self.method_worklist.push(MethodInst {
@@ -2427,11 +2546,15 @@ impl Mono<'_> {
                 fields.push(self.rewrite_field(f)?);
             }
             let mut methods = Vec::with_capacity(s.methods.len());
+            let mut name_counts = HashMap::new();
             for m in &s.methods {
                 // Generic methods (their own type parameters) are specialized on
                 // demand per call site (I#161), not emitted eagerly here.
                 if m.generics.is_empty() {
-                    methods.push(self.rewrite_fn(m, Some(self_ty.clone()))?);
+                    let count = name_counts.entry(m.name.as_str()).or_insert(0);
+                    let symbol = method_symbol(&mangled, &m.name, *count);
+                    *count += 1;
+                    methods.push(self.rewrite_owner_method(m, &self_ty, symbol)?);
                 }
             }
             let spec = StructDef {
@@ -2464,7 +2587,8 @@ impl Mono<'_> {
             for m in &e.methods {
                 // Generic enum methods are specialized on demand (I#161).
                 if m.generics.is_empty() {
-                    methods.push(self.rewrite_fn(m, Some(self_ty.clone()))?);
+                    let symbol = method_symbol(&mangled, &m.name, 0);
+                    methods.push(self.rewrite_owner_method(m, &self_ty, symbol)?);
                 }
             }
             let spec = EnumDef {
@@ -2659,24 +2783,22 @@ impl Mono<'_> {
             && i.assoc_types.is_empty()
             && args
                 .iter()
-                .all(|a| !self.mentions_type_param(a, &i.generics))
+                .all(|a| !Self::mentions_name(a, &|name| i.generics.iter().any(|g| g.name == name)))
     }
 
-    /// Does `t` still name one of `generics` (an unsubstituted parameter)?
-    fn mentions_type_param(&self, t: &Type, generics: &[TypeParam]) -> bool {
+    /// Does any bare type name in `t` match the predicate?
+    fn mentions_name(t: &Type, matches: &impl Fn(&str) -> bool) -> bool {
         match t {
             Type::Named { name, args, .. } => {
-                (args.is_empty() && generics.iter().any(|g| &g.name == name))
-                    || args.iter().any(|a| self.mentions_type_param(a, generics))
+                (args.is_empty() && matches(name))
+                    || args.iter().any(|a| Self::mentions_name(a, matches))
             }
-            Type::Tuple { elems, .. } => {
-                elems.iter().any(|e| self.mentions_type_param(e, generics))
-            }
+            Type::Tuple { elems, .. } => elems.iter().any(|e| Self::mentions_name(e, matches)),
             Type::Func { params, ret, .. } => {
-                params.iter().any(|p| self.mentions_type_param(p, generics))
+                params.iter().any(|p| Self::mentions_name(p, matches))
                     || ret
                         .as_ref()
-                        .is_some_and(|r| self.mentions_type_param(r, generics))
+                        .is_some_and(|r| Self::mentions_name(r, matches))
             }
         }
     }
@@ -2769,6 +2891,37 @@ impl Mono<'_> {
         self_ty: Option<Type>,
         out_name: Option<String>,
     ) -> Result<Function, LowerError> {
+        self.rewrite_fn_parts(f, self_ty, out_name, true)
+    }
+
+    fn rewrite_owner_method(
+        &mut self,
+        method: &Function,
+        self_ty: &Type,
+        symbol: String,
+    ) -> Result<Function, LowerError> {
+        if let Some((requested, deferred)) = &mut self.method_bodies {
+            if !requested.contains(&symbol) {
+                deferred.insert(
+                    symbol,
+                    DeferredMethod {
+                        span: method.span,
+                        is_generator: zapc_syntax::genanalysis::is_generator(method),
+                    },
+                );
+                return self.rewrite_fn_parts(method, Some(self_ty.clone()), None, false);
+            }
+        }
+        self.rewrite_fn(method, Some(self_ty.clone()))
+    }
+
+    fn rewrite_fn_parts(
+        &mut self,
+        f: &Function,
+        self_ty: Option<Type>,
+        out_name: Option<String>,
+        include_body: bool,
+    ) -> Result<Function, LowerError> {
         let saved_ret = self.cur_ret.take();
         self.cur_ret = f.ret.as_ref().map(|t| self.apply_subst(t));
 
@@ -2803,13 +2956,22 @@ impl Mono<'_> {
                     np.ty = Some(self.rewrite_type(t));
                 }
             }
-            if let Some(d) = &p.default {
-                np.default = Some(self.rw(d, &mut env)?);
+            if include_body {
+                if let Some(d) = &p.default {
+                    np.default = Some(self.rw(d, &mut env)?);
+                }
             }
             params.push(np);
         }
         let ret = f.ret.as_ref().map(|t| self.rewrite_type(t));
-        let body = self.rewrite_block(&f.body, &mut env)?;
+        let body = if include_body {
+            self.rewrite_block(&f.body, &mut env)?
+        } else {
+            Block {
+                stmts: Vec::new(),
+                span: f.body.span,
+            }
+        };
         env.pop();
         env.pop();
 
@@ -3008,7 +3170,7 @@ impl<'a> Mono<'a> {
             &method.generics,
             &mi.targs,
         )?;
-        let method_spec = self.mangle_name(&mi.method, &mi.targs);
+        let method_spec = self.instance_name(&mi.method, &mi.targs);
         let mut subst = self.subst_map(&mi.owner, &mi.owner_args);
         for (p, a) in method.generics.iter().zip(mi.targs.iter()) {
             subst.insert(p.name.clone(), a.clone());
@@ -3039,6 +3201,11 @@ impl<'a> Mono<'a> {
         self.cur_proj = saved_proj;
         self.cur_self = saved_self;
         let owner_mangled = self.instance_name(&mi.owner, &mi.owner_args);
+        if mi.targs.is_empty() {
+            if let Some((_, deferred)) = &mut self.method_bodies {
+                deferred.remove(&method_symbol(&owner_mangled, &mi.method, 0));
+            }
+        }
         self.spec_methods
             .entry(owner_mangled)
             .or_default()
@@ -6359,6 +6526,54 @@ impl Mono<'_> {
             span: aspan,
         } = callee
         {
+            let type_head = match base.as_ref() {
+                Expr::Index { base, .. } => base.as_ref(),
+                expr => expr,
+            };
+            if let Expr::Name(owner, owner_span) = type_head {
+                if self.is_generic(owner) && env.lookup(owner).is_none() {
+                    if let Some(method) = self.find_method(owner, variant).filter(|method| {
+                        method.generics.is_empty()
+                            && !method.params.first().is_some_and(|p| p.name == "self")
+                    }) {
+                        let nparams = self.type_param_count(owner);
+                        let cargs = if let Expr::Index { index, .. } = base.as_ref() {
+                            self.type_args_from_index(index, nparams).ok_or_else(|| {
+                                let mut error =
+                                    err(format!("'{owner}' expects {nparams} type argument(s)"));
+                                error.span = Some(expr_span(index));
+                                error
+                            })?
+                        } else {
+                            let params: Vec<_> = method
+                                .params
+                                .iter()
+                                .filter_map(|p| Some((p.name.clone(), p.ty.clone()?)))
+                                .collect();
+                            self.instance_args(owner, &params, &argpairs, expected)?
+                        };
+                        let mangled = self.request(owner, &cargs);
+                        if self.method_bodies.as_ref().is_some_and(|(requested, _)| {
+                            !requested.contains(&method_symbol(&mangled, variant, 0))
+                        }) {
+                            self.request_method(owner, &cargs, variant, &[]);
+                        }
+                        let ret = self.method_ret(&self.named(owner, cargs), variant);
+                        return Ok((
+                            Expr::Call {
+                                callee: Box::new(Expr::Attr {
+                                    base: Box::new(Expr::Name(mangled, *owner_span)),
+                                    name: variant.clone(),
+                                    span: *aspan,
+                                }),
+                                args: nargs,
+                                span,
+                            },
+                            ret,
+                        ));
+                    }
+                }
+            }
             if let Expr::Name(g, _) = base.as_ref() {
                 if self.is_generic_enum_variant(g, variant) {
                     let v = self.genums[g.as_str()]
@@ -6668,6 +6883,39 @@ impl Mono<'_> {
                             span,
                         };
                         return Ok((node, ret_cty));
+                    }
+                }
+            }
+            // An ordinary direct call on a known concrete receiver can join
+            // the same worklist as a method with its own type parameters.
+            // Implicit dispatch and calls with opaque receivers are discovered
+            // from lowering's resolved targets instead.
+            if let CTy::Ty(Type::Named { name, args, .. }) = &bcty {
+                if let Some((requested, _)) = &self.method_bodies {
+                    if self.is_generic(name)
+                        && args.len() == self.type_param_count(name)
+                        && !zapc_sema_types::is_overloadable_operator_dunder(&method_name)
+                        && self.find_method(name, &method_name).is_some_and(|m| {
+                            m.generics.is_empty()
+                                && m.params.first().is_some_and(|p| p.name == "self")
+                        })
+                    {
+                        let args: Vec<_> = args.iter().map(|arg| self.apply_subst(arg)).collect();
+                        let params = &self.params[name];
+                        let unresolved = |name: &str| {
+                            self.cur_subst.contains_key(name)
+                                || params.iter().any(|p| p == name)
+                                || name.split_once('.').is_some_and(|(head, _)| {
+                                    self.cur_subst.contains_key(head)
+                                        || params.iter().any(|p| p == head)
+                                })
+                        };
+                        if !args.iter().any(|arg| Self::mentions_name(arg, &unresolved)) {
+                            let owner = self.instance_name(name, &args);
+                            if !requested.contains(&method_symbol(&owner, &method_name, 0)) {
+                                self.request_method(name, &args, &method_name, &[]);
+                            }
+                        }
                     }
                 }
             }

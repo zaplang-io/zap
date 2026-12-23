@@ -130,7 +130,7 @@ fn lower_list_fast(
         // `str` and `bytes` are both byte-comparable `ZapStr` words (#1074).
         Elem::Ptr | Elem::Bytes => ("ptr", None),
         Elem::Struct(sid) if lowerer.has_struct_order(sid) => {
-            ("fn", Some(lowerer.cmp_fn_addr(sid)))
+            ("fn", Some(lowerer.heap_cmp_addr(sid)?))
         }
         Elem::Struct(sid) => {
             // A NAMED value struct without `__cmp__`: point at the fix

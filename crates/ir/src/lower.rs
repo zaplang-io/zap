@@ -18,6 +18,7 @@ use zapc_syntax::fstring::{self, Align, FStringPart, FormatSpec};
 use zapc_syntax::span::Span;
 
 use crate::ir::*;
+use crate::mono::{method_symbol, DeferredMethod, SPECIALIZATION_LIMIT};
 
 /// The synthetic function that runs every module-level global initializer once
 /// before `main` (D-0112). Its body is the single-threaded init pre-pass, which
@@ -395,6 +396,9 @@ type CfnTargetSig = (Vec<Ty>, Ty);
 struct StructCtx {
     ids: HashMap<String, u32>,
     names: Vec<String>,
+    /// Signatures whose generic-owner bodies have yet to be requested.
+    deferred_methods: HashMap<String, DeferredMethod>,
+    required_methods: RefCell<HashMap<String, Span>>,
     prelude_ids: HashSet<u32>,
     fields: Vec<Vec<(String, Ty)>>,
     /// Struct ids that are `value struct`s (value types, D-0051). A value struct
@@ -560,7 +564,7 @@ struct StructCtx {
     /// distinct, so one map serves both), exactly like [`Self::spawn_thunks`].
     synth_keyfns: RefCell<HashMap<u32, (String, String)>>,
     /// Tuple layouts with a generated lexicographic comparator for heaps.
-    heap_tuple_cmps: RefCell<HashSet<u32>>,
+    generated_order_cmps: RefCell<HashSet<u32>>,
     /// Synthesized default value-rendering functions (#274, D-0124), keyed by the
     /// struct id: the symbol name of the `{sid}$repr(self) -> str` function that
     /// renders a user type with no hand-written `__str__`/`__repr__` and no
@@ -1033,6 +1037,23 @@ struct IfaceMethodLow {
 }
 
 impl StructCtx {
+    fn require_method(&self, symbol: &str) {
+        if let Some(method) = self.deferred_methods.get(symbol) {
+            self.required_methods
+                .borrow_mut()
+                .insert(symbol.to_owned(), method.span);
+        }
+    }
+
+    fn require_interface_methods(&self, owner: &str, iid: u32) {
+        if self.deferred_methods.is_empty() {
+            return;
+        }
+        for method in &self.interfaces[iid as usize].methods {
+            self.require_method(&method_symbol(owner, &method.name, 0));
+        }
+    }
+
     /// Owned `@scoped` fields of struct `sid`, in declaration order (#876,
     /// D-0159): `(field_idx, field_sid, field___exit___symbol)` for each field
     /// whose type is a `@scoped` struct. Empty for every struct that owns none
@@ -1254,25 +1275,6 @@ fn reflected_op_dunder(op: AstBin) -> Option<&'static str> {
     })
 }
 
-/// The ZIR symbol for a struct/enum method, applying the #2270 operator-overload
-/// suffixing. A struct may declare several same-named *operator* dunders (one
-/// per operand type); the first keeps the base `{ty}__{name}` symbol, and each
-/// later same-named operator dunder gets a distinct `{ty}__{name}$ov{k}` symbol
-/// (`k` = the count of earlier declarations of that name, 1, 2, …). A
-/// non-operator method, and a single operator-dunder declaration, always get the
-/// base name — so interface itables, direct method calls, reflection, and the
-/// `@derive`d dunders are untouched. `$` already separates compiler-internal
-/// symbol parts (`{Enum}$box__m`, `$gen:…`), and no code recovers the struct /
-/// method by splitting on `__`, so the suffix is collision-free.
-fn method_symbol(ty: &str, mname: &str, prior_same_name: usize) -> String {
-    let base = format!("{ty}__{mname}");
-    if prior_same_name > 0 && zapc_sema_types::is_overloadable_operator_dunder(mname) {
-        format!("{base}$ov{prior_same_name}")
-    } else {
-        base
-    }
-}
-
 /// The ordered list of ZIR symbols for an operator dunder's overload set on a
 /// struct whose base name is `{ty}__{dunder}` (#2270): the base symbol if
 /// present, then `$ov1`, `$ov2`, … as long as each is a registered signature.
@@ -1418,14 +1420,44 @@ pub fn lower_module_opts_with_types_located(
     // keep only the trait names, so a `@derive(Trait)` can be reported as
     // deferred-to-E3b (#1291) rather than "unknown derivable trait".
     let library_derivables = library_derivable_traits(&module);
-    // Monomorphize user generics to concrete declarations (I#154, D-0017/D-0064)
-    // before any id/type collection runs, so the rest of lowering and all of
-    // codegen only ever see concrete types.
-    let module = match crate::mono::monomorphize_with_types(&module, types) {
-        Ok(m) => m,
-        Err(e) => return (Module::default(), vec![e]),
-    };
-    let module = &module;
+    // Reuse lowering's actual dispatch choices to request generic-owner method
+    // bodies. Each round adds bodies, which can discover new specializations
+    // and further calls. Provisional layouts and diagnostics are discarded.
+    let mut requested = HashSet::new();
+    for round in 1..=SPECIALIZATION_LIMIT {
+        let mut deferred = HashMap::new();
+        let concrete =
+            match crate::mono::monomorphize_for_lowering(&module, types, &requested, &mut deferred)
+            {
+                Ok(m) => m,
+                Err(e) => return (Module::default(), vec![e]),
+            };
+        let (out, errors, required) =
+            lower_concrete_module(&concrete, race, types, loc, &library_derivables, deferred);
+        if required.is_empty() {
+            return (out, errors);
+        }
+        if round == SPECIALIZATION_LIMIT {
+            let (symbol, span) = required.into_iter().min_by(|a, b| a.0.cmp(&b.0)).unwrap();
+            let mut error = err(format!(
+                "generic specialization limit exceeded while requesting '{symbol}'; check for polymorphic recursion"
+            ));
+            error.span = Some(span);
+            return (Module::default(), vec![error]);
+        }
+        requested.extend(required.into_keys());
+    }
+    unreachable!("the last specialization round returns a result");
+}
+
+fn lower_concrete_module(
+    module: &ast::Module,
+    race: bool,
+    types: &crate::mono::TypeMap,
+    loc: Option<SourceLoc>,
+    library_derivables: &HashSet<String>,
+    deferred_methods: HashMap<String, DeferredMethod>,
+) -> (Module, Vec<LowerError>, HashMap<String, Span>) {
     let mut errors = Vec::new();
     // The program's `@exception` structs (#2070), whose names are exception
     // value types (an exception object) rather than plain payload structs.
@@ -2273,6 +2305,8 @@ pub fn lower_module_opts_with_types_located(
     }
 
     let mut ctx = StructCtx {
+        deferred_methods,
+        required_methods: RefCell::default(),
         ids,
         names,
         prelude_ids,
@@ -2315,7 +2349,7 @@ pub fn lower_module_opts_with_types_located(
         cfn_site_counter: RefCell::new(0),
         spawn_thunks: RefCell::new(HashMap::new()),
         synth_keyfns: RefCell::new(HashMap::new()),
-        heap_tuple_cmps: RefCell::new(HashSet::new()),
+        generated_order_cmps: RefCell::new(HashSet::new()),
         synth_reprfns: RefCell::new(HashMap::new()),
         synth_container_reprfns: RefCell::new(HashMap::new()),
         synth_vartuple_keyfns: RefCell::new(HashMap::new()),
@@ -2594,7 +2628,7 @@ pub fn lower_module_opts_with_types_located(
     // Decorators & annotations (ticket #16, D-0036). Register the signatures of
     // the methods `@derive(...)` will generate, so user calls (`u.eq(v)`) resolve
     // during body lowering, and collect the runtime-reflection metadata.
-    let deco = DecoratorPlan::collect(module, &ctx, &library_derivables, &mut errors);
+    let deco = DecoratorPlan::collect(module, &ctx, library_derivables, &mut errors);
     for (sid, traits) in &deco.derived {
         for t in traits {
             for (mname, psig, ret) in t.signatures(*sid) {
@@ -2708,6 +2742,15 @@ pub fn lower_module_opts_with_types_located(
         );
     }
     ctx.generators = gen_map;
+    // Reflection uses the declaration's original default marker. A provisional
+    // call must wait for specialization before it can evaluate the expression.
+    for symbol in ctx.deferred_methods.keys() {
+        if let Some(params) = call_params.get_mut(symbol) {
+            for param in params {
+                param.default = None;
+            }
+        }
+    }
     ctx.call_params = call_params;
     ctx.associated_fns = associated_fns;
     ctx.extern_c = extern_c;
@@ -2835,6 +2878,9 @@ pub fn lower_module_opts_with_types_located(
                     let prior = *name_counts.get(&m.name).unwrap_or(&0);
                     *name_counts.entry(m.name.clone()).or_insert(0) += 1;
                     let name = method_symbol(&s.name, &m.name, prior);
+                    if ctx.deferred_methods.contains_key(&name) {
+                        continue;
+                    }
                     // A generator method (I#429) is lowered to its state struct's
                     // `__iter__`/`__next__`, not to a function named
                     // `Struct__method` — exactly like a free generator (I#67). Its
@@ -2866,6 +2912,9 @@ pub fn lower_module_opts_with_types_located(
                 if let Some(sid) = ctx.enums.get(&e.name).and_then(|i| i.sid) {
                     for m in &e.methods {
                         let name = format!("{}__{}", e.name, m.name);
+                        if ctx.deferred_methods.contains_key(&name) {
+                            continue;
+                        }
                         // An enum method generator (I#449) is lowered to its state
                         // struct's `__iter__`/`__next__` — exactly like a struct
                         // method generator (I#429). Its captured `self` (the
@@ -2899,6 +2948,9 @@ pub fn lower_module_opts_with_types_located(
                     let box_sid = ctx.ids.get(&format!("{}$box", e.name)).copied();
                     for m in &e.methods {
                         let name = format!("{}__{}", e.name, m.name);
+                        if ctx.deferred_methods.contains_key(&name) {
+                            continue;
+                        }
                         match lower_fn(m, name, None, &sigs, &ctx, &[], &[], &[]) {
                             Ok(func) => out.funcs.push(func),
                             Err(e) => errors.push(e),
@@ -3052,17 +3104,21 @@ pub fn lower_module_opts_with_types_located(
     // concrete->interface coercion (#707, D-0124), so it can place each one in the
     // renderer slot of that type's itable for `Inst::IfaceRender` dispatch.
     out.iface_renderers = std::mem::take(&mut ctx.iface_renderers.borrow_mut());
+    for symbol in out.iface_renderers.values() {
+        ctx.require_method(symbol);
+    }
+    let required = ctx.required_methods.into_inner();
 
     // Escape analysis (#839, discussion #849): lower non-escaping leaf /
     // pointer-free / finalizer-free `StructNew` and f-string `StrBuild` nodes to
     // the stack. Conservative — it only ever turns a heap allocation into a stack
     // one, so a well-formed module stays well-formed and semantics are preserved;
     // run it only when lowering produced a complete module (no errors).
-    if errors.is_empty() {
+    if required.is_empty() && errors.is_empty() {
         crate::escape::run(&mut out);
     }
 
-    (out, errors)
+    (out, errors, required)
 }
 
 /// Replace every bare `Self` type name in `t` with `self_name`, the enclosing
@@ -8723,6 +8779,23 @@ impl<'a> FnLower<'a> {
     }
 
     fn emit(&mut self, inst: Inst) {
+        if !self.ctx.deferred_methods.is_empty() {
+            match &inst {
+                Inst::Call { func, .. }
+                | Inst::Invoke { func, .. }
+                | Inst::FuncAddr { func, .. }
+                | Inst::ClosureMake { func, .. }
+                | Inst::Spawn { func, .. } => self.ctx.require_method(func),
+                Inst::IfaceMake {
+                    concrete_sid, iid, ..
+                } => {
+                    if let Some(owner) = self.ctx.names.get(*concrete_sid as usize) {
+                        self.ctx.require_interface_methods(owner, *iid);
+                    }
+                }
+                _ => {}
+            }
+        }
         self.func.blocks[self.cur as usize].insts.push(inst);
     }
 
@@ -11469,7 +11542,7 @@ impl<'a> FnLower<'a> {
                 let l = self.expr_coerced(lhs, expected, zapc_diag::ErrorCode::ZAP4021)?;
                 self.binop(*op, l, expected, r, rt)
             }
-            Expr::Binary { op, lhs, rhs, .. } => {
+            Expr::Binary { op, lhs, rhs, span } => {
                 // A dict merge operand that is a display (`a | {}`, `{} | a`,
                 // `a | {"k": 1}`, #2494) is built against the other dict's key
                 // and value kinds, so an empty `{}` or an untyped literal
@@ -11605,7 +11678,10 @@ impl<'a> FnLower<'a> {
                         Ok((d, int_ty))
                     }
                     _ => {
-                        let (d, rty) = self.binop(*op, l, lt, r, rt)?;
+                        let (d, rty) = self.binop(*op, l, lt, r, rt).map_err(|mut error| {
+                            error.span.get_or_insert(*span);
+                            error
+                        })?;
                         // #1654 / I#1677: fixed-width integer arithmetic is
                         // width-stable. The arithmetic arms compute at a 64-bit
                         // width; wrap the result back to the declared width
@@ -12313,6 +12389,7 @@ impl<'a> FnLower<'a> {
                 // struct's mangled name, so its `Type__func` is the one registered.
                 let mangled = format!("{tyname}__{name}");
                 if self.ctx.associated_fns.contains(&mangled) && self.lookup(tyname).is_none() {
+                    self.ctx.require_method(&mangled);
                     let synthetic = Expr::Name(mangled, *sp);
                     return self.call(&synthetic, args);
                 }
@@ -14309,7 +14386,7 @@ impl<'a> FnLower<'a> {
             // function; the original body was compiled into the state struct's
             // `__next__`.
             if let Some(gi) = self.ctx.generators.get(fname).cloned() {
-                return self.construct_generator(&gi, args);
+                return self.construct_generator(&gi, None, args);
             }
             if let Some(&sid) = self.ctx.ids.get(fname) {
                 return self.construct(sid, args);
@@ -14810,13 +14887,24 @@ impl<'a> FnLower<'a> {
         mangled: String,
         args: &[ast::Arg],
     ) -> Result<(Value, Ty), LowerError> {
+        self.ctx.require_method(&mangled);
+        if self
+            .ctx
+            .deferred_methods
+            .get(&mangled)
+            .is_some_and(|method| method.is_generator)
+        {
+            // A generator has no usable return layout until its yields are
+            // specialized. Retry this caller after discovering the real layout.
+            return Err(err("generator method body awaiting specialization"));
+        }
         // A generator method call `obj.gen(args)` (I#429) constructs the
         // compiler-generated state struct rather than calling a function; its body
         // was compiled into the state struct's `__next__` (like a free generator,
         // I#67). Tier-1 enum method generators are rejected in sema, so this only
         // fires for structs / tier-3 enums.
         if let Some(gi) = self.ctx.generators.get(&mangled).cloned() {
-            return self.construct_generator_method(&gi, recv, args);
+            return self.construct_generator(&gi, Some(recv), args);
         }
         let (ptys, ret) = self
             .sigs
@@ -16503,112 +16591,29 @@ impl<'a> FnLower<'a> {
         Ok(())
     }
 
-    /// Construct a generator's state struct for a call `gen(args)` (I#67).
-    ///
-    /// Allocates the (zeroed → `$state == 0`) state struct and stores each
-    /// argument into its parameter field, so the first `__next__` starts the body
-    /// from the top with the captured arguments. Arguments may be positional or
-    /// keyword (matched to parameter names), mirroring an ordinary call.
+    /// Construct the state for a free or bound generator call. Capture the
+    /// receiver and assembled arguments before the first resume.
     fn construct_generator(
         &mut self,
         gi: &GeneratorInfo,
+        receiver: Option<Value>,
         args: &[ast::Arg],
     ) -> Result<(Value, Ty), LowerError> {
-        if args.len() != gi.n_params {
-            return Err(err(format!(
-                "generator '{}' expects {} argument(s), got {}",
-                gi.name,
-                gi.n_params,
-                args.len()
-            )));
-        }
+        let offset = usize::from(receiver.is_some());
+        let params = &self.ctx.call_params[&gi.name];
+        let plan = plan_call_args(&gi.name, params, args)?;
+        let values = self.lower_plan_argvals(&plan, params, args, false, |i| {
+            gi.vars.get(i + offset).map(|(_, ty)| *ty)
+        })?;
         let sid = gi.sid;
         let dest = self.new_value(Ty::Struct(sid));
         self.emit(Inst::StructNew { dest, sid });
-        for (i, a) in args.iter().enumerate() {
-            let p = match &a.name {
-                Some(kw) => gi.vars[..gi.n_params]
-                    .iter()
-                    .position(|(n, _)| n == kw)
-                    .ok_or_else(|| {
-                        err(format!("generator '{}' has no parameter '{kw}'", gi.name))
-                    })?,
-                None => i,
-            };
-            let pty = gi.vars[p].1;
-            let (v, vt) = self.expr(&a.value)?;
-            let v = self.coerce(v, vt, pty);
-            // Capturing a value-struct argument copies it (D-0051), like any
-            // by-value parameter pass.
-            let v = self.copy_for_pass(v, pty, &a.value);
+        for (i, val) in receiver.into_iter().chain(values).enumerate() {
             self.emit(Inst::FieldSet {
                 base: dest,
                 sid,
-                idx: gen_var_field(p),
-                val: v,
-            });
-        }
-        Ok((dest, Ty::Struct(sid)))
-    }
-
-    /// Construct a **generator method**'s state struct (I#429) for a call
-    /// `obj.gen(args)`. Identical to [`Self::construct_generator`] except the
-    /// receiver `recv` (already lowered) is captured into the leading `self`
-    /// field; the explicit `args` fill the remaining parameter fields. `self` is
-    /// thus just another captured value in the generator frame.
-    fn construct_generator_method(
-        &mut self,
-        gi: &GeneratorInfo,
-        recv: Value,
-        args: &[ast::Arg],
-    ) -> Result<(Value, Ty), LowerError> {
-        // Param 0 is `self`; the remaining `n_params - 1` are the user arguments.
-        let want = gi.n_params - 1;
-        if args.len() != want {
-            return Err(err(format!(
-                "generator method '{}' expects {} argument(s), got {}",
-                gi.name,
-                want,
-                args.len()
-            )));
-        }
-        let sid = gi.sid;
-        let dest = self.new_value(Ty::Struct(sid));
-        self.emit(Inst::StructNew { dest, sid });
-        // Capture `self` (the receiver) into field 0 of the parameter block. The
-        // receiver is captured as-is — passed by reference like any method `self`
-        // (D-0051), so iteration reads the live receiver.
-        self.emit(Inst::FieldSet {
-            base: dest,
-            sid,
-            idx: gen_var_field(0),
-            val: recv,
-        });
-        // Capture the explicit arguments into params `1..n_params` (positional or
-        // by keyword, matching the free-generator constructor).
-        for (i, a) in args.iter().enumerate() {
-            let p = match &a.name {
-                Some(kw) => gi.vars[1..gi.n_params]
-                    .iter()
-                    .position(|(n, _)| n == kw)
-                    .map(|j| j + 1)
-                    .ok_or_else(|| {
-                        err(format!(
-                            "generator method '{}' has no parameter '{kw}'",
-                            gi.name
-                        ))
-                    })?,
-                None => i + 1,
-            };
-            let pty = gi.vars[p].1;
-            let (v, vt) = self.expr(&a.value)?;
-            let v = self.coerce(v, vt, pty);
-            let v = self.copy_for_pass(v, pty, &a.value);
-            self.emit(Inst::FieldSet {
-                base: dest,
-                sid,
-                idx: gen_var_field(p),
-                val: v,
+                idx: gen_var_field(i),
+                val,
             });
         }
         Ok((dest, Ty::Struct(sid)))
@@ -24341,10 +24346,8 @@ impl<'a> FnLower<'a> {
     ///   growing list stays a GC root across the per-element calls) and sorts by
     ///   the projected word (`SortPlan::ByKeyWord`); the key's return type selects
     ///   `cmp_kind` (`0` signed int / `1` byte-wise str).
-    /// - No `key=`, an **ordered value struct** element (one with `@derive(Ord)`
-    ///   or a hand-written `__cmp__`, D-0047): order by that `__cmp__` comparator
-    ///   (`SortPlan::ByCmp`), matching the binary operators and CPython. This is
-    ///   the #2329 fix — the word compare never consulted `__cmp__`.
+    /// - No `key=`, an ordered aggregate uses a three-way comparator
+    ///   (`SortPlan::ByCmp`), from `__cmp__` or synthesized from `__lt__`.
     /// - No `key=`, an orderable scalar-word element (int/bool/char/enum/str/
     ///   bytes): order by the element's own word (`SortPlan::ByKeyWord` with
     ///   `keys == lst`).
@@ -24425,11 +24428,7 @@ impl<'a> FnLower<'a> {
                 }
             }
             None => {
-                // An ordered value struct (e.g. `@derive(Ord)` or a hand-written
-                // `__cmp__`, D-0047) sorts by its `__cmp__` comparator, matching
-                // `< <= > >=` and CPython (#2329). The comparator function pointer
-                // is threaded into `zap_list_sort_cmp` — exactly how a struct-keyed
-                // dict hands its `__hash__`/`__eq__` to the runtime.
+                // Pass the aggregate's comparator to the sort runtime (#2329).
                 if let Elem::Struct(sid) = elem {
                     if self.plain_tuple_fields(sid).is_some() || self.has_struct_order(sid) {
                         let cmpfn = self.heap_cmp_addr(sid)?;
@@ -24443,7 +24442,7 @@ impl<'a> FnLower<'a> {
                     if let Some(name) = self.ctx.names.get(sid as usize) {
                         return Err(err(format!(
                             "value struct '{name}' is not orderable: add @derive(Ord) \
-                             (or define __cmp__), or pass key= to sort by an orderable \
+                             (or define __cmp__ or __lt__), or pass key= to sort by an orderable \
                              projection (an int or str)"
                         )));
                     }
@@ -24632,6 +24631,12 @@ impl<'a> FnLower<'a> {
                 });
             }
             Elem::Struct(sid) => {
+                if self.struct_cmp_symbol(sid).is_none() {
+                    if let Some(symbol) = self.struct_lt_symbol(sid) {
+                        self.throwing_call(Some(d), &symbol, vec![a, b]);
+                        return Ok(d);
+                    }
+                }
                 if !self.has_struct_order(sid) {
                     let what = self
                         .ctx
@@ -25535,36 +25540,26 @@ impl<'a> FnLower<'a> {
         self.sigs.contains_key(&mangled)
     }
 
-    /// Whether this method can order two elements of the same struct type.
-    fn has_struct_order(&self, sid: u32) -> bool {
-        let Some(name) = self.ctx.names.get(sid as usize) else {
-            return false;
-        };
-        self.sigs
-            .get(&format!("{name}____cmp__"))
-            .is_some_and(|(params, ret)| {
-                params.as_slice() == [Ty::Struct(sid), Ty::Struct(sid)] && *ret == Ty::I64
+    fn struct_cmp_symbol(&self, sid: u32) -> Option<String> {
+        let name = self.ctx.names.get(sid as usize)?;
+        let symbol = format!("{name}____cmp__");
+        let (params, ret) = self.sigs.get(&symbol)?;
+        (params.as_slice() == [Ty::Struct(sid), Ty::Struct(sid)] && *ret == Ty::I64)
+            .then_some(symbol)
+    }
+
+    fn struct_lt_symbol(&self, sid: u32) -> Option<String> {
+        let name = self.ctx.names.get(sid as usize)?;
+        operator_overload_symbols(name, "__lt__", |symbol| self.sigs.contains_key(symbol))
+            .into_iter()
+            .find(|symbol| {
+                let (params, ret) = &self.sigs[symbol];
+                params.as_slice() == [Ty::Struct(sid), Ty::Struct(sid)] && *ret == Ty::I1
             })
     }
 
-    /// Take the address of struct `sid`'s `__cmp__` (D-0047) as a comparator
-    /// function pointer (`int64 __cmp__(void *a, void *b)` → -1/0/+1), to thread
-    /// into an ordered-collection runtime that orders the struct by it:
-    /// `zap_list_sort_cmp` (#2329), `zap_heap_new_cmp` / `zap_heap_from_list_cmp`
-    /// / `zap_heap_topk_cmp` (#2338), and `zap_bisect_*_fn` (#2339). The symbol is
-    /// `{name}____cmp__` — the type's mangled `__cmp__` method — handed to the
-    /// runtime exactly as a struct-keyed dict hands its `__hash__`/`__eq__`. A
-    /// `FuncAddr` result is GC-rooted as a code pointer by codegen's `inst_dest`.
-    /// The caller must have checked `has_struct_order(sid)`.
-    fn cmp_fn_addr(&mut self, sid: u32) -> Value {
-        let name = self.ctx.names[sid as usize].clone();
-        let sym = format!("{name}____cmp__");
-        let cmpfn = self.new_value(Ty::Ptr);
-        self.emit(Inst::FuncAddr {
-            dest: cmpfn,
-            func: sym,
-        });
-        cmpfn
+    fn has_struct_order(&self, sid: u32) -> bool {
+        self.struct_cmp_symbol(sid).is_some() || self.struct_lt_symbol(sid).is_some()
     }
 
     fn heap_component_name(&self, ty: Ty) -> String {
@@ -25593,19 +25588,24 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// The comparator callback for tuple or named heap elements.
+    /// Three-way comparator callback for ordered aggregate elements.
     fn heap_cmp_addr(&mut self, sid: u32) -> Result<Value, LowerError> {
-        if self.plain_tuple_fields(sid).is_none() {
-            if self.has_struct_order(sid) {
-                return Ok(self.cmp_fn_addr(sid));
-            }
+        if let Some(func) = self.struct_cmp_symbol(sid) {
+            let dest = self.new_value(Ty::Ptr);
+            self.emit(Inst::FuncAddr { dest, func });
+            return Ok(dest);
+        }
+        let sym = if self.plain_tuple_fields(sid).is_some() {
+            format!("$heap_tuple_cmp${sid}")
+        } else if self.struct_lt_symbol(sid).is_some() {
+            format!("$rich_order_cmp${sid}")
+        } else {
             let name = self.render_ty(&Ty::Struct(sid));
             return Err(err(format!(
-                "heap needs an ordered element: add @derive(Ord) to '{name}' or define __cmp__(self, {name} other) -> int64"
+                "heap needs an ordered element: add @derive(Ord) to '{name}' or define __cmp__ or __lt__"
             )));
-        }
-        let sym = format!("$heap_tuple_cmp${sid}");
-        if self.ctx.heap_tuple_cmps.borrow_mut().insert(sid) {
+        };
+        if self.ctx.generated_order_cmps.borrow_mut().insert(sid) {
             let ty = Ty::Struct(sid);
             let mut b = FnLower::new(
                 sym.clone(),
@@ -25658,11 +25658,12 @@ impl<'a> FnLower<'a> {
                     self.set_term(Term::Br(done));
                     self.position(done);
                     self.load(result, Ty::I64)
-                } else if self.has_struct_order(sid) {
+                } else if let Some(symbol) = self.struct_cmp_symbol(sid) {
                     let cmp = self.new_value(Ty::I64);
-                    let name = &self.ctx.names[sid as usize];
-                    self.throwing_call(Some(cmp), &format!("{name}____cmp__"), vec![a, b]);
+                    self.throwing_call(Some(cmp), &symbol, vec![a, b]);
                     cmp
+                } else if let Some(symbol) = self.struct_lt_symbol(sid) {
+                    self.three_way_from_less(&symbol, a, b)
                 } else {
                     return Err(err(format!(
                         "heap cannot order tuple component {}",
@@ -25727,6 +25728,34 @@ impl<'a> FnLower<'a> {
             }
         };
         Ok(cmp)
+    }
+
+    /// Adapt a strict order to a three-way callback. The reversed comparison
+    /// runs only when the forward comparison is false.
+    fn three_way_from_less(&mut self, symbol: &str, a: Value, b: Value) -> Value {
+        let lt = self.new_value(Ty::I1);
+        self.throwing_call(Some(lt), symbol, vec![a, b]);
+        let slot = self.alloca(Ty::I64);
+        let less = self.new_block();
+        let reverse = self.new_block();
+        let done = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: lt,
+            then_bb: less,
+            else_bb: reverse,
+        });
+        self.position(less);
+        let neg = self.iconst(Ty::I64, -1);
+        self.store(slot, neg);
+        self.set_term(Term::Br(done));
+        self.position(reverse);
+        let gt = self.new_value(Ty::I1);
+        self.throwing_call(Some(gt), symbol, vec![b, a]);
+        let order = self.coerce(gt, Ty::I1, Ty::I64);
+        self.store(slot, order);
+        self.set_term(Term::Br(done));
+        self.position(done);
+        self.load(slot, Ty::I64)
     }
 
     /// Whether struct `sid`'s forward operator dunder accepts an operand of type

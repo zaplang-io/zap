@@ -471,8 +471,20 @@ Experimental contract in §15. A `complex` **value** element (a `list`, `dict`
 value, or `channel` element) is supported (#928) — stored as a heap `complex`,
 rendered `(re±imj)`, read back as `complex`; `complex` as a hashed dict/set *key*
 and `bigint` collection elements remain unsupported.
-User-defined generics (monomorphized) are staged in later; the syntax is
-reserved now:
+User-defined generic functions, structs, and enums are monomorphized. A
+generic struct or enum instance specializes a method body when compiled code
+references it through a call, an implicit protocol operation, or an interface
+table. Source-level checking applies to every declaration. Diagnostics from
+specialization or lowering are reported when that body is specialized, including
+diagnostics unrelated to the type arguments. Growing polymorphic recursion can
+exceed the compiler's specialization limits and produces a located error.
+A generator method on a concrete instance returns an iterator over its yielded
+values and fills omitted arguments before constructing the iterator state.
+Generator defaults follow the same scoping rule as other defaults (#2596).
+
+An associated function on a generic struct or enum can use explicit owner
+arguments, as in `Box[int64].make(3)`. A bare call such as `Box.make(3)` can
+infer the owner arguments from the call arguments or the declared destination.
 
 ```python
 def map[T, U](xs: list[T], f: fn(T) -> U) -> list[U]:

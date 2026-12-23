@@ -170,7 +170,8 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   IDs and resolution, checked duration constructors, and the C-locale
   `StructTime` calendar surface ([#1881](decisions/stdlib/1881-time-parity.md)).
 - **Generics track** — user-defined generics via monomorphization, building on
-  the already-generic built-in containers. `D-0017`.
+  the already-generic built-in containers. Generic struct and enum method bodies
+  are specialized on demand. [`D-0017`, #2471](decisions/lang/2471-lazy-generic-owner-methods.md).
 - **Capability/bounds track** — unify collection-element typing onto the existing
   structural-interface bounds: adjectival capabilities `Equatable`/`Hashable`/
   `Comparable` (with `Hashable`/`Comparable` refining `Equatable`), conditional

@@ -264,13 +264,18 @@ struct_def    ::= decorators [ "value" ] "struct" IDENT [ generics ] ":" NEWLINE
                      a reference type (D-0023). "value" is a contextual modifier.
                      Prelude generic structs use this same grammar: `Atomic[T]`
                      (the `sync` atomic cell, I#176/D-0066) is `struct Atomic[T]`
-                     whose methods lower to inline LLVM atomics — no new syntax. *)
+                     whose methods lower to inline LLVM atomics — no new syntax.
+                     Generic struct and enum method bodies specialize on demand
+                     (#2471, #2581). Generator methods use the usual function
+                     and yield productions (#2582). *)
                   (* A body `function` whose first parameter is `self` is an
                      INSTANCE method, called on a value (`v.m(...)`). A `function`
                      whose first parameter is NOT `self` (or that has none) is an
                      ASSOCIATED function (I#1260): no receiver, called only as
                      `Type.func(...)` — including through an import,
-                     `pkg.Type.func(...)` — never on an instance. The canonical use
+                     `pkg.Type.func(...)` — never on an instance. A generic
+                     owner can use its type-argument subscript, as in
+                     `Type[int64].func(...)` (#2586). The canonical use
                      is named / alternate constructors returning the declaring type.
                      No new syntax and no `@staticmethod`/`@classmethod`: the
                      explicit `self` distinguishes the two, and the type name is

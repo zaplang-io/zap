@@ -173,9 +173,13 @@ impl<'a> FnLower<'a> {
                         .values()
                         .find(|e| !e.is_sum && e.enum_id == eid)
                         .map(|e| e.enum_name.clone());
-                    if let Some(box_sid) =
-                        ename.and_then(|n| self.ctx.ids.get(&format!("{n}$box")).copied())
-                    {
+                    if let Some((name, box_sid)) = ename.and_then(|name| {
+                        let &box_sid = self.ctx.ids.get(&format!("{name}$box"))?;
+                        Some((name, box_sid))
+                    }) {
+                        // The table holds box thunks, which call the enum's
+                        // own methods on the unboxed tag.
+                        self.ctx.require_interface_methods(&name, iid);
                         let boxv = self.new_value(Ty::Struct(box_sid));
                         self.emit(Inst::StructNew {
                             dest: boxv,
