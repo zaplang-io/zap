@@ -81,9 +81,14 @@ Python's `print(file=None)`.
 - An indexed store, variadic element or `**kwargs` value of interface type
   now allocates a heap copy of the pair, which a literal or `append` already
   did.
+- An indexed store of a concrete conformer into an interface-typed slot
+  (`xs[i] = Measure(1)`, `d["k"] = Fixed(2)`, `xs[i] = Color.Green`) now widens
+  to the interface, using the same conformance rule as a list literal or
+  `append` (#829). Before, lowering rejected it with ZAP6001 (#2573). Sema
+  still rejects a value that does not conform.
 - Unchanged, and tracked separately: interface-to-interface widening is still
-  unsupported, and an indexed store of a concrete conformer into an
-  interface-typed collection (`d["k"] = Measure(1)`) is still a lowering error (#2573). Printing a `None` *reference struct* still reads its fields through null (#2572).
+  unsupported, and printing a `None` *reference struct* still reads its fields
+  through null (#2572).
 
 Related: D-0014, D-0016, #1489 / #1493 / #1541 (NullReferenceError sites),
 #2552 / #2563 / #2566 (interface pair ownership and null-guarded copies).

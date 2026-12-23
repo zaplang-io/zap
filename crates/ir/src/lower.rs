@@ -22669,7 +22669,13 @@ impl<'a> FnLower<'a> {
         // `i64`/`bool`/`char` elements are one physical cell, distinct only for
         // rendering (#727 regression); a value of any of them stores into a
         // destination of any of them. All other kinds keep exact identity.
-        if kind != expected && !(is_int_word_elem(kind) && is_int_word_elem(expected)) {
+        // A concrete conformer stored into an interface-typed slot widens to
+        // the interface (`coerce` builds the pair, the store boxes it), as a
+        // list literal or `append` does (#829, #2573).
+        if kind != expected
+            && !(is_int_word_elem(kind) && is_int_word_elem(expected))
+            && !self.conforms_to_iface_elem(actual, expected, kind)
+        {
             return Err(err(format!(
                 "indexed assignment expects `{}`, found `{}`",
                 self.render_ty(&self.elem_ty(expected)),

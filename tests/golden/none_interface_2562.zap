@@ -7,7 +7,9 @@
 # prints `None`, and `print(..., file=None)` writes to stdout. Interface values
 # stored by an indexed store, a variadic `*args` list or a `**kwargs` dict own
 # a heap copy of their pair, so they survive the storing frame (`clobber`
-# reuses its stack before they are read).
+# reuses its stack before they are read). A concrete conformer stored by index
+# (`xs[i] = Measure(..)`, `d[k] = Measure(..)`) widens to the interface like a
+# literal or `append` does (#2573).
 interface Reading:
     def read(self) -> int64
 
@@ -16,6 +18,19 @@ struct Measure:
 
     def read(self) -> int64:
         return self.number
+
+value struct Fixed:
+    int64 number
+
+    def read(self) -> int64:
+        return self.number
+
+enum Color:
+    Red
+    Green
+
+    def read(self) -> int64:
+        return 7
 
 struct Holder:
     Reading item
@@ -61,6 +76,12 @@ def set_at(list[Reading] xs, int64 n):
 def put(dict[str, Reading] d, int64 n):
     Reading item = Measure(n)
     d["k"] = item
+
+def set_direct(list[Reading] xs, int64 n):
+    xs[0] = Measure(n)
+
+def put_direct(dict[str, Reading] d, int64 n):
+    d["k"] = Fixed(n)
 
 def gather(Reading... rs) -> list[Reading]:
     return rs
@@ -142,8 +163,7 @@ def main():
     xs[2] = None
     print(xs[2] is None)
     dict[str, Reading] d = {"a": None}
-    Reading eleven = Measure(11)
-    d["b"] = eleven
+    d["b"] = Measure(11)
     print(d["a"] is None)
     print(d["b"].read())
 
@@ -166,11 +186,25 @@ def main():
     put(bag, 14)
     auto kept = keep(15)
     auto kept_kw = keep_kw(16)
+    list[Reading] direct = [None]
+    set_direct(direct, 17)
+    dict[str, Reading] direct_bag = {}
+    put_direct(direct_bag, 18)
     print(clobber(8))
     print(slots[0].read())
     print(bag["k"].read())
     print(kept[0].read())
     print(kept_kw["a"].read())
+    print(direct[0].read())
+    print(direct_bag["k"].read())
+
+    # Every conformer shape stored by index widens to the interface.
+    list[Reading] mixed = [None, None, None]
+    mixed[0] = Measure(19)
+    mixed[1] = Fixed(20)
+    mixed[2] = Color.Green
+    print(mixed[0].read() + mixed[1].read() + mixed[2].read())
+    print(mixed)
 
     # `Optional[Reading]` keeps its own None path.
     Optional[Reading] o = None
