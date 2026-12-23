@@ -18,12 +18,14 @@ operations matter when compiled code uses the method. For example, creating a
 method that compares the dictionaries does. This applies to structs (#2471)
 and enums (#2581).
 
-Monomorphization exposes concrete signatures for dispatch. Lowering requests
-bodies for selected calls and overloads, function addresses, and concrete
-interface table slots. Subsequent specialization rounds include transitive
-dependencies of each requested body. Provisional lowering passes can request
-more bodies before their diagnostics or ZIR are returned. Ordinary source-level
-checking still applies to every method declaration.
+Monomorphization exposes concrete signatures for dispatch and specializes
+direct calls on known generic instances using its function and method worklists.
+Lowering can request more bodies for selected calls and overloads, function
+addresses, and concrete interface table slots. Subsequent specialization
+rounds include transitive dependencies of each requested body. Provisional
+lowering passes can request more bodies before their diagnostics or ZIR are
+returned. Ordinary source-level checking still applies to every method
+declaration.
 
 Generator methods on generic owners retain the synthetic iterator type in the
 checker’s generic method surface (#2582). A call requests the generator body

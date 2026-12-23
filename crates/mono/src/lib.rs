@@ -1657,31 +1657,27 @@ impl<'a> Mono<'a> {
         for f in std::mem::take(&mut self.spec_funcs) {
             out.push(Item::Function(f));
         }
-        // Attach specialized generic methods (I#161) to their owner's concrete
-        // declaration, now that every owner instance (generic or not) is emitted.
+        // Install specialized bodies on their concrete owners. A method with
+        // its own type arguments has a new name. A direct call on a generic
+        // owner can instead have requested the body for an existing signature.
         let spec_methods = std::mem::take(&mut self.spec_methods);
         for (owner, methods) in spec_methods {
-            let mut attached = false;
-            for item in &mut out {
-                match item {
-                    Item::Struct(s) if s.name == owner => {
-                        s.methods.extend(methods.iter().cloned());
-                        attached = true;
-                        break;
-                    }
-                    Item::Enum(e) if e.name == owner => {
-                        e.methods.extend(methods.iter().cloned());
-                        attached = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if !attached {
+            let Some(owner_methods) = out.iter_mut().find_map(|item| match item {
+                Item::Struct(s) if s.name == owner => Some(&mut s.methods),
+                Item::Enum(e) if e.name == owner => Some(&mut e.methods),
+                _ => None,
+            }) else {
                 return Err(err(format!(
                     "internal error: no concrete declaration '{owner}' to attach \
                      its specialized generic methods to (I#161)"
                 )));
+            };
+            for method in methods {
+                if let Some(signature) = owner_methods.iter_mut().find(|m| m.name == method.name) {
+                    *signature = method;
+                } else {
+                    owner_methods.push(method);
+                }
             }
         }
         Ok(Module {
@@ -1844,10 +1840,9 @@ impl Mono<'_> {
         mangled
     }
 
-    /// Record a generic-method instantiation `owner[owner_args].method[targs]`
-    /// (I#161) and return the specialized *method* symbol (`method$arg…`) used at
-    /// the call site. The owner type instance is requested too, so the concrete
-    /// declaration the method attaches to is emitted. All args must be concrete.
+    /// Request a method body for a concrete owner. For a method with its own
+    /// type arguments (I#161), return its specialized name (`method$arg…`).
+    /// All supplied type arguments must be concrete.
     fn request_method(
         &mut self,
         owner: &str,
@@ -1861,7 +1856,7 @@ impl Mono<'_> {
             self.request(owner, owner_args);
         }
         let owner_mangled = self.instance_name(owner, owner_args);
-        let method_spec = self.mangle_name(method, targs);
+        let method_spec = self.instance_name(method, targs);
         let key = format!("{owner_mangled}::{method_spec}");
         if self.requested_methods.insert(key) {
             self.method_worklist.push(MethodInst {
@@ -3077,7 +3072,7 @@ impl<'a> Mono<'a> {
             &method.generics,
             &mi.targs,
         )?;
-        let method_spec = self.mangle_name(&mi.method, &mi.targs);
+        let method_spec = self.instance_name(&mi.method, &mi.targs);
         let mut subst = self.subst_map(&mi.owner, &mi.owner_args);
         for (p, a) in method.generics.iter().zip(mi.targs.iter()) {
             subst.insert(p.name.clone(), a.clone());
@@ -3108,6 +3103,11 @@ impl<'a> Mono<'a> {
         self.cur_proj = saved_proj;
         self.cur_self = saved_self;
         let owner_mangled = self.instance_name(&mi.owner, &mi.owner_args);
+        if mi.targs.is_empty() {
+            if let Some((_, deferred)) = &mut self.method_bodies {
+                deferred.remove(&method_symbol(&owner_mangled, &mi.method, 0));
+            }
+        }
         self.spec_methods
             .entry(owner_mangled)
             .or_default()
@@ -6737,6 +6737,27 @@ impl Mono<'_> {
                             span,
                         };
                         return Ok((node, ret_cty));
+                    }
+                }
+            }
+            // An ordinary direct call on a known concrete receiver can join
+            // the same worklist as a method with its own type parameters.
+            // Implicit dispatch and calls with opaque receivers are discovered
+            // from lowering's resolved targets instead.
+            if let CTy::Ty(Type::Named { name, args, .. }) = &bcty {
+                if let Some((requested, _)) = &self.method_bodies {
+                    if self.is_generic(name)
+                        && args.len() == self.type_param_count(name)
+                        && !zapc_sema_types::is_overloadable_operator_dunder(&method_name)
+                        && self.find_method(name, &method_name).is_some_and(|m| {
+                            m.generics.is_empty()
+                                && m.params.first().is_some_and(|p| p.name == "self")
+                        })
+                    {
+                        let owner = self.instance_name(name, args);
+                        if !requested.contains(&method_symbol(&owner, &method_name, 0)) {
+                            self.request_method(name, args, &method_name, &[]);
+                        }
                     }
                 }
             }

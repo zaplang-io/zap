@@ -96,6 +96,17 @@ fn body_demand_is_per_concrete_owner() {
          Holder[int64] i = Holder(store={{\"a\": 1}})\n    print(i.same(i), i.same(i))\n"
     );
     let module = lower_ok(&src);
+    let (ast, _, _) = parse_str(&src);
+    let mut deferred = std::collections::HashMap::new();
+    zapc_mono::monomorphize_for_lowering(
+        &ast,
+        &Default::default(),
+        &Default::default(),
+        &mut deferred,
+    )
+    .expect("direct calls resolve during monomorphization");
+    assert!(deferred.contains_key("Holder$P__same"));
+    assert!(!deferred.contains_key("Holder$int64__same"));
     assert!(!has_function(&module, "Holder$P__same"));
     assert_eq!(
         module
