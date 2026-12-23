@@ -5083,6 +5083,7 @@ impl Checker {
         if !self.coercible(vt, dt) {
             return;
         }
+        self.check_bare_generic_ctor(value, dt);
         if let Some((from_el, to_el)) = self.collection_reinterpret(value, vt, dt) {
             self.error(
                 ErrorCode::ZAP4001,
@@ -6830,6 +6831,90 @@ impl Checker {
                 self.check_no_collection_reinterpret(&a.value, at, &want);
             }
         }
+    }
+
+    /// A bare generic constructor `Box(v=...)` (no explicit type arguments) used
+    /// where the declared type `dt` is a concrete instance `Box[int64]` (#2472):
+    /// its field arguments are checked against the instance's substituted field
+    /// types, exactly as for an explicit `Box[int64](v=...)`. The constructor's
+    /// own type stays argument-less (a wildcard, #2476): lowering takes its
+    /// arguments from the declared type, so checking against that type accepts
+    /// exactly what lowering accepts, and only reports earlier and in sema.
+    ///
+    /// The check looks through an `Optional` target, the elements of a list /
+    /// set / dict / tuple display (each against its declared element type) and
+    /// both branches of a conditional expression. A nested bare constructor is
+    /// reached through [`Self::check_instance_ctor_args`], which re-enters here
+    /// for each field argument. Called only once the value as a whole is
+    /// coercible to `dt`, so a whole-value mismatch is reported once, by the
+    /// caller.
+    fn check_bare_generic_ctor(&mut self, value: &Expr, dt: &Ty) {
+        let dt = match dt {
+            Ty::Optional(inner) => inner.as_ref(),
+            _ => dt,
+        };
+        match (value, dt) {
+            (Expr::Call { callee, args, .. }, Ty::Named(tname, targs)) => {
+                let Expr::Name(n, _) = callee.as_ref() else {
+                    return;
+                };
+                if n != tname
+                    || targs.is_empty()
+                    || !self.generic_type_params.contains_key(n)
+                    || !self.structs.contains_key(n)
+                    || self.sigs.contains_key(n)
+                {
+                    return;
+                }
+                // The arguments were inferred (and any error in them reported)
+                // when the call itself was inferred; re-infer them silently.
+                let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_silent(&a.value)).collect();
+                let (dt, n) = (dt.clone(), n.clone());
+                self.check_instance_ctor_args(&dt, &n, args, &arg_tys);
+            }
+            (Expr::List(elems, _), Ty::List(de))
+            | (Expr::Set(elems, _), Ty::Set(de))
+            | (Expr::Tuple(elems, _), Ty::VarTuple(de)) => {
+                let de = de.as_ref().clone();
+                for el in elems {
+                    if !matches!(el, Expr::Starred { .. }) {
+                        self.check_bare_generic_ctor(el, &de);
+                    }
+                }
+            }
+            (Expr::Tuple(elems, _), Ty::Tuple(des)) if elems.len() == des.len() => {
+                let des = des.clone();
+                for (el, de) in elems.iter().zip(&des) {
+                    self.check_bare_generic_ctor(el, de);
+                }
+            }
+            (Expr::Dict(items, _), Ty::Dict(dk, dv)) => {
+                let (dk, dv) = (dk.as_ref().clone(), dv.as_ref().clone());
+                for it in items {
+                    if let DictItem::Pair(k, v) = it {
+                        self.check_bare_generic_ctor(k, &dk);
+                        self.check_bare_generic_ctor(v, &dv);
+                    }
+                }
+            }
+            (Expr::IfElse { then, els, .. }, _) => {
+                let dt = dt.clone();
+                self.check_bare_generic_ctor(then, &dt);
+                self.check_bare_generic_ctor(els, &dt);
+            }
+            _ => {}
+        }
+    }
+
+    /// Infer `e` again without reporting anything: for a re-check of an
+    /// expression whose own diagnostics were already reported when it was
+    /// first inferred (#2472).
+    fn infer_silent(&mut self, e: &Expr) -> Ty {
+        let (ne, nw) = (self.errors.len(), self.warnings.len());
+        let t = self.infer(e);
+        self.errors.truncate(ne);
+        self.warnings.truncate(nw);
+        t
     }
 
     /// The type of field `field` read from an instance `ty` of a generic struct
