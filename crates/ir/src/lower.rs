@@ -9402,6 +9402,18 @@ impl<'a> FnLower<'a> {
         self.copy_if_value(v, ty, src)
     }
 
+    /// Lower an argument whose parameter type is `param` (when known). A bare
+    /// `None` has no type of its own, so it lowers through the type-contextual
+    /// [`Self::lower_none_expr`] against the parameter type: the `None` of an
+    /// interface, reference or `Optional` parameter (#2562). Any other
+    /// expression lowers as before; the caller coerces it to the parameter.
+    fn expr_for_param(&mut self, e: &Expr, param: Option<Ty>) -> Result<(Value, Ty), LowerError> {
+        match (e, param) {
+            (Expr::None(_), Some(t)) => Ok((self.lower_none_expr(t)?, t)),
+            _ => self.expr(e),
+        }
+    }
+
     /// Lower one call-site argument expression to a value, coerced to and copied
     /// for its target parameter type (#1922). `target` is the declared
     /// parameter type, or `None` when the callee's type is unknown (e.g. a
@@ -16169,7 +16181,7 @@ impl<'a> FnLower<'a> {
         } else {
             let mut argvals = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
-                let (v, vt) = self.expr(&a.value)?;
+                let (v, vt) = self.expr_for_param(&a.value, msig.params.get(i).copied())?;
                 let target = *msig.params.get(i).unwrap_or(&vt);
                 let v = self.coerce(v, vt, target);
                 let v = self.copy_for_pass(v, target, &a.value);

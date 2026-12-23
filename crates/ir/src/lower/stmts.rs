@@ -640,7 +640,7 @@ impl<'a> FnLower<'a> {
                 }
                 let mut argvals = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
-                    let (v, vt) = self.expr(&a.value)?;
+                    let (v, vt) = self.expr_for_param(&a.value, ptys.get(i).copied())?;
                     let target = *ptys.get(i).unwrap_or(&vt);
                     let v = self.coerce(v, vt, target);
                     // A value struct captured by a coroutine is copied (D-0051)
@@ -732,7 +732,7 @@ impl<'a> FnLower<'a> {
         let mut argvals = Vec::with_capacity(args.len() + 1);
         argvals.push(recv);
         for (i, a) in args.iter().enumerate() {
-            let (v, vt) = self.expr(&a.value)?;
+            let (v, vt) = self.expr_for_param(&a.value, ptys.get(i + 1).copied())?;
             let target = *ptys.get(i + 1).unwrap_or(&vt);
             let v = self.coerce(v, vt, target);
             let v = self.copy_for_pass(v, target, &a.value);

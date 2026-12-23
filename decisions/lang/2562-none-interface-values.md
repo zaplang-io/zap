@@ -33,6 +33,29 @@ pair. The operations that do read the pair have defined behaviour on `None`:
 | heap copy for a collection element, field or `Optional` payload | null stays null (field and `Optional` copies since #2566; collection elements from this change) |
 | `print(..., file=w)` with a `None` `TextWriter` (or writer struct) | writes to standard output, matching Python's `file=None` |
 
+### Crossing the by-value ABI
+
+An interface pair is passed and returned **by value** as `{data, itable}`
+(D-0016). That is the one reference type wider than a word, and its layout is
+forced inline. In the function body, a `None` interface is the null word. So
+codegen encodes it at every by-value boundary as the all-null pair:
+
+- **Call argument and `ret`:** the pair is loaded through
+  `select(isnull(p), @zap.iface.none, p)`, so a null `p` reads a constant
+  `{null, null}` instead of dereferencing null.
+- **Callee parameter spill and call-result spill:** a pair whose itable is null
+  (a real pair always has one) becomes the null word again, so `item is None`
+  holds in the callee and in the caller of a function that returns `None`.
+
+This covers direct calls and `invoke`s, interface-method arguments and
+returns, function values and closures (including captures), and `spawn`
+arguments. Before this, the call site loaded the pair through the null
+pointer. LLVM treats that as undefined behaviour and drops the rest of the
+caller. That is the issue's `ignore(None)` crash: a `SIGILL` on macOS and a
+`SIGSEGV` on Linux, even though the callee never uses the parameter. A bare
+`None` argument to an interface method or a `spawn`ed function is lowered
+against the parameter type. Before, both failed with ZAP6001.
+
 Widening a reference struct to an interface preserves `None`. A `None` `Measure`
 widened to `Reading` is the `None` interface, not a pair whose `data` word is
 null, so `widen(m) is None` holds for a null `m`. These widen with no check:
@@ -72,6 +95,9 @@ Python's `print(file=None)`.
 
 ## Consequences
 
+- Passing or returning an interface by value costs one compare and select on
+  each side of the boundary. LLVM folds it away where the pair's address is
+  known to be non-null, such as a fresh alloca.
 - A method call on an interface value costs one `IsNull` and a not-taken
   branch, the same as a reference-struct receiver (#1541). `Optional[Iface]`
   paths keep their existing behaviour (`is_none`, `unwrap`).

@@ -6455,7 +6455,13 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 self.builder
                     .build_store(spill, p)
                     .map_err(|e| e.to_string())?;
-                *slot = Some(spill.into());
+                // A `None` interface argument arrives as the all-null pair; the
+                // body sees it as the null word again (#2562).
+                *slot = Some(if self.is_iface_ty(f.value_ty(i as u32)) {
+                    self.iface_pair_to_none(p, spill)?
+                } else {
+                    spill.into()
+                });
             } else {
                 *slot = Some(p);
             }
@@ -6890,7 +6896,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             AbiRet::Scalar => {
                 if let Some(d) = dest {
                     if let Some(rv) = cs.try_as_basic_value().left() {
-                        vals[d as usize] = Some(self.abi_result(rv)?);
+                        vals[d as usize] = Some(self.abi_result(rv, Ty::Void)?);
                     }
                 }
             }
@@ -6964,24 +6970,91 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     /// Materialize a call argument for the ABI: when the callee expects an
     /// inline aggregate *by value* (`param_ty` is a struct type), load it from
     /// the pointer the body holds; otherwise pass the value through.
+    ///
+    /// `zty` is the argument's ZIR type. A `None` interface value is the null
+    /// word in the body (D-0014), so it crosses the by-value ABI as the
+    /// `{null, null}` pair instead of being loaded through null (#2562).
     fn abi_arg(
         &self,
         param_ty: BasicTypeEnum<'ctx>,
         v: BasicValueEnum<'ctx>,
+        zty: Ty,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         if param_ty.is_struct_type() {
+            let mut p = v.into_pointer_value();
+            if self.is_iface_ty(zty) {
+                p = self.iface_none_to_pair(p)?;
+            }
             self.builder
-                .build_load(param_ty, v.into_pointer_value(), "arg.agg")
+                .build_load(param_ty, p, "arg.agg")
                 .map_err(|e| e.to_string())
         } else {
             Ok(v)
         }
     }
 
+    /// Is `t` an interface fat-pointer type (D-0016)? Interface pairs are the
+    /// one inline (by-value) aggregate that is also a nullable reference.
+    fn is_iface_ty(&self, t: Ty) -> bool {
+        matches!(t, Ty::Struct(sid) if self.interfaces.iter().any(|i| i.fat_sid == sid))
+    }
+
+    /// The address to load a by-value interface pair from: `p` itself, or a
+    /// constant all-null pair when `p` is the null (`None`) interface (#2562).
+    /// A select, not a branch, so the load never touches null.
+    fn iface_none_to_pair(&self, p: PointerValue<'ctx>) -> Result<PointerValue<'ctx>, String> {
+        let pt = self.ctx.ptr_type(AddressSpace::default());
+        let pair_ty = self.ctx.struct_type(&[pt.into(), pt.into()], false);
+        let zero = match self.module.get_global("zap.iface.none") {
+            Some(g) => g,
+            None => {
+                let g = self.module.add_global(pair_ty, None, "zap.iface.none");
+                g.set_initializer(&pair_ty.const_zero());
+                g.set_constant(true);
+                g.set_linkage(inkwell::module::Linkage::Private);
+                g
+            }
+        };
+        let is_none = self
+            .builder
+            .build_is_null(p, "iface.isnone")
+            .map_err(|e| e.to_string())?;
+        Ok(self
+            .builder
+            .build_select(is_none, zero.as_pointer_value(), p, "iface.src")
+            .map_err(|e| e.to_string())?
+            .into_pointer_value())
+    }
+
+    /// The body's pointer for a by-value interface pair `agg` spilled at
+    /// `slot`: the null word when the pair is the all-null `None` encoding
+    /// (its itable is null; a real pair always has one), else `slot` (#2562).
+    fn iface_pair_to_none(
+        &self,
+        agg: BasicValueEnum<'ctx>,
+        slot: PointerValue<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let itable = self
+            .builder
+            .build_extract_value(agg.into_struct_value(), 1, "iface.itable")
+            .map_err(|e| e.to_string())?
+            .into_pointer_value();
+        let is_none = self
+            .builder
+            .build_is_null(itable, "iface.isnone")
+            .map_err(|e| e.to_string())?;
+        let null = self.ctx.ptr_type(AddressSpace::default()).const_null();
+        self.builder
+            .build_select(is_none, null, slot, "iface.val")
+            .map_err(|e| e.to_string())
+    }
+
     /// Spill a by-value aggregate *result* into a stack slot, yielding the
     /// pointer the rest of the body uses to address it (FieldGet/FieldSet,
     /// D-0051). Non-aggregate results pass through unchanged.
-    fn abi_result(&self, v: BasicValueEnum<'ctx>) -> Result<BasicValueEnum<'ctx>, String> {
+    /// `zty` is the result's ZIR type: a returned `None` interface pair
+    /// (`{null, null}`) becomes the null word again (#2562).
+    fn abi_result(&self, v: BasicValueEnum<'ctx>, zty: Ty) -> Result<BasicValueEnum<'ctx>, String> {
         if v.is_struct_value() {
             // Hoisted to the entry block (ticket #91): a call that returns a
             // by-value aggregate inside a loop would otherwise spill a fresh
@@ -6990,6 +7063,9 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             self.builder
                 .build_store(slot, v)
                 .map_err(|e| e.to_string())?;
+            if self.is_iface_ty(zty) {
+                return self.iface_pair_to_none(v, slot);
+            }
             Ok(slot.into())
         } else {
             Ok(v)
@@ -7401,7 +7477,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 for (i, a) in args.iter().enumerate() {
                     let v = get(vals, *a);
                     let v = match param_tys.get(i) {
-                        Some(pt) => self.abi_arg(*pt, v)?,
+                        Some(pt) => self.abi_arg(*pt, v, f.value_ty(*a))?,
                         None => v, // variadic tail (e.g. printf) — never aggregate
                     };
                     argvals.push(v.into());
@@ -7411,7 +7487,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                     .map_err(|e| e.to_string())?;
                 if let Some(d) = dest {
                     if let Some(v) = cs.try_as_basic_value().left() {
-                        vals[*d as usize] = Some(self.abi_result(v)?);
+                        vals[*d as usize] = Some(self.abi_result(v, f.value_ty(*d))?);
                     }
                 }
             }
@@ -7809,7 +7885,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 for (i, a) in args.iter().enumerate() {
                     let v = get(vals, *a);
                     let v = match param_tys.get(i) {
-                        Some(pt) => self.abi_arg(*pt, v)?,
+                        Some(pt) => self.abi_arg(*pt, v, f.value_ty(*a))?,
                         None => v,
                     };
                     argvals.push(v);
@@ -7821,7 +7897,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 b.position_at_end(cont);
                 if let Some(d) = dest {
                     if let Some(v) = cs.try_as_basic_value().left() {
-                        vals[*d as usize] = Some(self.abi_result(v)?);
+                        vals[*d as usize] = Some(self.abi_result(v, f.value_ty(*d))?);
                     }
                 }
             }
@@ -7973,7 +8049,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                     // and passes it by value to the target.
                     let v = get(vals, *a);
                     let v = match param_tys.get(i) {
-                        Some(pt) => self.abi_arg(*pt, v)?,
+                        Some(pt) => self.abi_arg(*pt, v, f.value_ty(*a))?,
                         None => v,
                     };
                     b.build_store(fp, v).map_err(|e| e.to_string())?;
@@ -8104,7 +8180,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                     // stored by value — an independent copy that outlives the
                     // capturing frame — so load it from its pointer first.
                     let v = match env_struct.get_field_type_at_index((i + 1) as u32) {
-                        Some(ft) => self.abi_arg(ft, v)?,
+                        Some(ft) => self.abi_arg(ft, v, f.value_ty(*c))?,
                         None => v,
                     };
                     b.build_store(fp, v).map_err(|e| e.to_string())?;
@@ -8144,7 +8220,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 for (i, a) in args.iter().enumerate() {
                     let v = get(vals, *a);
                     let v = match params.get(i) {
-                        Some(t) => self.abi_arg(self.abi_ty(*t), v)?,
+                        Some(t) => self.abi_arg(self.abi_ty(*t), v, *t)?,
                         None => v,
                     };
                     argvals.push(v);
@@ -8164,7 +8240,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                     b.position_at_end(cont);
                     if let Some(d) = dest {
                         if let Some(v) = cs.try_as_basic_value().left() {
-                            vals[*d as usize] = Some(self.abi_result(v)?);
+                            vals[*d as usize] = Some(self.abi_result(v, f.value_ty(*d))?);
                         }
                     }
                 } else {
@@ -8175,7 +8251,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                         .map_err(|e| e.to_string())?;
                     if let Some(d) = dest {
                         if let Some(v) = cs.try_as_basic_value().left() {
-                            vals[*d as usize] = Some(self.abi_result(v)?);
+                            vals[*d as usize] = Some(self.abi_result(v, f.value_ty(*d))?);
                         }
                     }
                 }
@@ -8395,7 +8471,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                     .map_err(|e| e.to_string())?;
                 if let Some(d) = dest {
                     if let Some(v) = cs.try_as_basic_value().left() {
-                        vals[*d as usize] = Some(self.abi_result(v)?);
+                        vals[*d as usize] = Some(self.abi_result(v, f.value_ty(*d))?);
                     }
                 }
             }
@@ -8423,7 +8499,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 b.position_at_end(cont);
                 if let Some(d) = dest {
                     if let Some(v) = cs.try_as_basic_value().left() {
-                        vals[*d as usize] = Some(self.abi_result(v)?);
+                        vals[*d as usize] = Some(self.abi_result(v, f.value_ty(*d))?);
                     }
                 }
             }
@@ -8665,7 +8741,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             let v = vals[*a as usize].expect("ZIR value used before definition");
             let v = self.gc_reload_operand(*a, v);
             let v = match msig.params.get(i) {
-                Some(pt) => self.abi_arg(self.abi_ty(*pt), v)?,
+                Some(pt) => self.abi_arg(self.abi_ty(*pt), v, *pt)?,
                 None => v,
             };
             argvals.push(v);
@@ -9968,8 +10044,13 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                     // An inline value struct / tuple is returned by value
                     // (register/sret, D-0051): load the aggregate from the
                     // pointer the body holds and return it.
+                    // A `None` interface is returned as the all-null pair (#2562).
+                    let mut src = rv.into_pointer_value();
+                    if self.is_iface_ty(f.ret) {
+                        src = self.iface_none_to_pair(src)?;
+                    }
                     let agg = b
-                        .build_load(ret_ty, rv.into_pointer_value(), "ret.agg")
+                        .build_load(ret_ty, src, "ret.agg")
                         .map_err(|e| e.to_string())?;
                     b.build_return(Some(&agg)).map_err(|e| e.to_string())?;
                 } else {

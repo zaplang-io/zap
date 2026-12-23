@@ -595,3 +595,52 @@ def read_through(Optional[Reading] o) -> int64:
         .iter()
         .any(|s| s.starts_with("null dereference calling method 'read' on 'Reading'")));
 }
+
+/// A bare `None` argument to an interface method or a `spawn`ed function has
+/// no type of its own; it lowers against the parameter type to the null word
+/// instead of failing with ZAP6001 ("not supported by codegen") (#2562).
+#[test]
+fn none_argument_to_interface_method_and_spawn() {
+    let module = lower_ok(
+        r#"interface Reading:
+    def read(self) -> int64
+    def same(self, Reading other) -> bool
+
+def compare(Reading r) -> bool:
+    return r.same(None)
+
+def worker(Reading item, channel[int64] done):
+    if item is None:
+        done <- 1
+
+def launch(channel[int64] done):
+    spawn worker(None, done)
+"#,
+    );
+    let compare = func(&module, "compare");
+    let args: Vec<Vec<u32>> = compare
+        .iter()
+        .filter_map(|i| match i {
+            Inst::IfaceCall { args, .. } | Inst::IfaceInvoke { args, .. } => Some(args.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(args.len(), 1);
+    assert!(
+        null_consts(&compare).contains(&args[0][0]),
+        "the None argument is the null word: {args:?}"
+    );
+    let launch = func(&module, "launch");
+    let spawned: Vec<Vec<u32>> = launch
+        .iter()
+        .filter_map(|i| match i {
+            Inst::Spawn { args, .. } => Some(args.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spawned.len(), 1);
+    assert!(
+        null_consts(&launch).contains(&spawned[0][0]),
+        "the spawned None argument is the null word: {spawned:?}"
+    );
+}

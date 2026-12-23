@@ -7,11 +7,15 @@
 # prints `None`, and `print(..., file=None)` writes to stdout. Interface values
 # stored by an indexed store, a variadic `*args` list or a `**kwargs` dict own
 # a heap copy of their pair, so they survive the storing frame (`clobber`
-# reuses its stack before they are read). A concrete conformer stored by index
+# reuses its stack before they are read). A `None` interface crosses every
+# by-value call boundary (D-0016 passes the pair by value): an argument, a
+# return, an interface method, a function value, a closure capture and `spawn`. A concrete conformer stored by index
 # (`xs[i] = Measure(..)`, `d[k] = Measure(..)`) widens to the interface like a
 # literal or `append` does (#2573).
 interface Reading:
     def read(self) -> int64
+    def peer(self) -> Reading
+    def same(self, Reading other) -> bool
 
 struct Measure:
     int64 number
@@ -19,11 +23,23 @@ struct Measure:
     def read(self) -> int64:
         return self.number
 
+    def peer(self) -> Reading:
+        return None
+
+    def same(self, Reading other) -> bool:
+        return other is None
+
 value struct Fixed:
     int64 number
 
     def read(self) -> int64:
         return self.number
+
+    def peer(self) -> Reading:
+        return Measure(self.number)
+
+    def same(self, Reading other) -> bool:
+        return False
 
 enum Color:
     Red
@@ -31,6 +47,12 @@ enum Color:
 
     def read(self) -> int64:
         return 7
+
+    def peer(self) -> Reading:
+        return None
+
+    def same(self, Reading other) -> bool:
+        return False
 
 struct Holder:
     Reading item
@@ -94,6 +116,15 @@ def collect(Reading **rs) -> dict[str, Reading]:
 
 def keep_kw(int64 n) -> dict[str, Reading]:
     return collect(a=Measure(n))
+
+def is_none(Reading item) -> bool:
+    return item is None
+
+def worker(Reading item, channel[int64] done):
+    if item is None:
+        done <- 1
+    else:
+        done <- 0
 
 def clobber(int64 depth) -> int64:
     # Reuse the stack of the frames that built the values above.
@@ -205,6 +236,26 @@ def main():
     mixed[2] = Color.Green
     print(mixed[0].read() + mixed[1].read() + mixed[2].read())
     print(mixed)
+
+    # A `None` interface crosses every by-value call boundary: an interface
+    # method's parameter and return, a function value, a closure capture, a
+    # lambda parameter and a `spawn` argument.
+    Reading meter = Measure(3)
+    print(meter.peer() is None)
+    print(meter.same(None))
+    print(meter.same(r))
+    print(Fixed(4).peer().read())
+    fn(Reading) -> int64 f = ignore
+    print(f(None))
+    fn(Reading) -> bool g = is_none
+    print(g(r))
+    fn() -> bool captured = lambda: r is None
+    print(captured())
+    fn(Reading) -> bool h = lambda x: x is None
+    print(h(None))
+    auto done = channel[int64]()
+    spawn worker(None, done)
+    print(<-done)
 
     # `Optional[Reading]` keeps its own None path.
     Optional[Reading] o = None
