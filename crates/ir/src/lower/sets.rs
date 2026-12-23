@@ -167,8 +167,8 @@ impl<'a> FnLower<'a> {
                 }
                 let other = self.set_operand(&args[0].value, elem)?;
                 let v = match name {
-                    "issubset" => self.set_subset(recv, elem, other)?,
-                    "issuperset" => self.set_subset(other, elem, recv)?,
+                    "issubset" => self.set_subset(recv, elem, other, elem)?,
+                    "issuperset" => self.set_subset(other, elem, recv, elem)?,
                     _ => {
                         let result = self.alloca(Ty::I1);
                         let t = self.new_value(Ty::I1);

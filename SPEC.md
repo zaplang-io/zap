@@ -1040,6 +1040,11 @@ Python behaves the same: `s[i] == "/"`, `"a" <= c <= "z"`, `c in "abc"`,
 value (`c == "ab"` is `False`). A `char` against a number compares its codepoint
 (`c == 47`). A `match` literal that can never equal the scrutinee (`case "ab"`
 on a `char`, `case "1"` on an `int`) is a compile error (ZAP4099).
+Containers follow (#2559): `set[char] == set[str]`, `dict` keys and values,
+`oset`, set subset ordering and fixed tuples (`(s[0], 1) == ("a", 1)`) compare by
+value, as the same containers of one-character strings do in Python. Fixed
+tuples of different layouts compare field by field; different lengths are
+unequal, and a tuple that is a prefix of another sorts first.
 
 Value ⇄ string conversion builtins (#285/#282, D-0026):
 
