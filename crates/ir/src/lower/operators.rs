@@ -143,7 +143,7 @@ impl<'a> FnLower<'a> {
     }
 
     /// `!bit` for `!=`, `bit` for `==`.
-    fn negate_for_ne(&mut self, op: AstBin, bit: Value) -> (Value, Ty) {
+    pub(super) fn negate_for_ne(&mut self, op: AstBin, bit: Value) -> (Value, Ty) {
         if matches!(op, AstBin::Ne) {
             let d = self.new_value(Ty::I1);
             self.emit(Inst::Un {

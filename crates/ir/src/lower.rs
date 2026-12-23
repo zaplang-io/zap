@@ -20535,9 +20535,14 @@ impl<'a> FnLower<'a> {
         match args.len() {
             0 => {}
             1 if args[0].name.is_none() => {
-                self.iterate(&args[0].value, |st, v, t| {
-                    st.oset_member_call(s, v, t, elem, true).map(|_| ())
-                })?;
+                let iterable = &args[0].value;
+                // An empty list literal has no elements to add. Its default
+                // integer kind must not constrain the declared oset kind.
+                if !matches!(iterable, Expr::List(items, _) if items.is_empty()) {
+                    self.iterate(iterable, |st, v, t| {
+                        st.oset_member_call(s, v, t, elem, true).map(|_| ())
+                    })?;
+                }
             }
             _ => {
                 return Err(err(
@@ -21528,6 +21533,122 @@ impl<'a> FnLower<'a> {
         Ok((d, Ty::I1))
     }
 
+    fn collection_keys_overlap(&self, l: Elem, r: Elem) -> bool {
+        let numeric = |elem| {
+            matches!(
+                elem,
+                Elem::I64 | Elem::F64 | Elem::Bool | Elem::Char | Elem::Enum(_)
+            )
+        };
+        l == r || (numeric(l) && numeric(r)) || self.text_rekeyable(l, r)
+    }
+
+    /// Convert a key to the destination hash table's representation, branching
+    /// to `missing` if no exact numeric counterpart exists.
+    fn comparison_probe_key(
+        &mut self,
+        key: Value,
+        from: Elem,
+        to: Elem,
+        missing: BlockId,
+    ) -> Value {
+        if self.text_rekeyable(from, to) {
+            return self.rekey_elem(key, from, to);
+        }
+        // All non-float numeric keys use the same signed integer word. Even
+        // for bool/char, a word outside the key's domain simply misses.
+        if from == to || (from != Elem::F64 && to != Elem::F64) {
+            return key;
+        }
+        let float = self.coerce(key, from.ty(), Ty::F64);
+        // FPToSI is undefined outside [-2^63, 2^63), including infinities.
+        // An i64 converted to f64 can round up to the exclusive upper bound.
+        let limit = (1u64 << 63) as f64;
+        let min = self.fconst(Ty::F64, -limit);
+        let max = self.fconst(Ty::F64, limit);
+        let above_min = self.new_value(Ty::I1);
+        let below_max = self.new_value(Ty::I1);
+        self.emit(Inst::FCmp {
+            dest: above_min,
+            pred: CmpPred::Ge,
+            lhs: float,
+            rhs: min,
+        });
+        self.emit(Inst::FCmp {
+            dest: below_max,
+            pred: CmpPred::Lt,
+            lhs: float,
+            rhs: max,
+        });
+        let in_range = self.new_value(Ty::I1);
+        self.emit(Inst::Bin {
+            dest: in_range,
+            op: BinOp::And,
+            lhs: above_min,
+            rhs: below_max,
+        });
+        let check_exact = self.new_block();
+        let probe = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: in_range,
+            then_bb: check_exact,
+            else_bb: missing,
+        });
+
+        self.position(check_exact);
+        let integer = self.convert(float, Ty::F64, Ty::I64);
+        let exact = self.new_value(Ty::I1);
+        let converted = if from != Elem::F64 {
+            // An integer may lose precision when represented as a float.
+            self.emit(Inst::ICmp {
+                dest: exact,
+                pred: CmpPred::Eq,
+                lhs: integer,
+                rhs: key,
+            });
+            float
+        } else {
+            // A float may be fractional. Signed zeros compare equal here.
+            let roundtrip = self.coerce(integer, Ty::I64, Ty::F64);
+            self.emit(Inst::FCmp {
+                dest: exact,
+                pred: CmpPred::Eq,
+                lhs: roundtrip,
+                rhs: float,
+            });
+            integer
+        };
+        self.set_term(Term::BrIf {
+            cond: exact,
+            then_bb: probe,
+            else_bb: missing,
+        });
+        self.position(probe);
+        converted
+    }
+
+    fn comparison_len(&mut self, collection: Value, len_func: &str) -> Value {
+        let len = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(len),
+            func: len_func.to_string(),
+            args: vec![collection],
+        });
+        len
+    }
+
+    fn comparison_is_empty(&mut self, len: Value) -> Value {
+        let zero = self.iconst(Ty::I64, 0);
+        let empty = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: empty,
+            pred: CmpPred::Eq,
+            lhs: len,
+            rhs: zero,
+        });
+        empty
+    }
+
     /// Structural dict equality (#1328): `a == b` / `a != b` on two dicts is an
     /// **order-independent** comparison by entries — Python's value semantics for
     /// mappings — not a pointer-identity test (`is` / `is not` keep identity).
@@ -21548,13 +21669,10 @@ impl<'a> FnLower<'a> {
     /// equality (pigeonhole). Lowered entirely in-IR as a short-circuiting loop —
     /// no runtime entry point and no new ZIR `Inst` variant. `!=` negates.
     ///
-    /// The key kinds must match (the hashing/identity of a key is per key kind),
-    /// except that `char` and `str` keys (and tuple keys differing only in
-    /// `char`/`str` fields) compare by value: the left key is re-keyed to the
-    /// right key kind for the right-hand probe (#2559). The two value kinds may
-    /// differ in representation (e.g. `int64` vs
-    /// `float64`), since `binop(Eq, ..)` applies the numeric join, matching
-    /// Python's `{"x": 1} == {"x": 1.0}`.
+    /// Disjoint key kinds can match only when both dicts are empty. Mixed
+    /// integer/float keys compare by exact value after conversion to the
+    /// probed table's key kind (#2590). Text keys and tuple keys with compatible
+    /// text fields use the char/str conversion (#2559).
     #[allow(clippy::too_many_arguments)]
     fn dict_cmp(
         &mut self,
@@ -21568,28 +21686,23 @@ impl<'a> FnLower<'a> {
         let Ty::Dict(rkk, rvk) = rt else {
             return Err(err("a dict compares for equality only with another dict"));
         };
-        // A `char`-keyed dict against a `str`-keyed one (or tuple keys that
-        // differ only in `char`/`str` fields) compares by value (#2559): each
-        // left key is re-keyed to the right key kind before the probe.
-        if lkk != rkk && !self.text_rekeyable(lkk, rkk) {
-            return Err(err(
-                "cannot compare dicts with different key types for equality",
-            ));
+        let overlap = self.collection_keys_overlap(lkk, rkk);
+        let llen = self.comparison_len(l, "zap_dict_len");
+        let rlen = self.comparison_len(r, "zap_dict_len");
+        if !overlap {
+            let left = self.comparison_is_empty(llen);
+            let right = self.comparison_is_empty(rlen);
+            let both_empty = self.new_value(Ty::I1);
+            self.emit(Inst::Bin {
+                dest: both_empty,
+                op: BinOp::And,
+                lhs: left,
+                rhs: right,
+            });
+            return Ok(self.negate_for_ne(op, both_empty));
         }
         let result = self.alloca(Ty::I1);
         let idx = self.alloca(Ty::I64);
-        let llen = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(llen),
-            func: "zap_dict_len".to_string(),
-            args: vec![l],
-        });
-        let rlen = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(rlen),
-            func: "zap_dict_len".to_string(),
-            args: vec![r],
-        });
         let len_eq = self.new_value(Ty::I1);
         self.emit(Inst::ICmp {
             dest: len_eq,
@@ -21602,7 +21715,6 @@ impl<'a> FnLower<'a> {
         let loop_bb = self.new_block();
         let cond_bb = self.new_block();
         let body_bb = self.new_block();
-        let cmp_bb = self.new_block();
         let incr_bb = self.new_block();
         let neq_bb = self.new_block();
         let end_bb = self.new_block();
@@ -21650,18 +21762,14 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", lkk.val_suffix()),
             args: vec![keys, i],
         });
+        let probe_key = self.comparison_probe_key(key, lkk, rkk, neq_bb);
         // Probe the right dict for this key. A struct key carries its
         // `__hash__`/`__eq__` function pointers (`key_fn_args`); scalar/string keys
         // pass none. The key comes from an existing dict, so a float key is never
         // NaN — `key_rt_call` keeps the (here-inert) NaN guard for uniformity.
-        let kfns = self.key_fn_args(lkk)?;
-        let (rkey, rkfns) = if lkk == rkk {
-            (key, kfns.clone())
-        } else {
-            (self.rekey_elem(key, lkk, rkk), self.key_fn_args(rkk)?)
-        };
+        let rkfns = self.key_fn_args(rkk)?;
         let present_word = self.new_value(Ty::I64);
-        let mut cargs = vec![r, rkey];
+        let mut cargs = vec![r, probe_key];
         cargs.extend_from_slice(&rkfns);
         self.key_rt_call(
             Some(present_word),
@@ -21677,6 +21785,9 @@ impl<'a> FnLower<'a> {
             lhs: present_word,
             rhs: zc,
         });
+        // The converted key may be defined in a block appended by
+        // comparison_probe_key. Append its consumer after that definition.
+        let cmp_bb = self.new_block();
         self.set_term(Term::BrIf {
             cond: present,
             then_bb: cmp_bb,
@@ -21689,7 +21800,7 @@ impl<'a> FnLower<'a> {
         let lvty = self.elem_ty(lvk);
         let lval = self.new_value(lvty);
         let mut lget = vec![l, key];
-        lget.extend_from_slice(&kfns);
+        lget.extend_from_slice(&self.key_fn_args(lkk)?);
         self.emit(Inst::Call {
             dest: Some(lval),
             func: format!("zap_dict_get_{}_{}", lkk.key_suffix(), lvk.val_suffix()),
@@ -21697,7 +21808,7 @@ impl<'a> FnLower<'a> {
         });
         let rvty = self.elem_ty(rvk);
         let rval = self.new_value(rvty);
-        let mut rget = vec![r, rkey];
+        let mut rget = vec![r, probe_key];
         rget.extend_from_slice(&rkfns);
         self.emit(Inst::Call {
             dest: Some(rval),
@@ -21738,16 +21849,7 @@ impl<'a> FnLower<'a> {
 
         self.position(end_bb);
         let eq = self.load(result, Ty::I1);
-        if matches!(op, AstBin::Ne) {
-            let d = self.new_value(Ty::I1);
-            self.emit(Inst::Un {
-                dest: d,
-                op: UnOp::Not,
-                val: eq,
-            });
-            return Ok((d, Ty::I1));
-        }
-        Ok((eq, Ty::I1))
+        Ok(self.negate_for_ne(op, eq))
     }
 
     /// Structural set equality (#1328): `a == b` / `a != b` on two sets is a
@@ -21769,31 +21871,9 @@ impl<'a> FnLower<'a> {
         let Ty::Set(relem) = rt else {
             return Err(err("a set compares for equality only with another set"));
         };
-        // A `set[char]` against a `set[str]` (or tuple members differing only
-        // in `char`/`str` fields) compares by value (#2559): each left member is
-        // re-keyed to the right member kind before the probe. The map is
-        // one-to-one on the members it can find, so the pigeonhole argument
-        // below still holds; a `str` that is not one codepoint narrows to a
-        // codepoint no `char` equals and is simply not found.
-        if lelem != relem && !self.text_rekeyable(lelem, relem) {
-            return Err(err(
-                "cannot compare sets with different element types for equality",
-            ));
-        }
         let result = self.alloca(Ty::I1);
-        let idx = self.alloca(Ty::I64);
-        let llen = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(llen),
-            func: "zap_set_len".to_string(),
-            args: vec![l],
-        });
-        let rlen = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(rlen),
-            func: "zap_set_len".to_string(),
-            args: vec![r],
-        });
+        let llen = self.comparison_len(l, "zap_set_len");
+        let rlen = self.comparison_len(r, "zap_set_len");
         let len_eq = self.new_value(Ty::I1);
         self.emit(Inst::ICmp {
             dest: len_eq,
@@ -21803,117 +21883,23 @@ impl<'a> FnLower<'a> {
         });
         self.store(result, len_eq);
 
-        let loop_bb = self.new_block();
-        let cond_bb = self.new_block();
-        let body_bb = self.new_block();
-        let incr_bb = self.new_block();
-        let neq_bb = self.new_block();
+        let subset_bb = self.new_block();
         let end_bb = self.new_block();
 
         self.set_term(Term::BrIf {
             cond: len_eq,
-            then_bb: loop_bb,
+            then_bb: subset_bb,
             else_bb: end_bb,
         });
 
-        self.position(loop_bb);
-        let items = self.new_value(Ty::Ptr);
-        self.emit(Inst::Call {
-            dest: Some(items),
-            func: "zap_set_items".to_string(),
-            args: vec![l],
-        });
-        let zero = self.iconst(Ty::I64, 0);
-        self.store(idx, zero);
-        self.set_term(Term::Br(cond_bb));
-
-        self.position(cond_bb);
-        let cur = self.load(idx, Ty::I64);
-        let in_range = self.new_value(Ty::I1);
-        self.emit(Inst::ICmp {
-            dest: in_range,
-            pred: CmpPred::Lt,
-            lhs: cur,
-            rhs: llen,
-        });
-        self.set_term(Term::BrIf {
-            cond: in_range,
-            then_bb: body_bb,
-            else_bb: end_bb,
-        });
-
-        self.position(body_bb);
-        let i = self.load(idx, Ty::I64);
-        let ety = self.elem_ty(lelem);
-        let e = self.new_value(ety);
-        self.emit(Inst::Call {
-            dest: Some(e),
-            func: format!("zap_list_get_{}", lelem.val_suffix()),
-            args: vec![items, i],
-        });
-        let e = if lelem == relem {
-            e
-        } else {
-            self.rekey_elem(e, lelem, relem)
-        };
-        let kfns = self.key_fn_args(relem)?;
-        let present_word = self.new_value(Ty::I64);
-        let mut cargs = vec![r, e];
-        cargs.extend_from_slice(&kfns);
-        self.key_rt_call(
-            Some(present_word),
-            format!("zap_set_contains_{}", relem.key_suffix()),
-            cargs,
-            relem,
-        );
-        let present = self.new_value(Ty::I1);
-        let zc = self.iconst(Ty::I64, 0);
-        self.emit(Inst::ICmp {
-            dest: present,
-            pred: CmpPred::Ne,
-            lhs: present_word,
-            rhs: zc,
-        });
-        self.set_term(Term::BrIf {
-            cond: present,
-            then_bb: incr_bb,
-            else_bb: neq_bb,
-        });
-
-        self.position(neq_bb);
-        let f = self.new_value(Ty::I1);
-        self.emit(Inst::BConst {
-            dest: f,
-            val: false,
-        });
-        self.store(result, f);
+        self.position(subset_bb);
+        let subset = self.set_subset(l, lelem, llen, r, relem)?;
+        self.store(result, subset);
         self.set_term(Term::Br(end_bb));
-
-        self.position(incr_bb);
-        let cur2 = self.load(idx, Ty::I64);
-        let one = self.iconst(Ty::I64, 1);
-        let next = self.new_value(Ty::I64);
-        self.emit(Inst::Bin {
-            dest: next,
-            op: BinOp::Add,
-            lhs: cur2,
-            rhs: one,
-        });
-        self.store(idx, next);
-        self.set_term(Term::Br(cond_bb));
 
         self.position(end_bb);
         let eq = self.load(result, Ty::I1);
-        if matches!(op, AstBin::Ne) {
-            let d = self.new_value(Ty::I1);
-            self.emit(Inst::Un {
-                dest: d,
-                op: UnOp::Not,
-                val: eq,
-            });
-            return Ok((d, Ty::I1));
-        }
-        Ok((eq, Ty::I1))
+        Ok(self.negate_for_ne(op, eq))
     }
 
     /// Structural `oset` / `deque` equality (#1328): both are **ordered**
@@ -22062,20 +22048,18 @@ impl<'a> FnLower<'a> {
         &mut self,
         x: Value,
         xelem: Elem,
+        xlen: Value,
         y: Value,
         yelem: Elem,
     ) -> Result<Value, LowerError> {
+        if !self.collection_keys_overlap(xelem, yelem) {
+            return Ok(self.comparison_is_empty(xlen));
+        }
         let result = self.alloca(Ty::I1);
         let t = self.new_value(Ty::I1);
         self.emit(Inst::BConst { dest: t, val: true });
         self.store(result, t);
         let idx = self.alloca(Ty::I64);
-        let xlen = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(xlen),
-            func: "zap_set_len".to_string(),
-            args: vec![x],
-        });
         let items = self.new_value(Ty::Ptr);
         self.emit(Inst::Call {
             dest: Some(items),
@@ -22116,30 +22100,8 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", xelem.val_suffix()),
             args: vec![items, i],
         });
-        // A member of the other text kind is re-keyed by value (#2559).
-        let e = if xelem == yelem {
-            e
-        } else {
-            self.rekey_elem(e, xelem, yelem)
-        };
-        let kfns = self.key_fn_args(yelem)?;
-        let present_word = self.new_value(Ty::I64);
-        let mut cargs = vec![y, e];
-        cargs.extend_from_slice(&kfns);
-        self.key_rt_call(
-            Some(present_word),
-            format!("zap_set_contains_{}", yelem.key_suffix()),
-            cargs,
-            yelem,
-        );
-        let present = self.new_value(Ty::I1);
-        let zc = self.iconst(Ty::I64, 0);
-        self.emit(Inst::ICmp {
-            dest: present,
-            pred: CmpPred::Ne,
-            lhs: present_word,
-            rhs: zc,
-        });
+        let probe = self.comparison_probe_key(e, xelem, yelem, miss_bb);
+        let present = self.set_contains(y, yelem, probe)?;
         self.set_term(Term::BrIf {
             cond: present,
             then_bb: incr_bb,
@@ -22195,30 +22157,13 @@ impl<'a> FnLower<'a> {
         let Ty::Set(relem) = rt else {
             return Err(err("a set's `< <= > >=` compares only with another set"));
         };
-        // `set[char]` against `set[str]` orders by value (#2559): the subset
-        // probe re-keys each member to the other side's kind.
-        if lelem != relem && !self.text_rekeyable(lelem, relem) {
-            return Err(err(
-                "cannot order-compare sets with different element types",
-            ));
-        }
-        let llen = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(llen),
-            func: "zap_set_len".to_string(),
-            args: vec![l],
-        });
-        let rlen = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(rlen),
-            func: "zap_set_len".to_string(),
-            args: vec![r],
-        });
+        let llen = self.comparison_len(l, "zap_set_len");
+        let rlen = self.comparison_len(r, "zap_set_len");
         // Subset in the direction the operator needs; `<`/`<=` ask `l ⊆ r`,
         // `>`/`>=` ask `r ⊆ l`.
         let subset = match op {
-            AstBin::Le | AstBin::Lt => self.set_subset(l, lelem, r, relem)?,
-            AstBin::Ge | AstBin::Gt => self.set_subset(r, relem, l, lelem)?,
+            AstBin::Le | AstBin::Lt => self.set_subset(l, lelem, llen, r, relem)?,
+            AstBin::Ge | AstBin::Gt => self.set_subset(r, relem, rlen, l, lelem)?,
             _ => unreachable!("set_order_cmp only handles < <= > >="),
         };
         // Non-strict operators are the subset test alone; strict operators AND in

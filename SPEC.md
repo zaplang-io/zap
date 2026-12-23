@@ -301,6 +301,10 @@ explicitly. The operand may be any iterable — a list, another set, a `dict`
 (its keys), a `range`, or a `str` (its codepoints). `set()` with no argument is
 rejected: an empty set has no element type to infer, so write `set[T]()`.
 
+**Ordered-set constructors (#983, #2591).** `oset[T]()` and `oset[T]([])` each
+build a fresh empty ordered set of type `oset[T]`. A populated
+`oset[T](iterable)` keeps the first occurrence of each element in iteration order.
+
 **Unpacking in displays (`*` / `**`, #598).** A `*expr` inside a list, set, or
 tuple display splices an iterable's elements in place, and a `**expr` inside a
 dict display merges another `dict[K, V]`'s entries:
@@ -607,6 +611,12 @@ feature.
   integer and raises `ValueError` (decisions/lang/2177-int-pow-negative-exponent.md).
 - Comparison `== != < <= > >=`; `==` is built-in for scalars and strings —
   collections and user types **define their own equality** (D-0024).
+- Set equality and subset ordering compare membership. Dict equality compares
+  keys and their corresponding values. Numeric keys and set elements compare
+  across types by exact value (#2590). This includes the numeric values of
+  booleans, character codepoints, and fieldless enum discriminants. Sets and
+  dicts with disjoint key types compare equal only when both are empty. The
+  empty set is a subset of every set.
 - Membership `in` / `not in` (D-0024, #593): `x in xs` tests whether `x` is a
   member of `xs` (a collection element, a `dict` key, or a substring of a
   `str`); the result is a strict `bool`. `x not in xs` is its negation —

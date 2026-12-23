@@ -167,8 +167,15 @@ impl<'a> FnLower<'a> {
                 }
                 let other = self.set_operand(&args[0].value, elem)?;
                 let v = match name {
-                    "issubset" => self.set_subset(recv, elem, other, elem)?,
-                    "issuperset" => self.set_subset(other, elem, recv, elem)?,
+                    "issubset" | "issuperset" => {
+                        let (subset, superset) = if name == "issubset" {
+                            (recv, other)
+                        } else {
+                            (other, recv)
+                        };
+                        let len = self.comparison_len(subset, "zap_set_len");
+                        self.set_subset(subset, elem, len, superset, elem)?
+                    }
                     _ => {
                         let result = self.alloca(Ty::I1);
                         let t = self.new_value(Ty::I1);
@@ -466,7 +473,12 @@ impl<'a> FnLower<'a> {
     }
 
     /// `e ∈ s` as an `i1`, for a stored member word `e`.
-    fn set_contains(&mut self, s: Value, elem: Elem, e: Value) -> Result<Value, LowerError> {
+    pub(super) fn set_contains(
+        &mut self,
+        s: Value,
+        elem: Elem,
+        e: Value,
+    ) -> Result<Value, LowerError> {
         let kfns = self.key_fn_args(elem)?;
         let word = self.new_value(Ty::I64);
         let mut cargs = vec![s, e];
