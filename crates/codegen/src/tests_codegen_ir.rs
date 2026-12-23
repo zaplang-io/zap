@@ -521,8 +521,10 @@ fn reference_struct_keeps_pointer_abi() {
          def id(Pt p) -> Pt:\n    return p\n\
          def main():\n    auto a = Pt(x=1.0, y=2.0)\n    print(id(a).x)\n",
     );
+    // `id` is a built-in name, so the program's `id` shadows it and is the
+    // renamed program function `__zr_id` (#2458).
     assert!(
-        ir.contains("define internal ptr @id(ptr"),
+        ir.contains("define internal ptr @__zr_id(ptr"),
         "a reference struct must pass/return as a pointer:\n{ir}"
     );
 }
@@ -535,8 +537,10 @@ fn tuple_return_uses_by_value_abi() {
         "def divmod(int64 a, int64 b) -> (int64, int64):\n    return a // b, a % b\n\
          def main():\n    auto (q, r) = divmod(17, 5)\n    print(q)\n",
     );
+    // `divmod` is a built-in name, so the program's `divmod` shadows it and is
+    // the renamed program function `__zr_divmod` (#2458).
     assert!(
-        ir.contains("define internal { i64, i64 } @divmod("),
+        ir.contains("define internal { i64, i64 } @__zr_divmod("),
         "a flat tuple should be returned by value:\n{ir}"
     );
 }
