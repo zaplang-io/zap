@@ -446,6 +446,17 @@ Rust's `Option<T>` and **deliberately diverging from Python**, which raises
 corresponding operator (`==` for equality, ordering for `<` etc.); a bare
 payload on the right compares as if wrapped (`opt == 7` is `opt == Some(7)`).
 
+A bare value of type `T` lifts to `Some(T)` wherever an `Optional[T]` is
+expected (#1265), and the lift is applied **once per layer** of a nested
+`Optional`: `Optional[Optional[int64]] x = 5` is `Some(Some(5))`, in every
+type-contextual position (arguments, defaults, bindings, returns, fields,
+collection elements). A literal `None` is the **outermost** `None`. An
+`Optional[T]` *value* is never re-wrapped into `Optional[Optional[T]]` — that is
+a compile error (#1452); write `Optional.Some(v)` to build the inner layer
+explicitly (#2568). Unlike Python's `typing`, which flattens
+`Optional[Optional[T]]` to `Optional[T]`, Zap keeps the layers distinct, so
+`Some(None)` and `None` are different values.
+
 ### 4.7 Generics (D-0017)
 
 Built-in containers are generic today (`list[T]`, `dict[K,V]`, `set[T]`,

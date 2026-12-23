@@ -15041,7 +15041,13 @@ impl<'a> FnLower<'a> {
         // inner `coerce` builds the `{data, itable}` fat pointer (D-0016), so the
         // boxed interface value is a valid `Some` payload.
         if let Ty::Struct(psid) = payload {
-            if self.ctx.iid_of_fat_sid(psid).is_some() && matches!(it, Ty::Struct(_) | Ty::Enum(_))
+            // An `Optional` is never a concrete implementer of a user
+            // interface: before #2568 an `Optional[Optional[I]]` value lowered
+            // against an `Optional[I]` payload frame was `ifacemake`'d into an
+            // `I` fat pointer here (a miscompile).
+            if self.ctx.iid_of_fat_sid(psid).is_some()
+                && matches!(it, Ty::Struct(_) | Ty::Enum(_))
+                && optional_layout(self.ctx, *it).is_none()
             {
                 return true;
             }
@@ -15055,7 +15061,8 @@ impl<'a> FnLower<'a> {
     /// nested literals, but leave named values alone: a real type mismatch must
     /// still be rejected, never erased by relabelling its pointer.
     fn expr_collection_context(&mut self, e: &Expr, target: Ty) -> Result<(Value, Ty), LowerError> {
-        self.expr_collection_context_impl(e, target, true)
+        let mut wrapped = false;
+        self.expr_collection_context_impl(e, target, true, &mut wrapped)
     }
 
     /// Core of [`expr_collection_context`]. `final_dest` is true when `target` is
@@ -15070,12 +15077,21 @@ impl<'a> FnLower<'a> {
     /// NOT fire at that non-final frame (it would false-positive on nested
     /// `Optional`s, whose inner frame sees `it`'s payload differ from the
     /// one-level-unwrapped `target`).
+    ///
+    /// `wrapped` is set when *this* frame built the returned value by an
+    /// implicit `Some(...)` wrap of a bare payload. The enclosing `Optional`
+    /// frame reads it to tell the inner layers of a nested implicit wrap (a bare
+    /// `5` into `Optional[Optional[int64]]`, whose inner frame returns
+    /// `Some(5) : Optional[int64]`) from a user's own `Optional[int64]` value,
+    /// which must not be re-wrapped (#2568, #1452).
     fn expr_collection_context_impl(
         &mut self,
         e: &Expr,
         target: Ty,
         final_dest: bool,
+        wrapped: &mut bool,
     ) -> Result<(Value, Ty), LowerError> {
+        *wrapped = false;
         // A bare `None` collection element / contextual value materializes the
         // canonical value for `target` (#1075, #1080), the same way `expr_coerced`
         // does for arguments and returns. Routing it through `lower_none_expr`
@@ -15122,7 +15138,15 @@ impl<'a> FnLower<'a> {
         // an incompatible source passes through unchanged for the caller's
         // `coerce` / sema to reject (never silently wrapped).
         if let Some(opt) = optional_layout(self.ctx, target) {
-            let (iv, it) = self.expr_collection_context_impl(e, opt.payload_ty, false)?;
+            let mut inner_wrapped = false;
+            let (iv, it) =
+                self.expr_collection_context_impl(e, opt.payload_ty, false, &mut inner_wrapped)?;
+            // The inner layers of a nested implicit wrap: the recursion just
+            // built `Some(...) : <payload>` from a bare value, so this frame adds
+            // the next layer (#2568). A user's own `Optional` value of the payload
+            // type (`inner_wrapped == false`) is not a bare payload — sema rejects
+            // it (#1452) and the checks below keep rejecting it here.
+            let nested_wrap = inner_wrapped && it == opt.payload_ty;
             // A bare `bigint` payload for a fixed-width-numeric `Optional[T]`
             // (e.g. `Optional[int64] x = <bigint>`) is not assignable (#1379):
             // sema's #1265 widening is payload-agnostic, so catch it here rather
@@ -15135,8 +15159,9 @@ impl<'a> FnLower<'a> {
             // `opt_payload_source` paths relabel it. Only at a final destination:
             // at the non-final `Optional`-unwrap recursion `it` may legitimately be
             // a more-wrapped `Optional` handed up to an outer frame.
-            if final_dest {
-                self.check_optional_payload(&it, target)?;
+            // A nested implicit wrap is not a mismatch (#2568).
+            if final_dest && !nested_wrap {
+                self.check_optional_payload(&it, target, expr_span(e))?;
             }
             if it == target {
                 return Ok((iv, target));
@@ -15144,7 +15169,15 @@ impl<'a> FnLower<'a> {
             if let (Ty::Func(_), Ty::Func(sig)) = (it, opt.payload_ty) {
                 self.check_fn_coercion(&it, sig, zapc_diag::ErrorCode::ZAP4021)?;
             }
-            if self.opt_payload_source(&it, opt.payload_ty) {
+            // An `Optional`-typed source is a bare payload only when it is the
+            // inner layers of a nested implicit wrap; otherwise it is a user's
+            // `Optional` value and is passed through for the checks to judge.
+            let bare = if optional_layout(self.ctx, it).is_some() {
+                nested_wrap
+            } else {
+                self.opt_payload_source(&it, opt.payload_ty)
+            };
+            if bare {
                 let inner = self.coerce(iv, it, opt.payload_ty);
                 // The `Some` payload is an aggregate field (a pointer): box a
                 // `value struct` onto the heap so a by-value (inline-eligible)
@@ -15155,6 +15188,7 @@ impl<'a> FnLower<'a> {
                 // zone resolver returns a bare `TimeZone` into `Optional[TimeZone]`.
                 let inner = self.copy_field_value(inner, opt.payload_ty, e);
                 let some = gen_opt_some(self, &opt, inner);
+                *wrapped = true;
                 return Ok((some, target));
             }
             return Ok((iv, it));
@@ -15357,22 +15391,27 @@ impl<'a> FnLower<'a> {
     /// which still widens a *matching* numeric payload (`Optional[int64] x = n`
     /// for an `int32 n`). `None` never reaches here (it is lowered by
     /// `lower_none_expr` before any coercion).
-    fn check_optional_payload(&self, from: &Ty, to: Ty) -> Result<(), LowerError> {
+    fn check_optional_payload(&self, from: &Ty, to: Ty, span: Span) -> Result<(), LowerError> {
         if let (Some(fopt), Some(topt)) = (
             optional_layout(self.ctx, *from),
             optional_layout(self.ctx, to),
         ) {
             if fopt.payload_ty != topt.payload_ty {
-                return Err(err_code(
-                    zapc_diag::ErrorCode::ZAP4001,
-                    format!(
+                // Source spelling (`Optional[Optional[int64]]`, not the mangled
+                // `Optional$Optional$int64`) and the offending expression's span,
+                // so this backstop reads like a sema diagnostic (#2568).
+                return Err(LowerError {
+                    code: zapc_diag::ErrorCode::ZAP4001,
+                    message: format!(
                         "cannot assign value of type `{}` to `{}` (an `Optional[U]` is \
                          not assignable to an `Optional[T]` with a different payload \
                          type; build the target payload explicitly)",
-                        self.render_ty(from),
-                        self.render_ty(&to),
+                        self.source_ty_name(from),
+                        self.source_ty_name(&to),
                     ),
-                ));
+                    derive: None,
+                    span: Some(span),
+                });
             }
         }
         Ok(())
@@ -15946,6 +15985,17 @@ impl<'a> FnLower<'a> {
             Ty::Heap(e) => format!("heap[{}]", elem(self, e)),
             Ty::OSet(e) => format!("oset[{}]", elem(self, e)),
             Ty::Dict(k, v) => format!("dict[{}, {}]", elem(self, k), elem(self, v)),
+            // An `Optional` renders from its layout's payload, recursively, so a
+            // nested `Optional$Optional$int64` reads `Optional[Optional[int64]]`
+            // (splitting the mangled name on `$` below would give
+            // `Optional[Optional, int64]`) (#2568).
+            Ty::Struct(_) if optional_layout(self.ctx, *t).is_some() => {
+                let payload = optional_layout(self.ctx, *t).map(|o| o.payload_ty);
+                match payload {
+                    Some(p) => format!("Optional[{}]", self.source_ty_name(&p)),
+                    None => self.render_ty(t),
+                }
+            }
             Ty::Struct(sid) => match self.ctx.names.get(sid as usize) {
                 Some(name) => {
                     let (base, args) = match name.split_once('$') {
