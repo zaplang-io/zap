@@ -18,6 +18,7 @@ use zapc_syntax::fstring::{self, Align, FStringPart, FormatSpec};
 use zapc_syntax::span::Span;
 
 use crate::ir::*;
+use crate::mono::method_symbol;
 
 /// The synthetic function that runs every module-level global initializer once
 /// before `main` (D-0112). Its body is the single-threaded init pre-pass, which
@@ -395,6 +396,10 @@ type CfnTargetSig = (Vec<Ty>, Ty);
 struct StructCtx {
     ids: HashMap<String, u32>,
     names: Vec<String>,
+    /// Signatures whose generic-owner bodies have yet to be requested. The
+    /// flag marks generators, which need their bodies to determine the return layout.
+    deferred_methods: HashMap<String, bool>,
+    required_methods: RefCell<HashSet<String>>,
     prelude_ids: HashSet<u32>,
     fields: Vec<Vec<(String, Ty)>>,
     /// Struct ids that are `value struct`s (value types, D-0051). A value struct
@@ -1033,6 +1038,21 @@ struct IfaceMethodLow {
 }
 
 impl StructCtx {
+    fn require_method(&self, symbol: &str) {
+        if self.deferred_methods.contains_key(symbol) {
+            self.required_methods.borrow_mut().insert(symbol.to_owned());
+        }
+    }
+
+    fn require_interface_methods(&self, owner: &str, iid: u32) {
+        if self.deferred_methods.is_empty() {
+            return;
+        }
+        for method in &self.interfaces[iid as usize].methods {
+            self.require_method(&method_symbol(owner, &method.name, 0));
+        }
+    }
+
     /// Owned `@scoped` fields of struct `sid`, in declaration order (#876,
     /// D-0159): `(field_idx, field_sid, field___exit___symbol)` for each field
     /// whose type is a `@scoped` struct. Empty for every struct that owns none
@@ -1254,25 +1274,6 @@ fn reflected_op_dunder(op: AstBin) -> Option<&'static str> {
     })
 }
 
-/// The ZIR symbol for a struct/enum method, applying the #2270 operator-overload
-/// suffixing. A struct may declare several same-named *operator* dunders (one
-/// per operand type); the first keeps the base `{ty}__{name}` symbol, and each
-/// later same-named operator dunder gets a distinct `{ty}__{name}$ov{k}` symbol
-/// (`k` = the count of earlier declarations of that name, 1, 2, …). A
-/// non-operator method, and a single operator-dunder declaration, always get the
-/// base name — so interface itables, direct method calls, reflection, and the
-/// `@derive`d dunders are untouched. `$` already separates compiler-internal
-/// symbol parts (`{Enum}$box__m`, `$gen:…`), and no code recovers the struct /
-/// method by splitting on `__`, so the suffix is collision-free.
-fn method_symbol(ty: &str, mname: &str, prior_same_name: usize) -> String {
-    let base = format!("{ty}__{mname}");
-    if prior_same_name > 0 && zapc_sema_types::is_overloadable_operator_dunder(mname) {
-        format!("{base}$ov{prior_same_name}")
-    } else {
-        base
-    }
-}
-
 /// The ordered list of ZIR symbols for an operator dunder's overload set on a
 /// struct whose base name is `{ty}__{dunder}` (#2270): the base symbol if
 /// present, then `$ov1`, `$ov2`, … as long as each is a registered signature.
@@ -1418,14 +1419,35 @@ pub fn lower_module_opts_with_types_located(
     // keep only the trait names, so a `@derive(Trait)` can be reported as
     // deferred-to-E3b (#1291) rather than "unknown derivable trait".
     let library_derivables = library_derivable_traits(&module);
-    // Monomorphize user generics to concrete declarations (I#154, D-0017/D-0064)
-    // before any id/type collection runs, so the rest of lowering and all of
-    // codegen only ever see concrete types.
-    let module = match crate::mono::monomorphize_with_types(&module, types) {
-        Ok(m) => m,
-        Err(e) => return (Module::default(), vec![e]),
-    };
-    let module = &module;
+    // Reuse lowering's actual dispatch choices to request generic-owner method
+    // bodies. Each round adds bodies, which can discover new specializations
+    // and further calls. Provisional layouts and diagnostics are discarded.
+    let mut requested = HashSet::new();
+    loop {
+        let mut deferred = HashMap::new();
+        let concrete =
+            match crate::mono::monomorphize_for_lowering(&module, types, &requested, &mut deferred)
+            {
+                Ok(m) => m,
+                Err(e) => return (Module::default(), vec![e]),
+            };
+        let (out, errors, required) =
+            lower_concrete_module(&concrete, race, types, loc, &library_derivables, deferred);
+        if required.is_empty() {
+            return (out, errors);
+        }
+        requested.extend(required);
+    }
+}
+
+fn lower_concrete_module(
+    module: &ast::Module,
+    race: bool,
+    types: &crate::mono::TypeMap,
+    loc: Option<SourceLoc>,
+    library_derivables: &HashSet<String>,
+    deferred_methods: HashMap<String, bool>,
+) -> (Module, Vec<LowerError>, HashSet<String>) {
     let mut errors = Vec::new();
     // The program's `@exception` structs (#2070), whose names are exception
     // value types (an exception object) rather than plain payload structs.
@@ -2273,6 +2295,8 @@ pub fn lower_module_opts_with_types_located(
     }
 
     let mut ctx = StructCtx {
+        deferred_methods,
+        required_methods: RefCell::default(),
         ids,
         names,
         prelude_ids,
@@ -2594,7 +2618,7 @@ pub fn lower_module_opts_with_types_located(
     // Decorators & annotations (ticket #16, D-0036). Register the signatures of
     // the methods `@derive(...)` will generate, so user calls (`u.eq(v)`) resolve
     // during body lowering, and collect the runtime-reflection metadata.
-    let deco = DecoratorPlan::collect(module, &ctx, &library_derivables, &mut errors);
+    let deco = DecoratorPlan::collect(module, &ctx, library_derivables, &mut errors);
     for (sid, traits) in &deco.derived {
         for t in traits {
             for (mname, psig, ret) in t.signatures(*sid) {
@@ -2835,6 +2859,9 @@ pub fn lower_module_opts_with_types_located(
                     let prior = *name_counts.get(&m.name).unwrap_or(&0);
                     *name_counts.entry(m.name.clone()).or_insert(0) += 1;
                     let name = method_symbol(&s.name, &m.name, prior);
+                    if ctx.deferred_methods.contains_key(&name) {
+                        continue;
+                    }
                     // A generator method (I#429) is lowered to its state struct's
                     // `__iter__`/`__next__`, not to a function named
                     // `Struct__method` — exactly like a free generator (I#67). Its
@@ -2866,6 +2893,9 @@ pub fn lower_module_opts_with_types_located(
                 if let Some(sid) = ctx.enums.get(&e.name).and_then(|i| i.sid) {
                     for m in &e.methods {
                         let name = format!("{}__{}", e.name, m.name);
+                        if ctx.deferred_methods.contains_key(&name) {
+                            continue;
+                        }
                         // An enum method generator (I#449) is lowered to its state
                         // struct's `__iter__`/`__next__` — exactly like a struct
                         // method generator (I#429). Its captured `self` (the
@@ -2899,6 +2929,9 @@ pub fn lower_module_opts_with_types_located(
                     let box_sid = ctx.ids.get(&format!("{}$box", e.name)).copied();
                     for m in &e.methods {
                         let name = format!("{}__{}", e.name, m.name);
+                        if ctx.deferred_methods.contains_key(&name) {
+                            continue;
+                        }
                         match lower_fn(m, name, None, &sigs, &ctx, &[], &[], &[]) {
                             Ok(func) => out.funcs.push(func),
                             Err(e) => errors.push(e),
@@ -3052,17 +3085,21 @@ pub fn lower_module_opts_with_types_located(
     // concrete->interface coercion (#707, D-0124), so it can place each one in the
     // renderer slot of that type's itable for `Inst::IfaceRender` dispatch.
     out.iface_renderers = std::mem::take(&mut ctx.iface_renderers.borrow_mut());
+    for symbol in out.iface_renderers.values() {
+        ctx.require_method(symbol);
+    }
+    let required = ctx.required_methods.into_inner();
 
     // Escape analysis (#839, discussion #849): lower non-escaping leaf /
     // pointer-free / finalizer-free `StructNew` and f-string `StrBuild` nodes to
     // the stack. Conservative — it only ever turns a heap allocation into a stack
     // one, so a well-formed module stays well-formed and semantics are preserved;
     // run it only when lowering produced a complete module (no errors).
-    if errors.is_empty() {
+    if required.is_empty() && errors.is_empty() {
         crate::escape::run(&mut out);
     }
 
-    (out, errors)
+    (out, errors, required)
 }
 
 /// Replace every bare `Self` type name in `t` with `self_name`, the enclosing
@@ -8723,6 +8760,23 @@ impl<'a> FnLower<'a> {
     }
 
     fn emit(&mut self, inst: Inst) {
+        if !self.ctx.deferred_methods.is_empty() {
+            match &inst {
+                Inst::Call { func, .. }
+                | Inst::Invoke { func, .. }
+                | Inst::FuncAddr { func, .. }
+                | Inst::ClosureMake { func, .. }
+                | Inst::Spawn { func, .. } => self.ctx.require_method(func),
+                Inst::IfaceMake {
+                    concrete_sid, iid, ..
+                } => {
+                    if let Some(owner) = self.ctx.names.get(*concrete_sid as usize) {
+                        self.ctx.require_interface_methods(owner, *iid);
+                    }
+                }
+                _ => {}
+            }
+        }
         self.func.blocks[self.cur as usize].insts.push(inst);
     }
 
@@ -11469,7 +11523,7 @@ impl<'a> FnLower<'a> {
                 let l = self.expr_coerced(lhs, expected, zapc_diag::ErrorCode::ZAP4021)?;
                 self.binop(*op, l, expected, r, rt)
             }
-            Expr::Binary { op, lhs, rhs, .. } => {
+            Expr::Binary { op, lhs, rhs, span } => {
                 // A dict merge operand that is a display (`a | {}`, `{} | a`,
                 // `a | {"k": 1}`, #2494) is built against the other dict's key
                 // and value kinds, so an empty `{}` or an untyped literal
@@ -11605,7 +11659,10 @@ impl<'a> FnLower<'a> {
                         Ok((d, int_ty))
                     }
                     _ => {
-                        let (d, rty) = self.binop(*op, l, lt, r, rt)?;
+                        let (d, rty) = self.binop(*op, l, lt, r, rt).map_err(|mut error| {
+                            error.span.get_or_insert(*span);
+                            error
+                        })?;
                         // #1654 / I#1677: fixed-width integer arithmetic is
                         // width-stable. The arithmetic arms compute at a 64-bit
                         // width; wrap the result back to the declared width
@@ -12313,6 +12370,7 @@ impl<'a> FnLower<'a> {
                 // struct's mangled name, so its `Type__func` is the one registered.
                 let mangled = format!("{tyname}__{name}");
                 if self.ctx.associated_fns.contains(&mangled) && self.lookup(tyname).is_none() {
+                    self.ctx.require_method(&mangled);
                     let synthetic = Expr::Name(mangled, *sp);
                     return self.call(&synthetic, args);
                 }
@@ -14810,6 +14868,12 @@ impl<'a> FnLower<'a> {
         mangled: String,
         args: &[ast::Arg],
     ) -> Result<(Value, Ty), LowerError> {
+        self.ctx.require_method(&mangled);
+        if self.ctx.deferred_methods.get(&mangled) == Some(&true) {
+            // A generator has no usable return layout until its yields are
+            // specialized. Retry this caller after discovering the real layout.
+            return Err(err("generator method body awaiting specialization"));
+        }
         // A generator method call `obj.gen(args)` (I#429) constructs the
         // compiler-generated state struct rather than calling a function; its body
         // was compiled into the state struct's `__next__` (like a free generator,

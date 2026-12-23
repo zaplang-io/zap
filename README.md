@@ -251,6 +251,10 @@ that every feature is complete on every target. The authoritative per-feature
 status is in [`docs/STABILITY.md`](docs/STABILITY.md); documented behavior is in
 [`SPEC.md`](SPEC.md).
 
+Generic structs and enums specialize method bodies on demand. A concrete type
+can be used even when one of its unused methods needs an operation its type
+argument does not support. See [generics](SPEC.md#47-generics-d-0017).
+
 The `json` module decodes UTF-8 input into `JsonValue`, with exact
 integers, optional exact decimals, and positioned `JSONDecodeError`
 diagnostics. Use `json.dumps(value, indent=2, sort_keys=True)` for DOM or

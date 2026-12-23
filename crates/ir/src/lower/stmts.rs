@@ -699,7 +699,9 @@ impl<'a> FnLower<'a> {
             ));
         }
         let mangled = format!("{}__{}", self.ctx.names[sid as usize], name);
-        if self.ctx.generators.contains_key(&mangled) {
+        if self.ctx.generators.contains_key(&mangled)
+            || self.ctx.deferred_methods.get(&mangled) == Some(&true)
+        {
             return Err(err_code(
                 zapc_diag::ErrorCode::ZAP5076,
                 format!("spawn of a generator method '{name}' is not supported"),

@@ -471,8 +471,12 @@ Experimental contract in §15. A `complex` **value** element (a `list`, `dict`
 value, or `channel` element) is supported (#928) — stored as a heap `complex`,
 rendered `(re±imj)`, read back as `complex`; `complex` as a hashed dict/set *key*
 and `bigint` collection elements remain unsupported.
-User-defined generics (monomorphized) are staged in later; the syntax is
-reserved now:
+User-defined generic functions, structs, and enums are monomorphized. A
+generic struct or enum instance specializes a method body when compiled code
+references it through a call, an implicit protocol operation, or an interface
+table. The compiler checks type-argument-dependent operations in the body when
+it specializes the method. A generator method on a concrete instance returns
+an iterator over its yielded values.
 
 ```python
 def map[T, U](xs: list[T], f: fn(T) -> U) -> list[U]:

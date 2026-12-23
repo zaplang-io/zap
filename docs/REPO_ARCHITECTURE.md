@@ -56,6 +56,11 @@ build/test on any host. Only `zapc_codegen` needs LLVM.
  native executable
 ```
 
+Lowering can request more monomorphized method bodies after it resolves calls,
+function addresses, and interface tables. It repeats specialization and
+lowering until all referenced bodies are available. Generic method signatures
+are available during dispatch resolution, including unselected overloads.
+
 - Front-end entry points: `tokenize` ([lexer.rs:42](../crates/syntax/src/lexer.rs)),
   `parse` ([parser.rs:32](../crates/syntax/src/parser.rs)),
   `check` ([sema/lib.rs:92](../crates/sema/src/lib.rs)),

@@ -7288,7 +7288,7 @@ impl Checker {
                                 sig.ret = Ty::Named(gen_name.clone(), vec![]);
                             }
                         }
-                        self.set_generic_generator_ret(&format!("{name}.{}", m.name), gen_name);
+                        self.set_method_generator_ret(name, &m.name, gen_name);
                     }
                 }
                 // Enum method generators (I#449): a `self`-bearing method on a
@@ -7312,7 +7312,7 @@ impl Checker {
                                 sig.ret = Ty::Named(gen_name.clone(), vec![]);
                             }
                         }
-                        self.set_generic_generator_ret(&format!("{name}.{}", m.name), gen_name);
+                        self.set_method_generator_ret(name, &m.name, gen_name);
                     }
                 }
                 _ => {}
@@ -7327,6 +7327,18 @@ impl Checker {
         if let Some(info) = self.generic_fns.get_mut(key) {
             info.ret = Ty::Named(gen_name, vec![]);
         }
+    }
+
+    fn set_method_generator_ret(&mut self, owner: &str, method: &str, gen_name: String) {
+        // Calls on a concrete generic owner see its un-erased method surface.
+        if let Some(sig) = self
+            .generic_type_surface
+            .get_mut(owner)
+            .and_then(|surface| surface.methods.get_mut(method))
+        {
+            sig.ret = Ty::Named(gen_name.clone(), vec![]);
+        }
+        self.set_generic_generator_ret(&format!("{owner}.{method}"), gen_name);
     }
 
     /// Insert the synthetic iterator `StructInfo` for a generator's state type

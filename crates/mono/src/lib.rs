@@ -136,6 +136,30 @@ pub fn monomorphize_with_types(module: &Module, types: &TypeMap) -> Result<Modul
     Mono::new(module, types).run()
 }
 
+/// Specialize the requested generic-owner method bodies. Other methods on
+/// concrete owners contribute signatures so lowering can resolve overloads,
+/// protocol calls and interface slots before requesting their bodies.
+pub fn monomorphize_for_lowering(
+    module: &Module,
+    types: &TypeMap,
+    requested_bodies: &HashSet<String>,
+    deferred_methods: &mut HashMap<String, bool>,
+) -> Result<Module, LowerError> {
+    let mut mono = Mono::new(module, types);
+    mono.method_bodies = Some((requested_bodies, deferred_methods));
+    mono.run()
+}
+
+/// ZIR name for an operator overload or ordinary method on a concrete owner.
+pub fn method_symbol(owner: &str, method: &str, prior_same_name: usize) -> String {
+    let base = format!("{owner}__{method}");
+    if prior_same_name > 0 && zapc_sema_types::is_overloadable_operator_dunder(method) {
+        format!("{base}$ov{prior_same_name}")
+    } else {
+        base
+    }
+}
+
 /// A concrete (fully type-param-free) type, the result of the pass's focused
 /// inferer. `Ty` wraps an ordinary concrete `ast::Type`; `NoneLit` is the bare
 /// `None` literal awaiting a sink; `Unknown` is anything the inferer cannot type
@@ -397,6 +421,9 @@ struct Mono<'a> {
     spec_methods: HashMap<String, Vec<Function>>,
     requested_methods: HashSet<String>,
     method_worklist: Vec<MethodInst>,
+    /// Requested body symbols and the deferred symbols discovered on this pass.
+    /// A deferred symbol's flag records whether its original body is a generator.
+    method_bodies: Option<(&'a HashSet<String>, &'a mut HashMap<String, bool>)>,
     /// The module's items (snapshot) and span, so `run` can iterate without
     /// re-borrowing the source module while mutating `self`.
     src_items: Vec<Item>,
@@ -1408,6 +1435,7 @@ impl<'a> Mono<'a> {
             spec_methods: HashMap::new(),
             requested_methods: HashSet::new(),
             method_worklist: Vec::new(),
+            method_bodies: None,
             src_items: module.items.clone(),
             span: module.span,
             cur_subst: HashMap::new(),
@@ -2427,11 +2455,15 @@ impl Mono<'_> {
                 fields.push(self.rewrite_field(f)?);
             }
             let mut methods = Vec::with_capacity(s.methods.len());
+            let mut name_counts = HashMap::new();
             for m in &s.methods {
                 // Generic methods (their own type parameters) are specialized on
                 // demand per call site (I#161), not emitted eagerly here.
                 if m.generics.is_empty() {
-                    methods.push(self.rewrite_fn(m, Some(self_ty.clone()))?);
+                    let count = name_counts.entry(m.name.as_str()).or_insert(0);
+                    let symbol = method_symbol(&mangled, &m.name, *count);
+                    *count += 1;
+                    methods.push(self.rewrite_owner_method(m, &self_ty, symbol)?);
                 }
             }
             let spec = StructDef {
@@ -2464,7 +2496,8 @@ impl Mono<'_> {
             for m in &e.methods {
                 // Generic enum methods are specialized on demand (I#161).
                 if m.generics.is_empty() {
-                    methods.push(self.rewrite_fn(m, Some(self_ty.clone()))?);
+                    let symbol = method_symbol(&mangled, &m.name, 0);
+                    methods.push(self.rewrite_owner_method(m, &self_ty, symbol)?);
                 }
             }
             let spec = EnumDef {
@@ -2769,6 +2802,31 @@ impl Mono<'_> {
         self_ty: Option<Type>,
         out_name: Option<String>,
     ) -> Result<Function, LowerError> {
+        self.rewrite_fn_parts(f, self_ty, out_name, true)
+    }
+
+    fn rewrite_owner_method(
+        &mut self,
+        method: &Function,
+        self_ty: &Type,
+        symbol: String,
+    ) -> Result<Function, LowerError> {
+        if let Some((requested, deferred)) = &mut self.method_bodies {
+            if !requested.contains(&symbol) {
+                deferred.insert(symbol, zapc_syntax::genanalysis::is_generator(method));
+                return self.rewrite_fn_parts(method, Some(self_ty.clone()), None, false);
+            }
+        }
+        self.rewrite_fn(method, Some(self_ty.clone()))
+    }
+
+    fn rewrite_fn_parts(
+        &mut self,
+        f: &Function,
+        self_ty: Option<Type>,
+        out_name: Option<String>,
+        include_body: bool,
+    ) -> Result<Function, LowerError> {
         let saved_ret = self.cur_ret.take();
         self.cur_ret = f.ret.as_ref().map(|t| self.apply_subst(t));
 
@@ -2803,13 +2861,24 @@ impl Mono<'_> {
                     np.ty = Some(self.rewrite_type(t));
                 }
             }
-            if let Some(d) = &p.default {
-                np.default = Some(self.rw(d, &mut env)?);
+            if include_body {
+                if let Some(d) = &p.default {
+                    np.default = Some(self.rw(d, &mut env)?);
+                }
+            } else {
+                np.default = None;
             }
             params.push(np);
         }
         let ret = f.ret.as_ref().map(|t| self.rewrite_type(t));
-        let body = self.rewrite_block(&f.body, &mut env)?;
+        let body = if include_body {
+            self.rewrite_block(&f.body, &mut env)?
+        } else {
+            Block {
+                stmts: Vec::new(),
+                span: f.body.span,
+            }
+        };
         env.pop();
         env.pop();
 
