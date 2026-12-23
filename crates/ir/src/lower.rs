@@ -9766,7 +9766,7 @@ impl<'a> FnLower<'a> {
         let push = format!("zap_list_push_{}", elem.val_suffix());
         for (v, vt) in overflow {
             let v = self.coerce(*v, *vt, elem.ty());
-            let v = self.box_if_value(v, elem.ty());
+            let v = self.box_iface_or_value(v, elem.ty());
             self.emit(Inst::Call {
                 dest: None,
                 func: push.clone(),
@@ -9797,7 +9797,7 @@ impl<'a> FnLower<'a> {
             };
             self.iterate_list(items, se, |s, v, vt| {
                 let v = s.coerce(v, vt, elem.ty());
-                let v = s.box_if_value(v, elem.ty());
+                let v = s.box_iface_or_value(v, elem.ty());
                 s.emit(Inst::Call {
                     dest: None,
                     func: push.clone(),
@@ -9846,7 +9846,7 @@ impl<'a> FnLower<'a> {
                 bytes: nm.as_bytes().to_vec(),
             });
             let v = self.coerce(*v, *vt, vk.ty());
-            let v = self.box_if_value(v, vk.ty());
+            let v = self.box_iface_or_value(v, vk.ty());
             self.emit(Inst::Call {
                 dest: None,
                 func: setf.clone(),
@@ -9880,6 +9880,21 @@ impl<'a> FnLower<'a> {
             }
         }
         v
+    }
+
+    /// Box a value stored into a collection slot: [`Self::box_if_value`], plus
+    /// a null-guarded heap copy of an interface pair (#2562). An interface
+    /// value is a `{data, itable}` pair that may live on a stack alloca, so a
+    /// list element, dict value, variadic `*args` element or `**kwargs` value
+    /// must own a heap copy or it dangles once the building frame returns; a
+    /// `None` interface stays the null word.
+    fn box_iface_or_value(&mut self, v: Value, ty: Ty) -> Value {
+        match ty {
+            Ty::Struct(sid) if self.ctx.iid_of_fat_sid(sid).is_some() => {
+                self.copy_nullable_struct(v, sid)
+            }
+            _ => self.box_if_value(v, ty),
+        }
     }
 
     /// Copy an inline (register / `sret`) value aggregate onto the heap unless
@@ -9951,8 +9966,10 @@ impl<'a> FnLower<'a> {
             if sid == self.ctx.any_sid {
                 return self.copy_value_struct(v, sid);
             }
+            // A `None` interface element (D-0014) stays the null word rather
+            // than being copied through a null pair (#2562).
             if self.ctx.iid_of_fat_sid(sid).is_some() {
-                return self.copy_value_struct(v, sid);
+                return self.copy_nullable_struct(v, sid);
             }
         }
         self.box_if_value(v, ty)
@@ -12681,6 +12698,30 @@ impl<'a> FnLower<'a> {
                         // print(..., file=writer) (#1811): one `writer.write(text)`
                         // call, then `writer.flush()` when flush=True — so a
                         // buffered writer's own buffer orders the output.
+                        //
+                        // A `None` writer (a nullable struct or interface value,
+                        // D-0014) means standard output, as in Python's
+                        // `print(..., file=None)`, rather than a method call
+                        // through null (#2562).
+                        let is_none = self.new_value(Ty::I1);
+                        self.emit(Inst::IsNull {
+                            dest: is_none,
+                            val: obj,
+                        });
+                        let stdout_b = self.new_block();
+                        let writer_b = self.new_block();
+                        let joined_b = self.new_block();
+                        self.set_term(Term::BrIf {
+                            cond: is_none,
+                            then_bb: stdout_b,
+                            else_bb: writer_b,
+                        });
+                        self.position(stdout_b);
+                        let fd = self.iconst(Ty::I64, 1);
+                        let flush = flush_v.unwrap_or_else(|| self.iconst(Ty::I64, 0));
+                        self.throwing_call(None, "zap_print_options", vec![fd, acc, flush]);
+                        self.ensure_br(joined_b);
+                        self.position(writer_b);
                         self.call_writer_method(obj, sid, "write", vec![acc])?;
                         if let Some(f) = flush_v {
                             let then_b = self.new_block();
@@ -12703,6 +12744,8 @@ impl<'a> FnLower<'a> {
                             self.set_term(Term::Br(done_b));
                             self.position(done_b);
                         }
+                        self.ensure_br(joined_b);
+                        self.position(joined_b);
                         return Ok((self.iconst(NONE_TY, 0), NONE_TY));
                     }
                     let fd = file_v.unwrap_or_else(|| self.iconst(Ty::I64, 1));
@@ -14321,7 +14364,7 @@ impl<'a> FnLower<'a> {
                     for a in args.iter().skip(vi) {
                         let (v, vt) = self.expr(&a.value)?;
                         let v = self.coerce(v, vt, elem.ty());
-                        let v = self.box_if_value(v, elem.ty());
+                        let v = self.box_iface_or_value(v, elem.ty());
                         self.emit(Inst::Call {
                             dest: None,
                             func: push.clone(),
@@ -14639,6 +14682,18 @@ impl<'a> FnLower<'a> {
             // Dynamic dispatch through an interface value (D-0016): the receiver
             // is an interface fat pointer, not a concrete struct.
             if let Some(iid) = self.ctx.iid_of_fat_sid(sid) {
+                // Interfaces are nullable references (D-0014): dispatch loads
+                // the itable through the pair, so a `None` receiver raises a
+                // located `NullReferenceError` here (#1489/#1493, #2562)
+                // instead of dereferencing null.
+                let owner = self.ctx.interfaces[iid as usize].name.clone();
+                self.null_deref_guard(
+                    recv,
+                    NullDerefSite::MethodReceiver,
+                    Some(name),
+                    Some(&owner),
+                    *span,
+                );
                 return self.lower_iface_call(recv, iid, name, args);
             }
             // A method call on a null non-`Optional` reference-struct receiver
@@ -22705,7 +22760,7 @@ impl<'a> FnLower<'a> {
                 let (v, vt) = self.expr_collection_context(value, self.elem_ty(elem))?;
                 self.check_index_value(vt, elem, true)?;
                 let v = self.coerce(v, vt, elem.ty());
-                let v = self.box_if_value(v, elem.ty());
+                let v = self.box_iface_or_value(v, elem.ty());
                 // --race (#684): a write of a shared heap list element, keyed on
                 // (list header, index).
                 self.emit_race_elem(bv, iv, "list element", true, span);
@@ -22730,7 +22785,7 @@ impl<'a> FnLower<'a> {
                 let (v, vt) = self.expr_collection_context(value, self.elem_ty(vk))?;
                 self.check_index_value(vt, vk, false)?;
                 let v = self.coerce(v, vt, vk.ty());
-                let v = self.box_if_value(v, vk.ty());
+                let v = self.box_iface_or_value(v, vk.ty());
                 let kfns = self.key_fn_args(kk)?;
                 let mut cargs = vec![bv, kv, v];
                 cargs.extend_from_slice(&kfns);
@@ -23208,7 +23263,7 @@ impl<'a> FnLower<'a> {
                 let iv = self.coerce_index(iv, it);
                 self.check_index_value(vt, elem, true)?;
                 let v = self.coerce(v, vt, elem.ty());
-                let v = self.box_if_value(v, elem.ty());
+                let v = self.box_iface_or_value(v, elem.ty());
                 // --race (#684): a write of a shared heap list element (chained).
                 self.emit_race_elem(bv, iv, "list element", true, span);
                 self.emit(Inst::Call {
@@ -23227,7 +23282,7 @@ impl<'a> FnLower<'a> {
                 let kv = self.box_elem_for_store(kv, kk.ty());
                 self.check_index_value(vt, vk, false)?;
                 let v = self.coerce(v, vt, vk.ty());
-                let v = self.box_if_value(v, vk.ty());
+                let v = self.box_iface_or_value(v, vk.ty());
                 let kfns = self.key_fn_args(kk)?;
                 let mut cargs = vec![bv, kv, v];
                 cargs.extend_from_slice(&kfns);

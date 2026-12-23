@@ -116,18 +116,19 @@ impl<'a> FnLower<'a> {
                     // this guard only keeps lowering from ever emitting an
                     // `IfaceMake` codegen cannot resolve.
                     if self.ctx.iid_of_fat_sid(from_sid).is_none() && !target_is_capability {
-                        let data = if self.ctx.is_value_struct(from_sid) {
-                            self.copy_value_struct(v, from_sid)
+                        let dest = if self.ctx.is_value_struct(from_sid) {
+                            let data = self.copy_value_struct(v, from_sid);
+                            let dest = self.new_value(to);
+                            self.emit(Inst::IfaceMake {
+                                dest,
+                                data,
+                                iid,
+                                concrete_sid: from_sid,
+                            });
+                            dest
                         } else {
-                            v
+                            self.iface_make_nullable(v, from_sid, iid, to)
                         };
-                        let dest = self.new_value(to);
-                        self.emit(Inst::IfaceMake {
-                            dest,
-                            data,
-                            iid,
-                            concrete_sid: from_sid,
-                        });
                         // Synthesize and record the concrete type's Display
                         // renderer (#707, D-0124) so codegen can place it in the
                         // renderer slot of this `(concrete, iid)` itable — letting
@@ -610,5 +611,72 @@ impl<'a> FnLower<'a> {
             });
             d
         }
+    }
+
+    /// Is `sid` a plain nullable heap reference struct, whose `None` is the null
+    /// pointer (D-0014)? Excludes value structs (never null), a monomorphized
+    /// `Optional` (its `None` is its own value), and a tier-3 sum enum (a unit
+    /// variant is physically a null pointer but is a real value, not `None`).
+    pub(super) fn is_nullable_ref_struct(&self, sid: u32) -> bool {
+        let name = &self.ctx.names[sid as usize];
+        !self.ctx.is_value_struct(sid)
+            && name != "Optional"
+            && !name.starts_with("Optional$")
+            && !self.ctx.enums.values().any(|e| e.sid == Some(sid))
+            && self.ctx.iid_of_fat_sid(sid).is_none()
+    }
+
+    /// Widen a reference-struct conformer `data` to interface `iid` (#2562).
+    /// `None` is `None` at every reference type (D-0014), so a null `data`
+    /// widens to the null interface value (`r is None` holds and a method call
+    /// raises `NullReferenceError`) rather than to a non-null pair whose `data`
+    /// word is null. A conformer this block just built is never null and widens
+    /// directly; a tier-3 enum (whose unit variant is a null-pointer value) and
+    /// a value struct (never null) also widen directly.
+    pub(super) fn iface_make_nullable(
+        &mut self,
+        data: Value,
+        from_sid: u32,
+        iid: u32,
+        to: Ty,
+    ) -> Value {
+        if !self.is_nullable_ref_struct(from_sid) || self.is_fresh_heap_struct(data) {
+            let dest = self.new_value(to);
+            self.emit(Inst::IfaceMake {
+                dest,
+                data,
+                iid,
+                concrete_sid: from_sid,
+            });
+            return dest;
+        }
+        let slot = self.alloca(to);
+        let null = self.new_value(to);
+        self.emit(Inst::NullConst { dest: null });
+        self.store(slot, null);
+        let is_null = self.new_value(Ty::I1);
+        self.emit(Inst::IsNull {
+            dest: is_null,
+            val: data,
+        });
+        let make = self.new_block();
+        let done = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: is_null,
+            then_bb: done,
+            else_bb: make,
+        });
+        self.position(make);
+        let dest = self.new_value(to);
+        self.emit(Inst::IfaceMake {
+            dest,
+            data,
+            iid,
+            concrete_sid: from_sid,
+        });
+        self.store(slot, dest);
+        self.set_term(Term::Br(done));
+        self.position(done);
+        self.load(slot, to)
     }
 }

@@ -1,0 +1,44 @@
+42
+42
+1
+2
+7
+True
+True
+False
+True
+5
+True
+None
+None
+<None>
+caught read
+caught read as Exception
+-1
+8
+True
+Holder(item=None)
+9
+True
+True
+4
+True
+10
+True
+[None, None, Measure(number=10), None]
+True
+True
+11
+True
+True
+True
+True
+12
+52
+13
+14
+15
+16
+True
+to stdout
+flushed
