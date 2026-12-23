@@ -165,7 +165,30 @@ impl<'a> FnLower<'a> {
                     return Ok(b);
                 }
                 if let Some(iid) = self.ctx.iid_of_fat_sid(sid) {
-                    return self.render_iface_value(v, iid);
+                    // A `None` interface value (D-0014) renders as `None`, like
+                    // a `None` `Optional`, instead of loading the renderer slot
+                    // through a null pair (#2562).
+                    let slot = self.alloca(Ty::Ptr);
+                    let none_str = self.strconst("None");
+                    self.store(slot, none_str);
+                    let is_none = self.new_value(Ty::I1);
+                    self.emit(Inst::IsNull {
+                        dest: is_none,
+                        val: v,
+                    });
+                    let some_bb = self.new_block();
+                    let join_bb = self.new_block();
+                    self.set_term(Term::BrIf {
+                        cond: is_none,
+                        then_bb: join_bb,
+                        else_bb: some_bb,
+                    });
+                    self.position(some_bb);
+                    let rendered = self.render_iface_value(v, iid)?;
+                    self.store(slot, rendered);
+                    self.set_term(Term::Br(join_bb));
+                    self.position(join_bb);
+                    return Ok(self.load(slot, Ty::Ptr));
                 }
                 return self.struct_to_str(sid, v, matches!(mode, RenderMode::Repr));
             }
