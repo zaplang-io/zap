@@ -159,8 +159,17 @@ impl<'a> FnLower<'a> {
                 } = target
                 {
                     // Sliced assignment target `xs[lo:hi:step] = ys` (#1005).
-                    let (rv, rt) = self.expr(value)?;
+                    // A right-hand display is built against the target list's
+                    // type, so its elements convert like a list display's
+                    // (an int into a float list, `T` into `Optional[T]`;
+                    // #2558). The target base is only looked up, not evaluated,
+                    // so the right-hand side still runs first.
+                    let (rv, rt) = match self.assignment_target_ty(base) {
+                        Some(lt @ Ty::List(_)) => self.expr_collection_context(value, lt)?,
+                        _ => self.expr(value)?,
+                    };
                     self.store_slice(base, lo.as_deref(), hi.as_deref(), step.as_deref(), rv, rt)
+                        .map_err(|e| locate(e, expr_span(value)))
                 } else {
                     Err(err(
                         "only variable, field, index, and slice assignment are supported by \

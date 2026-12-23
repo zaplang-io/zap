@@ -273,9 +273,10 @@ impl<'a> FnLower<'a> {
         let (v, vt) = self.expr(e)?;
         let (v, vt) = self.lift_optional_member(v, vt, elem);
         if !self.key_member_ok(vt, elem, elem_kind(vt, &self.ctx.nested)?) {
-            return Err(err(format!(
-                "set.{name}() argument has the wrong element type for this set"
-            )));
+            return Err(err_at(
+                format!("set.{name}() argument has the wrong element type for this set"),
+                expr_span(e),
+            ));
         }
         Ok(self.coerce_probe_key(v, vt, elem))
     }
@@ -328,9 +329,16 @@ impl<'a> FnLower<'a> {
                 return self.set_for_each(v, elem, |l, w| l.set_add_word(s, elem, w));
             }
         }
+        let span = expr_span(e);
         self.iterate_value(v, t, |l, x, xt| {
+            // A bare `T` member of a `set[Optional[T]]` operand is wrapped in
+            // `Some` (#2486, #2558).
+            let (x, xt) = l.lift_optional_member(x, xt, elem);
             if !l.key_member_ok(xt, elem, elem_kind(xt, &l.ctx.nested)?) {
-                return Err(err("set operand element has the wrong type for this set"));
+                return Err(err_at(
+                    "set operand element has the wrong type for this set",
+                    span,
+                ));
             }
             let x = l.coerce_key_member(x, xt, elem);
             l.set_add_word(s, elem, x)
@@ -347,9 +355,16 @@ impl<'a> FnLower<'a> {
             }
         }
         let tmp = self.set_new_typed(elem);
+        let span = expr_span(e);
         self.iterate_value(v, t, |l, x, xt| {
+            // A bare `T` member of a `set[Optional[T]]` operand is wrapped in
+            // `Some` (#2486, #2558).
+            let (x, xt) = l.lift_optional_member(x, xt, elem);
             if !l.key_member_ok(xt, elem, elem_kind(xt, &l.ctx.nested)?) {
-                return Err(err("set operand element has the wrong type for this set"));
+                return Err(err_at(
+                    "set operand element has the wrong type for this set",
+                    span,
+                ));
             }
             let x = l.coerce_key_member(x, xt, elem);
             l.set_add_word(tmp, elem, x)
