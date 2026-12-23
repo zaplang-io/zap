@@ -42,8 +42,9 @@ Generator methods on generic owners retain the synthetic iterator type in the
 checker’s generic method surface (#2582). A call requests the generator body
 before lowering the iterator state, whose element type comes from the
 specialized yields. Generator calls evaluate explicit arguments in source order
-and fill omitted parameters before constructing the state (#2585). A generator
-default can refer to earlier parameters.
+and fill omitted parameters before constructing the state (#2585). Generator
+defaults use the same scope as other default expressions. Whether a default
+can refer to an earlier parameter is decided for every call path in #2596.
 
 Associated functions on generic owners use the same concrete signatures and
 worklist. The caller can write owner arguments explicitly or infer them from

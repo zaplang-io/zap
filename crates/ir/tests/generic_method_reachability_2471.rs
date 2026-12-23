@@ -710,7 +710,7 @@ fn generator_calls_fill_defaults_and_reorder_named_captures() {
 struct Box[T]:
     T value
 
-    def items(self, int64 first = 2, int64 second = first + 1):
+    def items(self, int64 first = 2, int64 second = 3):
         for i in range(first + second):
             yield self.value
 
@@ -737,6 +737,36 @@ def main():
         print(value)
 ",
     );
+}
+
+#[test]
+fn generator_defaults_follow_the_ordinary_default_scope() {
+    // Default-expression scoping is not settled (#2596). Until it is, a
+    // generator default cannot name an earlier parameter, exactly like an
+    // ordinary function's default. Both call paths must report the same error.
+    for (decl, call) in [
+        (
+            "def total(int64 first, int64 second = first) -> int64:\n    return first + second\n",
+            "    print(total(2))\n",
+        ),
+        (
+            "def total(int64 first, int64 second = first):\n    yield first + second\n",
+            "    for value in total(2):\n        print(value)\n",
+        ),
+        (
+            "struct Box[T]:\n    T value\n\n    def total(self, int64 first, int64 second = first):\n        yield first + second\n",
+            "    Box[str] box = Box(\"item\")\n    for value in box.total(2):\n        print(value)\n",
+        ),
+    ] {
+        let src = format!("{decl}\ndef main():\n{call}");
+        let (_, errors) = lower(&src);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("unknown variable 'first'")),
+            "{src}\n{errors:?}"
+        );
+    }
 }
 
 #[test]

@@ -480,7 +480,7 @@ diagnostics unrelated to the type arguments. Growing polymorphic recursion can
 exceed the compiler's specialization limits and produces a located error.
 A generator method on a concrete instance returns an iterator over its yielded
 values and fills omitted arguments before constructing the iterator state.
-Generator defaults can refer to earlier parameters.
+Generator defaults follow the same scoping rule as other defaults (#2596).
 
 An associated function on a generic struct or enum can use explicit owner
 arguments, as in `Box[int64].make(3)`. A bare call such as `Box.make(3)` can

@@ -9544,7 +9544,6 @@ impl<'a> FnLower<'a> {
         pinfo: &[ParamInfo],
         args: &[ast::Arg],
         specialized: bool,
-        bind_prior_params: bool,
         pty_at: impl Fn(usize) -> Option<Ty>,
     ) -> Result<Vec<Value>, LowerError> {
         let mut results: Vec<Option<Value>> = (0..plan.len()).map(|_| None).collect();
@@ -9564,38 +9563,13 @@ impl<'a> FnLower<'a> {
         }
         // Omitted defaults, evaluated after every explicit argument (D-0038), in
         // parameter order.
-        let last_default = bind_prior_params
-            .then(|| {
-                plan.iter()
-                    .rposition(|slot| matches!(slot, ArgSlot::Default(_)))
-            })
-            .flatten();
-        if last_default.is_some() {
-            self.push_scope();
-        }
-        let defaults: Result<(), LowerError> = (|| {
-            for (i, slot) in plan.iter().enumerate() {
-                if let ArgSlot::Default(p) = slot {
-                    let def = pinfo[*p].default.as_ref().unwrap();
-                    let v = self.lower_arg_expr_with_contract(def, pty_at(i), specialized)?;
-                    results[i] = Some(v);
-                }
-                // Generator defaults can read earlier parameters, including an
-                // earlier default. Do not expose these names to explicit arguments.
-                if last_default.is_some_and(|last| i < last) {
-                    let value = results[i].expect("earlier argument is assembled");
-                    let ty = self.func.value_types[value as usize];
-                    let binding = self.alloca(ty);
-                    self.store(binding, value);
-                    self.declare(&pinfo[i].name, binding, ty);
-                }
+        for (i, slot) in plan.iter().enumerate() {
+            if let ArgSlot::Default(p) = slot {
+                let def = pinfo[*p].default.as_ref().unwrap();
+                let v = self.lower_arg_expr_with_contract(def, pty_at(i), specialized)?;
+                results[i] = Some(v);
             }
-            Ok(())
-        })();
-        if last_default.is_some() {
-            self.pop_scope();
         }
-        defaults?;
         Ok(results
             .into_iter()
             .map(|v| v.expect("plan_call_args fills every parameter slot"))
@@ -14456,9 +14430,8 @@ impl<'a> FnLower<'a> {
                     // its written position (D-0051). An omitted parameter's
                     // default is lowered fresh (recomputed per call — D-0038),
                     // after every explicit argument.
-                    let vals = self.lower_plan_argvals(&plan, pinfo, args, false, false, |i| {
-                        ptys.get(i).copied()
-                    })?;
+                    let vals = self
+                        .lower_plan_argvals(&plan, pinfo, args, false, |i| ptys.get(i).copied())?;
                     argvals.extend(vals);
                 } else if let Some(vi) = ctx
                     .call_params
@@ -14989,7 +14962,7 @@ impl<'a> FnLower<'a> {
             // is parameter type `ptys[i + 1]` (the recorded metadata drops the
             // implicit `self`). Omitted defaults run fresh after every explicit
             // argument (D-0038).
-            let vals = self.lower_plan_argvals(&plan, pinfo, args, specialized, false, |i| {
+            let vals = self.lower_plan_argvals(&plan, pinfo, args, specialized, |i| {
                 ptys.get(i + 1).copied()
             })?;
             argvals.extend(vals);
@@ -16360,9 +16333,7 @@ impl<'a> FnLower<'a> {
             let fname = format!("{}.{name}", iface_info_name(&self.ctx.interfaces, iid));
             let plan = plan_call_args(&fname, &msig.pinfo, args)?;
             let ptys = msig.params.clone();
-            self.lower_plan_argvals(&plan, &msig.pinfo, args, false, false, |i| {
-                ptys.get(i).copied()
-            })?
+            self.lower_plan_argvals(&plan, &msig.pinfo, args, false, |i| ptys.get(i).copied())?
         } else {
             let mut argvals = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
@@ -16631,7 +16602,7 @@ impl<'a> FnLower<'a> {
         let offset = usize::from(receiver.is_some());
         let params = &self.ctx.call_params[&gi.name];
         let plan = plan_call_args(&gi.name, params, args)?;
-        let values = self.lower_plan_argvals(&plan, params, args, false, true, |i| {
+        let values = self.lower_plan_argvals(&plan, params, args, false, |i| {
             gi.vars.get(i + offset).map(|(_, ty)| *ty)
         })?;
         let sid = gi.sid;
