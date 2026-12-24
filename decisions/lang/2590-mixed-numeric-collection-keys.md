@@ -42,3 +42,6 @@ Char/str keys and tuple keys with compatible text fields use the
 [#2559 text conversion](2541-char-str-value-comparison.md).
 The `issubset`, `issuperset`, and `isdisjoint` methods use these same probes
 for set and iterable operands (#2604).
+They can widen either input to `Hashable` or a compatible exception key type.
+For example, `set[int64].issubset(set[Hashable])` and its mirrored
+`issuperset` call box the same concrete keys.

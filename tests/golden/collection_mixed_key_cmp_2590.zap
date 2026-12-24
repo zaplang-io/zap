@@ -48,6 +48,24 @@ def set_comparisons():
     assert empty_ints.issubset(strings) and strings.issuperset(empty_ints)
     assert ints.issuperset([])
 
+def hashable_predicates():
+    set[Hashable] mixed = {1, "x"}
+    set[int64] one = {1}
+    set[int64] two = {2}
+    set[int64] empty = set[int64]()
+    list[Hashable] items = [1, "x"]
+
+    assert mixed.issuperset(one) and one.issubset(mixed)
+    assert not (mixed.issubset(one) or one.issuperset(mixed))
+    assert not (mixed.issuperset(two) or two.issubset(mixed))
+    assert not (mixed.isdisjoint(one) or one.isdisjoint(mixed))
+    assert mixed.isdisjoint(two) and two.isdisjoint(mixed)
+    assert mixed.issuperset(empty) and empty.issubset(mixed)
+    assert mixed.isdisjoint(empty) and empty.isdisjoint(mixed)
+    assert one.issubset(items) and not one.issuperset(items)
+    assert not one.isdisjoint(items) and two.isdisjoint(items)
+    assert len(mixed) == 2 and len(one) == 1 and len(items) == 2
+
 def word_keys():
     set[bool] zero_one = {True, False}
     set[int64] ints = {0, 1}
@@ -178,6 +196,7 @@ def wrapped_comparisons():
 
 def main():
     set_comparisons()
+    hashable_predicates()
     word_keys()
     numeric_boundaries()
     dict_comparisons()

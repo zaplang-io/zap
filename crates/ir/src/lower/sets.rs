@@ -172,6 +172,22 @@ impl<'a> FnLower<'a> {
                 };
                 let (other, other_elem) =
                     self.set_predicate_operand(source, elem).map_err(locate)?;
+                let recv_ty = self.elem_read_ty(elem);
+                // Reverse widening relies on a built-in capability check or
+                // a known exception subtype. User interfaces need conformance.
+                let reverse_widening = self.set_predicate_key_can_widen(recv_ty, elem, other_elem)
+                    && (is_boxable_hashable_primitive(recv_ty)
+                        || self.exc_elem_compatible(recv_ty, other_elem));
+                let (recv, elem) = if reverse_widening {
+                    let (widened, _) = self
+                        .collect_set(source, Some(other_elem), |s, add| {
+                            s.iterate_value(recv, Ty::Set(elem), add)
+                        })
+                        .map_err(locate)?;
+                    (widened, other_elem)
+                } else {
+                    (recv, elem)
+                };
                 let (x, xelem, y, yelem) = if name == "issubset" {
                     (recv, elem, other, other_elem)
                 } else {
@@ -364,19 +380,22 @@ impl<'a> FnLower<'a> {
         Ok(tmp)
     }
 
-    /// Membership predicates keep the iterable's numeric key kind for exact
-    /// matching. Interface and exception keys can widen to the receiver type.
+    /// Preserve numeric key kinds so their probes can check for exact matches.
+    fn set_predicate_key_can_widen(&self, ty: Ty, from: Elem, to: Elem) -> bool {
+        from != to
+            && (self.conforms_to_iface_elem(ty, to, from) || self.exc_elem_compatible(ty, to))
+    }
+
+    /// Collect a non-set iterable and widen its keys to the receiver's type
+    /// when possible. The caller handles widening in the opposite direction.
     fn set_predicate_operand(
         &mut self,
         source: &Expr,
         elem: Elem,
     ) -> Result<(Value, Elem), LowerError> {
-        let widens_key = |s: &Self, ty, kind| {
-            s.conforms_to_iface_elem(ty, elem, kind) || s.exc_elem_compatible(ty, elem)
-        };
         let (value, ty) = self.expr(source)?;
         if let Ty::Set(other) = ty {
-            if other == elem || !widens_key(self, self.elem_read_ty(other), other) {
+            if !self.set_predicate_key_can_widen(self.elem_read_ty(other), other, elem) {
                 return Ok((value, other));
             }
         }
@@ -388,7 +407,7 @@ impl<'a> FnLower<'a> {
         let (set, ty) = self.collect_set(source, declared, |s, add| {
             s.iterate_value(value, ty, |s, item, actual_ty| {
                 let actual = elem_kind(actual_ty, &s.ctx.nested)?;
-                if actual != elem && widens_key(s, actual_ty, actual) {
+                if s.set_predicate_key_can_widen(actual_ty, actual, elem) {
                     let target = s.elem_read_ty(elem);
                     let item = s.coerce(item, actual_ty, target);
                     add(s, item, target)
