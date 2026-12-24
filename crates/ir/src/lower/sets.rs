@@ -364,24 +364,31 @@ impl<'a> FnLower<'a> {
         Ok(tmp)
     }
 
-    /// Membership predicates keep the iterable's key kind unless its keys
-    /// already coerce to the receiver's kind, as with `set[Hashable]`.
+    /// Membership predicates keep the iterable's numeric key kind for exact
+    /// matching. Interface and exception keys can widen to the receiver type.
     fn set_predicate_operand(
         &mut self,
         source: &Expr,
         elem: Elem,
     ) -> Result<(Value, Elem), LowerError> {
+        let widens_key = |s: &Self, ty, kind| {
+            s.conforms_to_iface_elem(ty, elem, kind) || s.exc_elem_compatible(ty, elem)
+        };
         let (value, ty) = self.expr(source)?;
         if let Ty::Set(other) = ty {
-            if other == elem || !self.key_member_ok(self.elem_read_ty(other), elem, other) {
+            if other == elem || !widens_key(self, self.elem_read_ty(other), other) {
                 return Ok((value, other));
             }
         }
-        let declared = self.untyped_set_iterable(source).then_some(elem);
+        // An unconstrained empty iterable needs a key-type hint only if
+        // comparison against its fallback kind would reject a structured key.
+        let declared = (matches!(elem, Elem::Struct(_) | Elem::VarTuple(_))
+            && self.untyped_set_iterable(source))
+        .then_some(elem);
         let (set, ty) = self.collect_set(source, declared, |s, add| {
             s.iterate_value(value, ty, |s, item, actual_ty| {
                 let actual = elem_kind(actual_ty, &s.ctx.nested)?;
-                if actual != elem && s.key_member_ok(actual_ty, elem, actual) {
+                if actual != elem && widens_key(s, actual_ty, actual) {
                     let target = s.elem_read_ty(elem);
                     let item = s.coerce(item, actual_ty, target);
                     add(s, item, target)

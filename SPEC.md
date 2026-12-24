@@ -621,9 +621,10 @@ feature.
   Keys are disjoint when their builtin types cannot match or when their fixed
   tuples differ in arity or have disjoint corresponding fields. Collections
   with disjoint key types compare equal only when both are empty. User struct,
-  Optional, and variadic tuple keys require the same declared type across
-  collections. The empty set is a subset of every set. The `issubset`,
-  `issuperset`, and `isdisjoint` methods use the same key rules (#2604).
+  Optional, variadic tuple, and existential `Hashable` keys require the same
+  declared key type for comparison operators. The empty set is a subset of
+  every set. The `issubset`, `issuperset`, and `isdisjoint` methods use the same
+  key rules after widening eligible interface and exception keys (#2604).
 - Membership `in` / `not in` (D-0024, #593): `x in xs` tests whether `x` is a
   member of `xs` (a collection element, a `dict` key, or a substring of a
   `str`); the result is a strict `bool`. `x not in xs` is its negation —

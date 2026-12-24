@@ -16099,6 +16099,7 @@ impl<'a> FnLower<'a> {
     fn source_ty_name(&self, t: &Ty) -> String {
         let elem = |s: &Self, e: Elem| s.source_ty_name(&s.elem_read_ty(e));
         match *t {
+            NONE_TY => "None".into(),
             Ty::I1 => "bool".into(),
             Ty::I8 => "int8".into(),
             Ty::I16 => "int16".into(),
@@ -16111,11 +16112,19 @@ impl<'a> FnLower<'a> {
             Ty::F32 => "float32".into(),
             Ty::F64 => "float64".into(),
             Ty::Ptr => "str".into(),
+            Ty::Enum(id) => self
+                .ctx
+                .enums
+                .values()
+                .find(|info| !info.is_sum && info.enum_id == id)
+                .map(|info| info.enum_name.clone())
+                .unwrap_or_else(|| self.render_ty(t)),
             Ty::List(e) => format!("list[{}]", elem(self, e)),
             Ty::Set(e) => format!("set[{}]", elem(self, e)),
             Ty::Deque(e) => format!("deque[{}]", elem(self, e)),
             Ty::Heap(e) => format!("heap[{}]", elem(self, e)),
             Ty::OSet(e) => format!("oset[{}]", elem(self, e)),
+            Ty::VarTuple(e) => format!("tuple[{}]", elem(self, e)),
             Ty::Dict(k, v) => format!("dict[{}, {}]", elem(self, k), elem(self, v)),
             // An `Optional` renders from its layout's payload, recursively, so a
             // nested `Optional$Optional$int64` reads `Optional[Optional[int64]]`
@@ -16130,9 +16139,10 @@ impl<'a> FnLower<'a> {
             }
             Ty::Struct(sid) => match self.ctx.names.get(sid as usize) {
                 Some(name) => {
+                    let name = name.strip_prefix("$iface:").unwrap_or(name);
                     let (base, args) = match name.split_once('$') {
                         Some((base, args)) => (base, Some(args)),
-                        None => (name.as_str(), None),
+                        None => (name, None),
                     };
                     // A seam prelude type the user spells module-qualified
                     // (`concurrent.Future`, not the internal `FuturesFuture`).
@@ -17693,6 +17703,9 @@ impl<'a> FnLower<'a> {
     /// An unconstrained element type (such as the element of `[]`, `()`,
     /// or an expression derived from them) may acquire a fallback storage
     /// kind in lowering. That kind says nothing about the contents.
+    /// Prelude and user spans can collide in the TypeMap (#2234). Treat the
+    /// lookup as a hint for when to report an incompatible member. Every
+    /// member still has its representation checked before insertion.
     fn untyped_set_iterable(&self, source: &Expr) -> bool {
         use crate::mono::SemaTy;
         if matches!(source, Expr::List(items, _) | Expr::Tuple(items, _) if items.is_empty()) {
@@ -17720,8 +17733,8 @@ impl<'a> FnLower<'a> {
         }
         let message = format!(
             "set constructor expects elements of type '{}', found '{}'",
-            self.render_ty(&self.elem_read_ty(declared)),
-            self.render_ty(&actual)
+            self.source_ty_name(&self.elem_read_ty(declared)),
+            self.source_ty_name(&actual)
         );
         if self.untyped_set_iterable(source) {
             // Keep evaluating the source normally. Only an iteration that
@@ -21613,7 +21626,10 @@ impl<'a> FnLower<'a> {
             }
             return Err(err_code(
                 zapc_diag::ErrorCode::ZAP4024,
-                "mixed tuple key fields involving an unsigned integer or float32 +                 require an explicit conversion",
+                concat!(
+                    "mixed tuple key fields involving an unsigned integer or float32 ",
+                    "require an explicit conversion"
+                ),
             ));
         }
         let tuple_fields = |ty| match ty {
@@ -21642,9 +21658,12 @@ impl<'a> FnLower<'a> {
             return Err(err_code(
                 zapc_diag::ErrorCode::ZAP4024,
                 format!(
-                    "cannot compare collection keys of type '{}' and '{}': +                     structured keys require the same declared type",
-                    self.render_ty(&l),
-                    self.render_ty(&r),
+                    concat!(
+                        "cannot compare collection keys of type '{}' and '{}': ",
+                        "structured keys require the same declared type"
+                    ),
+                    self.source_ty_name(&l),
+                    self.source_ty_name(&r),
                 ),
             ));
         }

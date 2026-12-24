@@ -34,10 +34,10 @@ For sets with disjoint element types, the subset test holds exactly when the
 candidate subset is empty.
 Fixed tuple keys are disjoint when their arities differ or corresponding
 fields have disjoint types.
-Hash tables for user struct, Optional, and variadic tuple keys use their
-declared type's hash and equality. A comparison across different declared
-types for these keys is a located type error because a destination hash cannot
-be inferred from cross-type scalar equality.
+Hash tables for user struct, Optional, variadic tuple, and existential
+`Hashable` keys use their declared type's hash and equality. Comparison
+operators require matching declared types for these keys. For example,
+comparing a `set[Hashable]` directly with a `set[int64]` is a located type error.
 Char/str keys and tuple keys with compatible text fields use the
 [#2559 text conversion](2541-char-str-value-comparison.md).
 The `issubset`, `issuperset`, and `isdisjoint` methods use these same probes

@@ -93,6 +93,10 @@ def numeric_boundaries():
     assert zero != subnormal and subnormal != zero
     assert rounded != nearby and nearby != rounded
     assert not (rounded <= nearby or nearby <= rounded)
+    assert not nearby.issuperset(rounded)
+    assert not nearby.issubset([9007199254740993])
+    assert nearby.isdisjoint(rounded)
+    assert nearby.isdisjoint([9007199254740993])
     assert exact == nearby and nearby == exact
     assert lowest == lowest_float and lowest_float == lowest
     assert highest != out_of_range and out_of_range != highest
@@ -129,6 +133,8 @@ def tuple_and_nested_keys():
     set[(int64, int64)] ints = {(1, 2)}
     set[(float64, int64)] floats = {(1.0, 2)}
     set[(float64, int64)] fractions = {(1.5, 2)}
+    set[(int64, int64)] zero = {(0, 2)}
+    set[(float64, int64)] negative_zero = {(-0.0, 2)}
     set[(int64, int64)] rounded = {(9007199254740993, 2)}
     set[(float64, int64)] nearby = {(9007199254740992.0, 2)}
     set[(char, (int64, bool))] chars = {("x"[0], (1, True))}
@@ -142,6 +148,7 @@ def tuple_and_nested_keys():
 
     assert ints == floats and floats == ints and ints <= floats and floats >= ints
     assert ints != fractions and fractions != ints
+    assert zero == negative_zero and negative_zero == zero
     assert rounded != nearby and nearby != rounded
     assert chars == strs and strs == chars
     assert chars != bad_bool and bad_bool != chars
