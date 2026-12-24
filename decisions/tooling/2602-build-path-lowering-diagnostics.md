@@ -34,6 +34,23 @@ Mechanically, `zapc_codegen::build_executable` returns `zapc_ir::BuildError`:
   `file: codegen error: <text>`, or as `codegen error: <text>` in a `zap test`
   file result.
 
+The JIT paths follow the same rule (#2608, #2610). `ReplJit::run_entry`,
+`compile_entry` and `compile_entry_with_types` return `BuildError` too.
+
+- **Executable `build.zap` worker.** The worker compiles a temporary harness
+  that starts with the user's script byte-for-byte, and deletes it before
+  reporting. Every diagnostic that points into the harness, from the front end
+  or from lowering, is relabelled to the user's `build.zap` and rendered
+  against it: `build.zap:L:C: error[ZAPnnnn]: ...` with the source line and
+  caret. A span that reaches into the generated entry renders without a
+  location. A backend failure keeps the worker's
+  `compiling the build script failed:` line.
+- **REPL.** An entry has no source file of its own; it runs as a generated
+  module. So lowering diagnostics print in the REPL's existing location-free
+  form, `error[ZAPnnnn]: message`, one per error, as its type errors already
+  do. A derive failure keeps its `ZAP7003` "cannot derive" header. A backend
+  failure prints as `codegen error: <text>`.
+
 ## Rationale
 
 Before this change, the codegen crate flattened lowering errors into one string
@@ -74,8 +91,7 @@ location, since the REPL has no source file to render against.
   `error[ZAPnnnn]: ` part. The two #2584 goldens were updated for this.
 - `codegen error:` in output now always means a backend or toolchain problem, and
   never an error in the program.
-- The JIT paths (REPL, executable `build.zap` worker) still flatten lowering
-  errors to text through `From<BuildError> for String`. Rendering them in full
-  needs a source to render against. That is tracked in #2608.
+- No caller flattens lowering diagnostics any more. `From<BuildError> for
+  String` is left only for `ReplJit::run_main`, the JIT smoke-test entry.
 
 Related: [tooling/1268-merge-queue-failure-reporting](1268-merge-queue-failure-reporting.md).

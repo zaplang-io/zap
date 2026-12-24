@@ -84,7 +84,9 @@ limits bound type growth in the worklists and the number of lowering rounds.
   structured lowering diagnostics, which the driver renders with
   `format_lower_errors`, the renderer `zap ir` uses. `Backend` carries the text
   of a real LLVM, runtime-compile or link failure, which the driver prints as
-  `codegen error:` (#2602).
+  `codegen error:` (#2602). The `ReplJit` compile entry points return the same
+  type: the build worker renders lowering diagnostics against the user's
+  `build.zap`, and the REPL prints them as `error[ZAPnnnn]: message` (#2608).
 - Tooling re-runs the front-end only (lex→parse→type-check, no LLVM) through
   `zapc_analysis` — see [Tooling](#tooling).
 

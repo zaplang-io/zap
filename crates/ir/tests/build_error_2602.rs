@@ -3,8 +3,8 @@
 //! and caret) apart from backend failures (plain text, `codegen error:`).
 //!
 //! These pin the conversions the LLVM-only codegen crate relies on: `?` on a
-//! backend helper's `String` error must become `Backend`, and the REPL JIT's
-//! `String` channel must keep seeing the pre-#2602 text.
+//! backend helper's `String` error must become `Backend`, and a `String`
+//! channel (`ReplJit::run_main`) sees the messages joined with `"; "`.
 
 use zapc_diag::ErrorCode;
 use zapc_ir::{BuildError, LowerError};
@@ -62,8 +62,7 @@ fn flattening_a_backend_error_is_its_message_verbatim() {
 
 #[test]
 fn flattening_one_lowering_error_is_its_bare_message() {
-    // The REPL JIT has no source file to render against; it keeps the text it
-    // printed before #2602 (no code, no location).
+    // A `String` channel gets the bare message (no code, no location).
     let s: String = BuildError::Lower(vec![lower_err(
         ErrorCode::ZAP6001,
         "limit exceeded",

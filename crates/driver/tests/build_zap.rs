@@ -121,6 +121,55 @@ fn build_script_error_fails_cleanly_with_no_binary() {
 }
 
 #[test]
+fn build_script_type_error_names_build_zap_with_its_location() {
+    // #2610: a front-end error in the script used to name the deleted
+    // `.zapbuild-harness-<pid>.zap` with no location.
+    let script = "import buildkit\n\
+         def build(buildkit.BuildCtx ctx):\n\
+         \x20   int64 x = \"nope\"\n";
+    let (dir, entry) = make_pkg("typeerr", Some("build.zap"), script, "x");
+    let (ok, out, exe) = build(&dir, &entry);
+    assert!(!ok, "build unexpectedly succeeded:\n{out}");
+    assert!(out.contains("build.zap:3:"), "no script location:\n{out}");
+    assert!(out.contains(": error[ZAP"), "no diagnostic code:\n{out}");
+    assert!(
+        out.contains("    int64 x = \"nope\"\n"),
+        "no source line:\n{out}"
+    );
+    assert!(
+        !out.contains(".zapbuild-harness"),
+        "names the temp harness:\n{out}"
+    );
+    assert!(!exe.is_file());
+}
+
+#[test]
+fn build_script_lowering_error_keeps_its_code_and_location() {
+    // #2608: a script that type-checks but fails in lowering used to print
+    // `compiling the build script failed: <message>` with no code.
+    let script = "import buildkit\n\
+         def depth[T](T value, int64 n) -> int64:\n\
+         \x20   if n == 0:\n\
+         \x20       return 0\n\
+         \x20   return 1 + depth[list[T]]([value], n - 1)\n\
+         \n\
+         def build(buildkit.BuildCtx ctx):\n\
+         \x20   print(depth[int64](1, 3))\n";
+    let (dir, entry) = make_pkg("lowerr", Some("build.zap"), script, "x");
+    let (ok, out, exe) = build(&dir, &entry);
+    assert!(!ok, "build unexpectedly succeeded:\n{out}");
+    assert!(
+        out.contains("build.zap:2:1: error[ZAP6001]: generic specialization limit exceeded"),
+        "missing the coded, located diagnostic:\n{out}"
+    );
+    assert!(
+        !out.contains("compiling the build script failed"),
+        "reported as a backend failure:\n{out}"
+    );
+    assert!(!exe.is_file());
+}
+
+#[test]
 fn build_script_cannot_write_outside_the_output_dir() {
     if !landlock_ready() {
         eprintln!("skip build_script_cannot_write_outside_the_output_dir: Landlock unavailable");

@@ -1364,10 +1364,10 @@ impl From<String> for BuildError {
     }
 }
 
-/// Flattens a [`BuildError`] to text for callers that only have a `String`
-/// error channel and no source to render against (the REPL JIT). Lowering
-/// messages are joined with `"; "` exactly as the build path printed them
-/// before #2602, so those callers are unchanged.
+/// Flattens a [`BuildError`] to text for a caller that only has a `String`
+/// error channel (`ReplJit::run_main`, the JIT smoke-test entry). Lowering
+/// messages are joined with `"; "`. Every user-facing path matches on the
+/// variants instead and renders each diagnostic with its code (#2602, #2608).
 impl From<BuildError> for String {
     fn from(e: BuildError) -> Self {
         match e {
