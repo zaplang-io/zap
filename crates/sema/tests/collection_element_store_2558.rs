@@ -548,12 +548,8 @@ fn hashed_mutators_check_a_callable_member_by_signature() {
             "[fneg]",
             "ZAP4024",
         ),
-        (
-            "oset[fn(int64) -> int64] s = oset[fn(int64) -> int64]()",
-            "s.add(fneg)",
-            "fneg)",
-            "ZAP4024",
-        ),
+        // `oset[fn(..)]` itself is rejected since #2600 (an oset has no
+        // function slot); see `collection_elem_kind_2600_2601.rs`.
         (
             "dict[str, fn(int64) -> int64] d = {}",
             "auto r = d.setdefault(\"k\", fneg)",
