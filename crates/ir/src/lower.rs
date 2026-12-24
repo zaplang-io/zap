@@ -4321,6 +4321,85 @@ fn err(m: impl Into<String>) -> LowerError {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Backstop assertions (#2621, epic #2620)
+//
+// Three generic lowering backstops fire only when sema admitted a program that
+// lowering cannot handle: the Phase-1 catch-all in `FnLower::expr`, the
+// representation backstop recorded by `coerce` (#2467) and reported per
+// statement, and the `does not define '__x__'` operator-dunder fallback in
+// `pyinterop.rs`. Reaching one is a sema ↔ lowering gap, not a user error, so in
+// debug builds they panic with "sema admitted this" and a backtrace. Release
+// builds keep returning the ordinary lowering error, and so does any caller that
+// turns the assertions off (the REPL, which must survive one bad line, and the
+// few tests that pin today's lowering error for a gap a sub-issue of #2620 still
+// tracks).
+// ---------------------------------------------------------------------------
+
+/// The text every backstop panic starts with. The sema→lowering corpus gate
+/// (`crates/driver/tests/sema_lower_gate.rs`) matches allowlist entries against
+/// the whole panic message, which also carries the lowering error's own text.
+pub const SEMA_ADMITTED: &str = "sema admitted this";
+
+thread_local! {
+    /// Per-thread override of [`backstop_assertions_enabled`]: `None` uses the
+    /// build default, `Some(b)` forces it.
+    static BACKSTOP_ASSERTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the generic lowering backstops panic ("sema admitted this") instead
+/// of returning their lowering error, on this thread. Defaults to on in debug
+/// builds and off in release builds. The environment variable
+/// `ZAP_BACKSTOP_ASSERT=0` turns it off for a debug build of the CLI;
+/// [`set_backstop_assertions`] overrides both for the current thread.
+pub fn backstop_assertions_enabled() -> bool {
+    if let Some(b) = BACKSTOP_ASSERTS.with(|c| c.get()) {
+        return b;
+    }
+    cfg!(debug_assertions) && std::env::var("ZAP_BACKSTOP_ASSERT").map_or(true, |v| v != "0")
+}
+
+/// Force the backstop assertions on or off for the current thread, returning
+/// the previous override (`None` = build default). Pass the returned value to
+/// [`restore_backstop_assertions`] to undo it. The REPL turns them off so a bad
+/// line reports a diagnostic and the session continues.
+pub fn set_backstop_assertions(enabled: bool) -> Option<bool> {
+    BACKSTOP_ASSERTS.with(|c| c.replace(Some(enabled)))
+}
+
+/// Restore an override returned by [`set_backstop_assertions`].
+pub fn restore_backstop_assertions(prev: Option<bool>) {
+    BACKSTOP_ASSERTS.with(|c| c.set(prev));
+}
+
+/// Run `f` with the backstop assertions off on this thread, restoring the
+/// previous setting afterwards (also when `f` panics). For tests that pin a
+/// lowering error a sub-issue of epic #2620 still tracks.
+pub fn without_backstop_assertions<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore_backstop_assertions(self.0);
+        }
+    }
+    let _restore = Restore(set_backstop_assertions(false));
+    f()
+}
+
+/// Pass a backstop's lowering error through, or panic with "sema admitted
+/// this" when [`backstop_assertions_enabled`]. `site` names the backstop.
+pub(crate) fn backstop(site: &str, e: LowerError) -> LowerError {
+    if backstop_assertions_enabled() {
+        panic!(
+            "{SEMA_ADMITTED} (lowering backstop: {site}): {}: {} \
+             (file an issue under epic #2620, or allowlist it in \
+             tests/sema_lower_allowlist.txt; ZAP_BACKSTOP_ASSERT=0 turns this off)",
+            e.code, e.message
+        );
+    }
+    e
+}
+
 /// [`err`] located at `span` (#2558): a lowering backstop that sema should
 /// have caught still names the offending source.
 fn err_at(m: impl Into<String>, span: Span) -> LowerError {
@@ -12325,8 +12404,9 @@ impl<'a> FnLower<'a> {
                      context, e.g. a `fn(T)->R` parameter, annotation, or return type",
                 )
             }),
-            _ => Err(err(
-                "this expression is not supported by codegen yet (Phase 1 slice)",
+            _ => Err(backstop(
+                "Phase-1 catch-all",
+                err("this expression is not supported by codegen yet (Phase 1 slice)"),
             )),
         }
     }

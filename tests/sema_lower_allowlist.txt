@@ -1,0 +1,120 @@
+# sema→lowering gate allowlist (#2621, epic #2620).
+#
+# Every line is a program that sema accepts but lowering rejects today:
+#
+#   <repo-relative .zap file> | <substring of the lowering message> | #<tracking issue>
+#
+# The gate (crates/driver/tests/sema_lower_gate.rs, run on the host leg with
+# `cargo test`) fails when:
+#   - a corpus file passes sema and fails lowering with a message no line covers;
+#   - a line no longer reproduces (stale): the PR that fixes the gap deletes it;
+#   - the number of lines differs from ALLOWLIST_CEILING in the gate. The list
+#     only shrinks: a fix PR lowers the ceiling, nothing raises it without a
+#     maintainer decision for a newly filed gap.
+#
+# A debug build turns the three generic lowering backstops into panics ("sema
+# admitted this"); the gate records the panic text, which carries the lowering
+# message, so one substring matches in debug and release builds.
+#
+# Comment lines start with "# ". Fields are separated by " | ".
+
+# --- Existing corpus programs ------------------------------------------------
+
+tests/diff/closure_capture_snapshot.zap | cannot infer this lambda's type here | #2617
+tests/golden/collections_counter_bad_keyword.zap | has no parameter named 'bogus' | #2633
+tests/golden/concurrent_qualified_queue_arity.zap | too many positional arguments to 'new_queue$int64' | #2633
+tests/golden/generic_recursion_free_2584.zap | generic specialization limit exceeded for 'depth' | #2634
+tests/golden/generic_recursion_method_2584.zap | generic specialization limit exceeded for 'Box' | #2634
+tests/golden/generics_bounds_type_unsat.zap | type 'Mute' does not satisfy the bound 'Display' | #2632
+tests/golden/generics_bounds_unsat.zap | type 'Mute' does not satisfy the bound 'Display' | #2632
+tests/golden/lower_diag_spanless_multi_2602.zap | argument 1 to `Box$str.__getitem__` has type `i64` | #2633
+tests/golden/user_generic_bound_reject.zap | type 'Widget' does not satisfy the bound 'Comparable' | #2632
+tests/golden_projects/imported_generic_bound_unsat/main.zap | does not satisfy the bound '__zm1_codec__Codec[str]' | #2632
+
+# --- Boundary probes from the #2616 audit (tests/sema_lower/<issue>_*.zap) -----
+
+tests/sema_lower/2555_except_attr.zap | exception 'ValueError' has no attribute 'foo' | #2555
+tests/sema_lower/2569_pat_generic_struct.zap | unknown struct pattern | #2569
+tests/sema_lower/2571_lambda_ternary.zap | cannot infer this lambda's type here | #2571
+tests/sema_lower/2596_default_ref_param.zap | unknown variable 'a' | #2596
+tests/sema_lower/2617_any_box_lambda.zap | cannot infer this lambda's type here | #2617
+tests/sema_lower/2617_lambda_yield.zap | cannot infer this lambda's type here | #2617
+tests/sema_lower/2617_lambda_yield.zap | 'yield' outside a generator function (I#67) | #2617
+tests/sema_lower/2617_lambda_yield.zap | type '$gen:gen' is not iterable: define '__iter__' (the 'Iterable' interface, D-0048) | #2617
+tests/sema_lower/2617_print_lambda.zap | cannot infer this lambda's type here | #2617
+tests/sema_lower/2618_for_tuple_target_deque.zap | list element expects `tuple[i64]` | #2618
+tests/sema_lower/2618_vt_eq_tuple.zap | tuple[T](iterable) element type does not match T | #2618
+tests/sema_lower/2622_ba_set_str.zap | a bytearray element assignment requires an int value | #2622
+tests/sema_lower/2622_len2.zap | len() takes exactly one argument | #2622
+tests/sema_lower/2622_map_arity.zap | map() function must take one argument per iterable | #2622
+tests/sema_lower/2622_raise_nonexc.zap | raise currently expects a str value (the exception message) | #2622
+tests/sema_lower/2622_vt_mixed.zap | tuple[T](iterable) element type does not match T | #2622
+tests/sema_lower/2622_with_nonctx.zap | `with` manager must be a value implementing the context-manager protocol | #2622
+tests/sema_lower/2623_list_lt_struct.zap | type 'P' does not define '__cmp__' | #2623
+tests/sema_lower/2623_list_struct_eq.zap | type 'P' does not define '__eq__' | #2623
+tests/sema_lower/2623_tup_lt_diff_type.zap | unsupported operation on a reference type (str supports +, ==, !=, <, <=, >, >=) | #2623
+tests/sema_lower/2623_tup_lt_struct.zap | type 'P' does not define '__cmp__' | #2623
+tests/sema_lower/2623_tuple_lt_list.zap | a tuple's `< <= > >=` (lexicographic) compares only with another tuple | #2623
+tests/sema_lower/2624_opt_idx_dict.zap | type 'Optional$dict$str$int64' does not define '__getitem__' | #2624
+tests/sema_lower/2624_opt_in.zap | type 'Optional$list$int64' is not iterable: define '__iter__' (the 'Iterable' interface, | #2624
+tests/sema_lower/2624_opt_index.zap | type 'Optional$list$int64' does not define '__getitem__' | #2624
+tests/sema_lower/2624_opt_len.zap | type 'Optional$list$int64' does not define '__len__' | #2624
+tests/sema_lower/2624_opt_len_str.zap | type 'Optional$str' does not define '__len__' | #2624
+tests/sema_lower/2624_opt_setidx.zap | type 'Optional$list$int64' does not define '__setitem__' | #2624
+tests/sema_lower/2624_opt_slice.zap | slicing is only supported on str, bytes, bytearray, list, and array values | #2624
+tests/sema_lower/2625_iface_opt.zap | no method 'area' on that value | #2625
+tests/sema_lower/2625_kw_opt.zap | this expression is not supported by codegen yet (Phase 1 slice) | #2625
+tests/sema_lower/2625_lambda_opt.zap | no method '__call__' on that value | #2625
+tests/sema_lower/2625_opt_fn_def.zap | no method '__call__' on that value | #2625
+tests/sema_lower/2625_opt_fn_param.zap | no method '__call__' on that value | #2625
+tests/sema_lower/2625_opt_iface_param.zap | no method 'area' on that value | #2625
+tests/sema_lower/2625_opt_in_list.zap | 'in' with a `None` left operand requires a dict, set or oset, or a `__contains__` taking | #2625
+tests/sema_lower/2625_va_opt.zap | this expression is not supported by codegen yet (Phase 1 slice) | #2625
+tests/sema_lower/2625_va_opt_nonone.zap | value of type `int64` cannot be used as `Optional[int64]` here | #2625
+tests/sema_lower/2626_pat_badfield.zap | unknown pattern field 'y' | #2626
+tests/sema_lower/2626_pat_or_types.zap | or-pattern bindings must have matching types | #2626
+tests/sema_lower/2626_pat_or_types2.zap | or-pattern bindings must have matching types | #2626
+tests/sema_lower/2626_pat_toomany.zap | too many pattern fields | #2626
+tests/sema_lower/2627_array_eq_list.zap | array comparison takes two arrays or an array and a numeric scalar | #2627
+tests/sema_lower/2627_array_idx_str.zap | array indices must be integers | #2627
+tests/sema_lower/2627_array_in.zap | only +, -, *, and / are supported on arrays yet (//, reductions beyond sum, etc. are | #2627
+tests/sema_lower/2627_array_iter_comp.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
+tests/sema_lower/2627_array_list.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
+tests/sema_lower/2627_array_min.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
+tests/sema_lower/2627_array_neg.zap | element-wise unary array operations are unsupported | #2627
+tests/sema_lower/2627_array_reshape_str.zap | reshape() dimensions must be integers | #2627
+tests/sema_lower/2627_array_setidx_str.zap | array element assignment requires a numeric scalar | #2627
+tests/sema_lower/2627_array_slice_float.zap | array slice bounds must be integers | #2627
+tests/sema_lower/2627_array_sorted.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
+tests/sema_lower/2627_array_sum_start.zap | sum(array, start) is not supported; sum(array) | #2627
+tests/sema_lower/2627_array_unary_abs.zap | value of type `array[f64]` cannot be used as `int64` here | #2627
+tests/sema_lower/2627_array_where_nonarr.zap | where(cond, x, y): cond must be an array | #2627
+tests/sema_lower/2627_for_array.zap | only `for ... in range(...)`, `for ... in <list>`, `for ... in <set>`, `for ... in | #2627
+tests/sema_lower/2628_assign_tuple_targets_idx.zap | only name and field targets are supported in tuple destructuring assignment yet | #2628
+tests/sema_lower/2628_aug_slice.zap | augmented assignment target must be a name, subscript, or field | #2628
+tests/sema_lower/2628_kw_uint8.zap | value of type `uint8` cannot be used as `str` here | #2628
+tests/sema_lower/2628_swap_dict.zap | only name and field targets are supported in tuple destructuring assignment yet | #2628
+tests/sema_lower/2628_swap_mixed.zap | only name and field targets are supported in tuple destructuring assignment yet | #2628
+tests/sema_lower/2628_va_uint64.zap | len() expects a list, dict, set, heap, deque, oset, array, str, bytes, bytearray, or range | #2628
+tests/sema_lower/2628_va_uint8.zap | len() expects a list, dict, set, heap, deque, oset, array, str, bytes, bytearray, or range | #2628
+tests/sema_lower/2628_va_uint8_iter.zap | only `for ... in range(...)`, `for ... in <list>`, `for ... in <set>`, `for ... in | #2628
+tests/sema_lower/2629_vt_eq_struct.zap | tuple[...] of this element type does not support == yet (#1474) | #2629
+tests/sema_lower/2629_vt_eq_struct_derive.zap | tuple[...] of this element type does not support == yet (#1474) | #2629
+tests/sema_lower/2629_vt_in.zap | 'in' is only supported with a set on the right | #2629
+tests/sema_lower/2630_chan_eq.zap | value of type `chan[i64]` cannot be used as `int64` here | #2630
+tests/sema_lower/2630_dict_eq_fn_val.zap | value of type `fn() -> i64` cannot be used as `int64` here | #2630
+tests/sema_lower/2630_fn_eq.zap | value of type `fn() -> i64` cannot be used as `int64` here | #2630
+tests/sema_lower/2630_iface_dictval.zap | type '$iface:Sh' does not define '__eq__' | #2630
+tests/sema_lower/2630_iface_eq.zap | type '$iface:Sh' does not define '__eq__' | #2630
+tests/sema_lower/2630_iface_in_list.zap | type '$iface:Sh' does not define '__eq__' | #2630
+tests/sema_lower/2630_list_chan_eq.zap | value of type `chan[i64]` cannot be used as `int64` here | #2630
+tests/sema_lower/2630_list_eq_fn.zap | value of type `fn() -> i64` cannot be used as `int64` here | #2630
+tests/sema_lower/2630_list_in_fn.zap | value of type `fn() -> i64` cannot be used as `int64` here | #2630
+
+# --- Found by the backstop assertions while landing #2621 ---------------------
+
+tests/sema_lower/2571_ternary_arms_differ_auto.zap | value of type `str` cannot be used as `int64` here | #2571
+tests/sema_lower/2622_aug_index_no_setitem.zap | type 'Reader' does not define '__setitem__' | #2622
+tests/sema_lower/2623_optional_payload_no_cmp.zap | type 'NoCmp' does not define '__cmp__' | #2623
+tests/sema_lower/2623_optional_payload_no_eq.zap | type 'NoEq' does not define '__eq__' | #2623
+tests/sema_lower/2632_generic_method_dict_eq.zap | type 'P' does not define '__eq__' | #2632

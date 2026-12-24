@@ -76,7 +76,11 @@ fn calling_the_method_enforces_equality_at_the_comparison() {
         ),
     ] {
         let src = format!("{fixture}def main():\n{call}");
-        let (_, errors) = lower(&src);
+        // Sema accepts the unbounded generic `==` and lowering rejects it at
+        // specialization: a sema ↔ lowering gap tracked by #2632 (probe
+        // tests/sema_lower/2632_generic_method_dict_eq.zap). The backstop's
+        // debug assertion (#2621) is off to pin today's located error.
+        let (_, errors) = zapc_ir::without_backstop_assertions(|| lower(&src));
         let [error] = errors.as_slice() else {
             panic!("expected one error, got {errors:?}");
         };

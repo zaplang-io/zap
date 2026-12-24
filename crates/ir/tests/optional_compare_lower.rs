@@ -134,26 +134,36 @@ fn optional_eq_requires_payload_eq() {
     // A reference struct without `__eq__` cannot be compared, so neither can an
     // Optional of it — the Some/Some payload comparison surfaces the clean
     // diagnostic.
-    lower_err_contains(
-        "struct NoEq:\n\
+    // Sema accepts comparing Optionals of a struct without the dunder (#2623,
+    // probe tests/sema_lower/2623_optional_payload_no_*.zap); the backstop's
+    // debug assertion (#2621) is off to pin today's lowering error.
+    zapc_ir::without_backstop_assertions(|| {
+        lower_err_contains(
+            "struct NoEq:\n\
         \x20   int64 v\n\
         def main():\n\
         \x20   Optional[NoEq] a = Optional.Some(NoEq(1))\n\
         \x20   Optional[NoEq] b = Optional.Some(NoEq(1))\n\
         \x20   print(a == b)\n",
-        "__eq__",
-    );
+            "__eq__",
+        );
+    });
 }
 
 #[test]
 fn optional_ordering_requires_payload_cmp() {
-    lower_err_contains(
-        "struct NoCmp:\n\
+    // Sema accepts comparing Optionals of a struct without the dunder (#2623,
+    // probe tests/sema_lower/2623_optional_payload_no_*.zap); the backstop's
+    // debug assertion (#2621) is off to pin today's lowering error.
+    zapc_ir::without_backstop_assertions(|| {
+        lower_err_contains(
+            "struct NoCmp:\n\
         \x20   int64 v\n\
         def main():\n\
         \x20   Optional[NoCmp] a = Optional.Some(NoCmp(1))\n\
         \x20   Optional[NoCmp] b = Optional.Some(NoCmp(2))\n\
         \x20   print(a < b)\n",
-        "__cmp__",
-    );
+            "__cmp__",
+        );
+    });
 }

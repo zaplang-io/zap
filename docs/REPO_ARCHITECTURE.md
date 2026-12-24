@@ -68,6 +68,14 @@ limits bound type growth in the worklists and the number of lowering rounds.
   `check` ([sema/lib.rs:92](../crates/sema/src/lib.rs)),
   `lower_module` ([ir/lower.rs:404](../crates/ir/src/lower.rs)); `mono` runs at
   the top of `lower_module`.
+- Contract between the two (#2621): a program sema accepts must lower. User
+  errors belong in sema, with a location; a lowering error for a sema-accepted
+  program is a compiler gap (epic #2620). `zapc::sema_lower_check` runs both
+  stages in process, and the sema → lowering gate (see Tests) holds the corpus
+  to it. The three generic lowering backstops (the Phase-1 catch-all, the
+  `coerce` representation backstop, the operator-dunder fallback) go through
+  `backstop()` in `crates/ir/src/lower.rs`, which panics with
+  `sema admitted this` in debug builds.
 - The module linker retains stdlib imports for alias resolution and prelude
   discovery. This also covers a module used only in an f-string replacement
   field, which sema and lowering parse from the literal's contents (#2445).
@@ -438,6 +446,7 @@ tools) run on top of `zapc_analysis` so they never need LLVM.
 |---|---|---|
 | Golden end-to-end programs | `tests/golden/` | ~176 programs: `name.zap` + `name.expected` (stdout), optional `name.exit` (non-zero code), `name.stderr` (diagnostics), `name.env` |
 | Driver integration suites | `crates/driver/tests/` | `golden.rs`, `gc.rs`, `signals.rs`, `profiling.rs`, `zap_cli.rs`, `lsp.rs`, `repl.rs`, `playground.rs`, `doctest.rs`, `error_codes.rs` |
+| Sema → lowering gate | `crates/driver/tests/sema_lower_gate.rs`, `tests/sema_lower/`, `tests/sema_lower_allowlist.txt` | Host-safe (#2621): every corpus program sema accepts must lower; tracked gaps are allowlisted with their issue and the list only shrinks. `tests/sema_lower/<issue>_*.zap` reproduce gaps, `ok_*.zap` guard what works. See decisions/tooling/2621-sema-lower-gate.md |
 | Unit tests | next to the code in each crate | `#[cfg(test)]` modules |
 | Runtime C tests | `crates/codegen/tests/*_test.c` and `crates/codegen/src/*_test.c` / `.cc` | Standalone runtime fragments and Windows context-switch, IOCP, SEH, and runtime harnesses |
 

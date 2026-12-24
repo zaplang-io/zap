@@ -469,6 +469,65 @@ pub fn emit_ir_for(
     ExitCode::SUCCESS
 }
 
+/// What happened when a program went through the front end and then lowering,
+/// in process and with nothing printed. Returned by [`sema_lower_check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemaLowerOutcome {
+    /// The front end (module linking, decorator desugar, sema) reported an
+    /// error. Each entry is `ZAPnnnn: message`.
+    SemaRejected(Vec<String>),
+    /// Sema accepted the program and lowering produced ZIR.
+    Lowered,
+    /// Sema accepted the program but lowering returned errors. Each entry is
+    /// `ZAPnnnn: message`. This is the "passes sema, fails in lowering" class
+    /// (epic #2620) that the corpus gate (#2621) detects.
+    LowerFailed(Vec<String>),
+}
+
+/// Run the whole front end and then AST→ZIR lowering on `entry`, exactly as
+/// `zap ir` does but without printing, and report which stage (if any) failed
+/// (#2621). `pkg_roots` are the dependency package-search roots (what
+/// `ZAP_ZENV` would give `zap ir`), passed explicitly so a caller can check
+/// many projects in one process without touching the environment.
+///
+/// Host-safe (no LLVM). The sema-ok ⇒ lowering-ok corpus gate
+/// (`crates/driver/tests/sema_lower_gate.rs`) is built on this. A panic in
+/// lowering (for example a backstop assertion, see
+/// [`zapc_ir::set_backstop_assertions`]) propagates to the caller.
+pub fn sema_lower_check(entry: &str, pkg_roots: Vec<PathBuf>) -> SemaLowerOutcome {
+    fn lines(it: impl IntoIterator<Item = (ErrorCode, String)>) -> Vec<String> {
+        it.into_iter()
+            .map(|(code, msg)| format!("{code}: {msg}"))
+            .collect()
+    }
+    let target = build_target(&[]);
+    let linked = match modlink::load_program_linked(entry, &target, pkg_roots) {
+        Ok(l) => l,
+        Err(diags) => {
+            return SemaLowerOutcome::SemaRejected(lines(
+                modlink_reports(diags)
+                    .into_iter()
+                    .map(|r| (r.code, r.message)),
+            ))
+        }
+    };
+    let (mut module, types) = match front_end_tail(entry, linked.module, &linked.import_prefixes) {
+        Ok((m, t, _warnings)) => (m, t),
+        Err(reports) => {
+            return SemaLowerOutcome::SemaRejected(lines(
+                reports.into_iter().map(|r| (r.code, r.message)),
+            ))
+        }
+    };
+    testing::strip_test_items(&mut module);
+    let (_zir, errs) = zapc_ir::lower_module_opts_with_types(&module, false, &types);
+    if errs.is_empty() {
+        SemaLowerOutcome::Lowered
+    } else {
+        SemaLowerOutcome::LowerFailed(lines(errs.into_iter().map(|e| (e.code, e.message))))
+    }
+}
+
 /// `zap expand` — show decorator/`@derive`-generated code (D-0036).
 ///
 /// The expansion machinery lives in AST→ZIR lowering (`@derive(Eq, Repr)`

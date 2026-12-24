@@ -173,12 +173,17 @@ fn neither_forward_nor_reflected_is_missing_dunder_error() {
     // reflected dunder is still the original clean "missing dunder" error naming
     // the forward dunder (sema would report ZAP4071 first; the ir crate is
     // exercised without sema).
-    lower_err_contains(
+    // Sema rejects this (ZAP4071); lowering is exercised without sema, so the
+    // operator-dunder backstop's debug assertion (#2621) is off to pin the
+    // release-build error.
+    zapc_ir::without_backstop_assertions(|| {
+        lower_err_contains(
         "value struct DT:\n    int64 month\n\n\
          struct Rel:\n    int64 months\n\n\
          def main():\n    auto dt = DT(month=1)\n    auto c = dt + Rel(months=1)\n    print(c.month)\n",
         "__add__",
     );
+    });
 }
 
 #[test]
@@ -186,13 +191,18 @@ fn comparison_needs_rcmp_not_other_reflected_dunder() {
     // Comparison reflects only through `__rcmp__`/`__req__` (#1198): a right
     // operand that defines an arithmetic reflected dunder (`__radd__`) but no
     // `__rcmp__` does not satisfy `<`, which still errors naming `__cmp__`.
-    lower_err_contains(
-        "value struct DT:\n    int64 month\n\n\
+    // Sema rejects this (ZAP4071); lowering is exercised without sema, so the
+    // operator-dunder backstop's debug assertion (#2621) is off to pin the
+    // release-build error.
+    zapc_ir::without_backstop_assertions(|| {
+        lower_err_contains(
+            "value struct DT:\n    int64 month\n\n\
          struct Rel:\n    int64 months\n\n    \
          def __radd__(self, DT dt) -> DT:\n        return dt\n\n\
          def main():\n    auto dt = DT(month=1)\n    if dt < Rel(months=1):\n        print(1)\n",
-        "__cmp__",
-    );
+            "__cmp__",
+        );
+    });
 }
 
 // ----- reflected comparison (#1198) -----

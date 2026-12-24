@@ -16,7 +16,7 @@
 
 use zapc_syntax::ast::{self, Expr};
 
-use super::{err, FnLower, LowerError, NONE_TY};
+use super::{backstop, err, FnLower, LowerError, NONE_TY};
 use crate::ir::*;
 
 impl<'a> FnLower<'a> {
@@ -262,10 +262,13 @@ impl<'a> FnLower<'a> {
         // `call_dunder`; the operand-specific call sites reject the rest with
         // tailored messages, so this is the defensive backstop.)
         let Some(tyname) = self.ctx.names.get(sid as usize).cloned() else {
-            return Err(err(format!(
-                "this value's type does not define '{dunder}' (required by this \
-                 operator; D-0047)"
-            )));
+            return Err(backstop(
+                "operator dunder",
+                err(format!(
+                    "this value's type does not define '{dunder}' (required by this \
+                     operator; D-0047)"
+                )),
+            ));
         };
         let mangled = format!("{tyname}__{dunder}");
         self.call_dunder_sym(sid, &mangled, dunder, args)
@@ -285,16 +288,22 @@ impl<'a> FnLower<'a> {
         args: Vec<(Value, Ty)>,
     ) -> Result<(Value, Ty), LowerError> {
         let Some(tyname) = self.ctx.names.get(sid as usize).cloned() else {
-            return Err(err(format!(
-                "this value's type does not define '{dunder}' (required by this \
-                 operator; D-0047)"
-            )));
+            return Err(backstop(
+                "operator dunder",
+                err(format!(
+                    "this value's type does not define '{dunder}' (required by this \
+                     operator; D-0047)"
+                )),
+            ));
         };
         let mangled = symbol.to_string();
         let (ptys, ret) = self.sigs.get(&mangled).cloned().ok_or_else(|| {
-            err(format!(
-                "type '{tyname}' does not define '{dunder}' (required by this operator; D-0047)"
-            ))
+            backstop(
+                "operator dunder",
+                err(format!(
+                    "type '{tyname}' does not define '{dunder}' (required by this operator; D-0047)"
+                )),
+            )
         })?;
         let mut argvals = Vec::with_capacity(args.len());
         for (i, (v, vt)) in args.into_iter().enumerate() {
