@@ -4230,7 +4230,11 @@ impl Checker {
             // clean compile error rather than a codegen crash.
             self.coercible(from, to) && self.is_boxable_primitive_key(from)
         } else {
-            assignable(from, to) || self.exception_upcast(from, to)
+            // A callable key is checked by signature (#2558): `assignable`
+            // treats every function value as a wildcard, and lowering rejects
+            // a mismatched one with no source location.
+            (assignable(from, to) && Self::first_callable_mismatch(from, to).is_none())
+                || self.exception_upcast(from, to)
         }
     }
 
@@ -4701,6 +4705,23 @@ impl Checker {
         }
     }
 
+    /// Can a value of type `vt` be stored as a collection element of type
+    /// `elem` (#2558)? The element-store rule shared by `list.append` /
+    /// `insert`, indexed and sliced stores, and the `set` / `oset` / `deque`
+    /// mutators: exactly the conversions lowering builds per element
+    /// (`coercible`: integer widening, int into float, `T` into
+    /// `Optional[T]`, a conformer into an interface, an exception upcast, a
+    /// signature-compatible callable). An erased (`Unknown`) value is admitted
+    /// and left to lowering, as everywhere else.
+    ///
+    /// An untyped-literal element (`auto xs = [0]` is a `list[int]` of
+    /// literal `int`) stores as its default type (`int64` / `float64`), the
+    /// representation lowering built it with, so a typed `int64` value is
+    /// accepted into it.
+    fn elem_store_ok(&self, vt: &Ty, elem: &Ty) -> bool {
+        matches!(vt, Ty::Unknown) || self.coercible(vt, &default_type(elem.clone()))
+    }
+
     /// The callable pair a coercion into an optional callable slot compares:
     /// every `Optional` layer of `to` is peeled (`Optional[Optional[fn]]`,
     /// #2567), and `from` loses a matching layer whenever it has one (a bare
@@ -4717,24 +4738,6 @@ impl Checker {
             return (from, to);
         }
         (actual, expected)
-    }
-
-    /// Whether `t` mentions a function type anywhere (an element, payload,
-    /// key, value or tuple field).
-    fn ty_has_callable(t: &Ty) -> bool {
-        match t {
-            Ty::Func(_) => true,
-            Ty::Optional(e)
-            | Ty::List(e)
-            | Ty::Set(e)
-            | Ty::Deque(e)
-            | Ty::OSet(e)
-            | Ty::Heap(e)
-            | Ty::VarTuple(e) => Self::ty_has_callable(e),
-            Ty::Dict(k, v) => Self::ty_has_callable(k) || Self::ty_has_callable(v),
-            Ty::Tuple(xs) => xs.iter().any(Self::ty_has_callable),
-            _ => false,
-        }
     }
 
     /// The first pair of concrete callables, at matching positions of `from`
@@ -6729,24 +6732,79 @@ impl Checker {
     /// (`Box[int64]`'s `T v` takes an `int64`). `field_ty` is the target as
     /// inferred (the field read type). Only a declared data field of a user
     /// struct is checked; every other target keeps its existing handling.
-    /// An indexed store (`xs[i] = f`, `d[k] = f`) of a callable whose signature
-    /// does not match the element's (#2567). Only callables are checked here:
-    /// other element mismatches keep their existing lowering diagnostics.
-    fn check_callable_element_store(&mut self, target: &Expr, value: &Expr, vt: &Ty, elem: &Ty) {
-        if !matches!(target, Expr::Index { .. }) {
+    /// An indexed or sliced store into a built-in collection (#2558):
+    /// `xs[i] = v` / `dq[i] = v` / `d[k] = v` stores `v` as an element (the
+    /// element-store rule, [`Self::elem_store_ok`]); `xs[a:b] = ys` splices
+    /// the list `ys` in, so `ys` must be usable as the target's list type
+    /// (`coercible`, and an existing list keeps its element representation,
+    /// #2493). `tt` is the target as inferred (the element type, or the list
+    /// type for a slice). A user type's `__setitem__` and every other base keep
+    /// their existing handling, except that a callable element is checked by
+    /// signature wherever the target is a subscript (#2567).
+    fn check_element_store(&mut self, target: &Expr, value: &Expr, vt: &Ty, tt: &Ty) {
+        let base = match target {
+            Expr::Index { base, .. } | Expr::Slice { base, .. } => base,
+            _ => return,
+        };
+        // The target (and so its base) was already inferred and reported.
+        let bt = self.infer_silent(base);
+        let builtin = match target {
+            Expr::Index { .. } => matches!(bt, Ty::List(_) | Ty::Deque(_) | Ty::Dict(..)),
+            _ => matches!(bt, Ty::List(_)),
+        };
+        // `d[k] = v` stores `k` as a key: it must convert to the key type
+        // (`coercible_key`, which checks a callable key by signature, or the
+        // `Some` lift into an `Optional[K]` key).
+        if let (Expr::Index { index, .. }, Ty::Dict(k, _)) = (target, &bt) {
+            let kt = self.infer_silent(index);
+            if !matches!(kt, Ty::Unknown) && !self.coercible_probe_key(&kt, k) {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!(
+                        "cannot use a key of type {} in a dict keyed by {}{}",
+                        kt.display(),
+                        k.display(),
+                        self.conformance_detail(&kt, k),
+                    ),
+                    expr_span(index),
+                );
+            }
+        }
+        if !builtin {
+            if matches!(target, Expr::Index { .. })
+                && Self::first_callable_mismatch(vt, tt).is_some()
+            {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!(
+                        "cannot assign value of type {} to an element of type {}{}",
+                        vt.display(),
+                        tt.display(),
+                        self.conformance_detail(vt, tt),
+                    ),
+                    expr_span(value),
+                );
+            }
             return;
         }
-        if Self::first_callable_mismatch(vt, elem).is_some() {
+        if !self.elem_store_ok(vt, tt) {
+            let what = if matches!(target, Expr::Slice { .. }) {
+                "a slice of type"
+            } else {
+                "an element of type"
+            };
             self.error(
                 ErrorCode::ZAP4001,
                 format!(
-                    "cannot assign value of type {} to an element of type {}{}",
+                    "cannot assign value of type {} to {what} {}{}",
                     vt.display(),
-                    elem.display(),
-                    self.conformance_detail(vt, elem),
+                    tt.display(),
+                    self.conformance_detail(vt, tt),
                 ),
                 expr_span(value),
             );
+        } else {
+            self.check_collection_literal_elems(value, vt, tt);
         }
     }
 
@@ -9971,7 +10029,7 @@ impl Checker {
                 } else if !self.check_builtin_property_store(target, value, &vt) {
                     let tt = self.infer(target);
                     self.check_struct_field_store(target, value, &vt, &tt);
-                    self.check_callable_element_store(target, value, &vt, &tt);
+                    self.check_element_store(target, value, &vt, &tt);
                 }
             }
             Stmt::AssignChain { targets, value, .. } => {
@@ -10022,7 +10080,8 @@ impl Checker {
                         }
                         Expr::Index { .. } | Expr::Attr { .. } => {
                             if !self.check_builtin_property_store(target, value, &vt) {
-                                self.infer(target);
+                                let tt = self.infer(target);
+                                self.check_element_store(target, value, &vt, &tt);
                             }
                         }
                         other => self.error(
@@ -13016,6 +13075,41 @@ impl Checker {
                 }
             }
             In | NotIn => {
+                // A set / oset member probe hashes the value as the element
+                // type, so it must convert to it (#2558): a stored-key
+                // conversion, `T` into an `Optional[T]` element, an int into a
+                // float element, or text of the other layout (`char` / `str`,
+                // also inside a tuple key) compared by value (#2541, #2559). Any fixed-width integer probes an integer element
+                // (a lookup, not a store, so a wider integer is not narrowed
+                // by an assignment rule). Lowering rejects anything else.
+                if let Ty::Set(elem) | Ty::OSet(elem) = r {
+                    let int_probe = l.is_int()
+                        && elem.is_int()
+                        && !matches!(l, Ty::Bigint)
+                        && !matches!(**elem, Ty::Bigint);
+                    if !matches!(l, Ty::Unknown)
+                        && !int_probe
+                        && !self.coercible_probe_key(l, elem)
+                        && !self.coercible(l, elem)
+                        && !self
+                            .coercible_probe_key(&text_layout_erased(l), &text_layout_erased(elem))
+                    {
+                        let kind = if matches!(r, Ty::Set(_)) {
+                            "set"
+                        } else {
+                            "oset"
+                        };
+                        self.error(
+                            ErrorCode::ZAP4021,
+                            format!(
+                                "{kind} membership expects {}, found {}",
+                                elem.display(),
+                                l.display()
+                            ),
+                            span,
+                        );
+                    }
+                }
                 if let Ty::Heap(elem) | Ty::Deque(elem) = r {
                     // A `char` probing `str` elements (or a `str` probing `char`
                     // elements) compares by value (#2541).
@@ -19489,10 +19583,10 @@ impl Checker {
                 let elem = (**elem).clone();
                 return self.check_oset_method(name, args, &elem, *span);
             }
-            // Built-in `list[T]` mutation methods (#977): extend/insert/remove/
-            // count/clear, typed precisely (count -> int64). `append`/`sort` and
-            // any other name fall through to the loose Unknown path the lowerer
-            // validates (D-0009), unchanged.
+            // Built-in `list[T]` mutation methods (#977): append/extend/insert/
+            // remove/count/clear, typed precisely (count -> int64; `append`
+            // since #2558). `sort` and any other name fall through to the loose
+            // Unknown path the lowerer validates (D-0009), unchanged.
             if let Ty::List(elem) = &bt {
                 let elem = (**elem).clone();
                 if let Some(ret) = self.check_list_method(name, args, &elem, *span) {
@@ -21132,6 +21226,24 @@ impl Checker {
                 );
             }
         };
+        // A stored element (`append`/`appendleft`/`insert`) additionally keeps
+        // an existing collection's element representation (#2493, #2558).
+        let check_store = |s: &mut Self, a: &Arg| {
+            let vt = s.infer(&a.value);
+            if !s.elem_store_ok(&vt, elem) {
+                s.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "deque[{}] element has type {}",
+                        elem.display(),
+                        vt.display()
+                    ),
+                    expr_span(&a.value),
+                );
+            } else {
+                s.check_no_collection_reinterpret(&a.value, &vt, elem);
+            }
+        };
         let check_index = |s: &mut Self, a: &Arg| {
             let at = s.infer(&a.value);
             if !at.is_int() && !matches!(at, Ty::Unknown) {
@@ -21151,14 +21263,14 @@ impl Checker {
                         span,
                     );
                 } else {
-                    check_val(self, &args[0]);
+                    check_store(self, &args[0]);
                 }
                 Ty::Unit
             }
             "insert" => {
                 if let [index, value] = args {
                     check_index(self, index);
-                    check_val(self, value);
+                    check_store(self, value);
                 } else {
                     self.error(
                         ErrorCode::ZAP4025,
@@ -21200,6 +21312,11 @@ impl Checker {
                             format!("deque.{name}() expects elements of type {}", elem.display()),
                             span,
                         );
+                    } else if let Ty::List(_) = ty {
+                        // Each element is stored as is, so a nested collection
+                        // must keep its element representation (#2493, #2558).
+                        let want = Ty::List(Box::new(elem.clone()));
+                        self.check_no_collection_reinterpret(&arg.value, &ty, &want);
                     }
                 } else {
                     self.error(
@@ -21257,10 +21374,11 @@ impl Checker {
         }
     }
 
-    /// Built-in `list[T]` mutation methods (#977, D-0220): `extend(other)`,
-    /// `insert(i, x)`, `remove(x)`, `count(x) -> int64`, `clear()`. Returns the
-    /// result type, or `None` for `append`/`sort`/any other name (left to the
-    /// loose method fallback the lowerer validates). `remove`/`count` compare by
+    /// Built-in `list[T]` mutation methods (#977, D-0220): `append(x)`
+    /// (#2558), `extend(other)`, `insert(i, x)`, `remove(x)`,
+    /// `count(x) -> int64`, `clear()`. Returns the result type, or `None` for
+    /// `sort` / a spread `append` / any other name (left to the loose method
+    /// fallback the lowerer validates). `remove`/`count` compare by
     /// value (`==` semantics); `count` is the only one that yields a value.
     /// Static rank-drop for a numeric-array AXIS reduction (#2303, RFC #2290
     /// Phase 3 follow-up). Returns the result type when the call is a recognised
@@ -21320,8 +21438,12 @@ impl Checker {
     }
 
     fn check_list_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Option<Ty> {
+        // An untyped-literal element (`auto xs = [0]`) compares as its default
+        // type (#2558), so `xs.remove(n)` with an `int64` `n` is accepted.
+        let want = default_type(elem.clone());
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
+            let elem = &want;
             // A callable element is checked by signature, which `assignable`
             // treats as a wildcard (#2567).
             if (!assignable(&vt, elem) && !s.exception_upcast(&vt, elem)
@@ -21340,19 +21462,48 @@ impl Checker {
                 );
             }
         };
-        // `append` stays on the loose path the lowerer validates (D-0009),
-        // except that a callable element is checked by signature here so the
-        // mismatch is located (#2567). The argument is inferred once: when it
-        // is not a mismatched callable the call is typed as `None` like the
-        // other mutators.
-        if name == "append" {
-            if let [a] = args {
-                if a.name.is_none() && a.spread == ArgSpread::None && Self::ty_has_callable(elem) {
-                    check_val(self, a);
-                    return Some(Ty::Unit);
-                }
+        // A value STORED as an element (`append`, `insert`) must convert to the
+        // element type by a rule lowering builds (#2558): `coercible` (an int
+        // into a float list, `T` into `Optional[T]`, a conformer into an
+        // interface, a matching callable), and an existing collection value
+        // must keep its element representation (#2493). Before #2558 `append`
+        // was unchecked here and a `char` into a `list[str]` failed in lowering
+        // with no source location.
+        let check_store = |s: &mut Self, a: &Arg| {
+            let vt = s.infer(&a.value);
+            if !s.elem_store_ok(&vt, elem) {
+                s.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "list[{}] element has type {}{}",
+                        elem.display(),
+                        vt.display(),
+                        s.conformance_detail(&vt, elem)
+                    ),
+                    expr_span(&a.value),
+                );
+            } else {
+                s.check_no_collection_reinterpret(&a.value, &vt, elem);
             }
-            return None;
+        };
+        if name == "append" {
+            // A `*spread` argument stays on the loose path lowering reports.
+            if args.iter().any(|a| a.spread != ArgSpread::None) {
+                return None;
+            }
+            if args.len() != 1 {
+                self.error(
+                    ErrorCode::ZAP4025,
+                    format!("list.append(x) takes one argument, got {}", args.len()),
+                    span,
+                );
+                for a in args {
+                    self.infer(&a.value);
+                }
+            } else {
+                check_store(self, &args[0]);
+            }
+            return Some(Ty::Unit);
         }
         Some(match name {
             "extend" => {
@@ -21414,7 +21565,7 @@ impl Checker {
                             expr_span(&args[0].value),
                         );
                     }
-                    check_val(self, &args[1]);
+                    check_store(self, &args[1]);
                 }
                 Ty::Unit
             }
@@ -21618,11 +21769,9 @@ impl Checker {
                                  symmetric_difference_update, issubset, issuperset, isdisjoint";
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
-            if !assignable(&vt, elem)
-                && !s.exception_upcast(&vt, elem)
-                && !matches!(vt, Ty::Unknown)
-                && !s.coercible(&vt, elem)
-            {
+            // The element-store rule (#2558): `coercible` also checks a
+            // callable member by signature, which `assignable` wildcards.
+            if !s.elem_store_ok(&vt, elem) {
                 s.error(
                     ErrorCode::ZAP4024,
                     format!("set[{}] element has type {}", elem.display(), vt.display()),
@@ -21640,12 +21789,7 @@ impl Checker {
             // element that adopts the operand's numeric type.
             let literal_elem =
                 matches!(elem, Ty::UntypedInt | Ty::UntypedFloat) && assignable(elem, &et);
-            if !matches!(et, Ty::Unknown)
-                && !literal_elem
-                && !assignable(&et, elem)
-                && !s.exception_upcast(&et, elem)
-                && !s.coercible(&et, elem)
-            {
+            if !literal_elem && !s.elem_store_ok(&et, elem) {
                 s.error(
                     ErrorCode::ZAP4024,
                     format!(
@@ -21787,11 +21931,9 @@ impl Checker {
     fn check_oset_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Ty {
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
-            if !assignable(&vt, elem)
-                && !s.exception_upcast(&vt, elem)
-                && !matches!(vt, Ty::Unknown)
-                && !s.coercible(&vt, elem)
-            {
+            // The element-store rule (#2558): `coercible` also checks a
+            // callable member by signature, which `assignable` wildcards.
+            if !s.elem_store_ok(&vt, elem) {
                 s.error(
                     ErrorCode::ZAP4024,
                     format!("oset[{}] element has type {}", elem.display(), vt.display()),
@@ -21927,8 +22069,7 @@ impl Checker {
             if name == "update" && str_keys {
                 for a in &named {
                     let at = self.infer(&a.value);
-                    if !matches!(at, Ty::Unknown) && !assignable(&at, v) && !self.coercible(&at, v)
-                    {
+                    if !self.elem_store_ok(&at, v) {
                         self.error(
                             ErrorCode::ZAP4024,
                             format!(
@@ -22030,10 +22171,7 @@ impl Checker {
                 match positional.get(1) {
                     Some(d) => {
                         let dt = self.infer(&d.value);
-                        if !matches!(dt, Ty::Unknown)
-                            && !assignable(&dt, v)
-                            && !self.coercible(&dt, v)
-                        {
+                        if !self.elem_store_ok(&dt, v) {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!(
@@ -23961,6 +24099,27 @@ fn seam_callee_head(callee: &Expr) -> &Expr {
 /// A `char` and a `str` in either order — the pair #2541 compares by value.
 fn is_char_text_pair(a: &Ty, b: &Ty) -> bool {
     matches!((a, b), (Ty::Char, Ty::Str) | (Ty::Str, Ty::Char))
+}
+
+/// `t` with every `char` read as `str`, through tuples, collections and
+/// `Optional`: two types equal under this mapping hold text that compares by
+/// value (#2541), including a tuple / set / dict key of the other text layout,
+/// which a set or dict probe re-keys (#2559). Used by the set / oset
+/// membership check (#2558).
+fn text_layout_erased(t: &Ty) -> Ty {
+    let e = |x: &Ty| Box::new(text_layout_erased(x));
+    match t {
+        Ty::Char => Ty::Str,
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(text_layout_erased).collect()),
+        Ty::VarTuple(x) => Ty::VarTuple(e(x)),
+        Ty::List(x) => Ty::List(e(x)),
+        Ty::Set(x) => Ty::Set(e(x)),
+        Ty::OSet(x) => Ty::OSet(e(x)),
+        Ty::Deque(x) => Ty::Deque(e(x)),
+        Ty::Optional(x) => Ty::Optional(e(x)),
+        Ty::Dict(k, v) => Ty::Dict(e(k), e(v)),
+        other => other.clone(),
+    }
 }
 
 /// The value families a scalar type's values can be `==` to, for the ZAP4099

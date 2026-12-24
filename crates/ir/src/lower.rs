@@ -4273,6 +4273,40 @@ fn err(m: impl Into<String>) -> LowerError {
     }
 }
 
+/// [`err`] located at `span` (#2558): a lowering backstop that sema should
+/// have caught still names the offending source.
+fn err_at(m: impl Into<String>, span: Span) -> LowerError {
+    LowerError {
+        span: Some(span),
+        ..err(m)
+    }
+}
+
+/// `e`, located at `span` unless it already carries a location (#2558).
+fn locate(e: LowerError, span: Span) -> LowerError {
+    if e.span.is_some() {
+        e
+    } else {
+        LowerError {
+            span: Some(span),
+            ..e
+        }
+    }
+}
+
+/// Whether a value of IR type `vt` stored into a `float64` element `want` is
+/// the integer-to-float widening (#2558): `coerce` converts the integer word,
+/// as `insert`, indexed stores and displays already do. `bool`, `char` and
+/// enums are integer words too but are not numbers here; sema never admits
+/// them into a float element.
+fn int_widens_to_float_elem(vt: Ty, want: Elem) -> bool {
+    want == Elem::F64
+        && matches!(
+            vt,
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
+        )
+}
+
 /// The failure convention of an opt-in checked `extern "c"` call (FFI-5 / #545,
 /// `docs/design/c-ffi.md` §8), built by the `ffi.checked` / `ffi.checked_code`
 /// lowering facet and consumed by [`FnLower::lower_extern_call_checked`].
@@ -10114,6 +10148,7 @@ impl<'a> FnLower<'a> {
         actual == want
             || self.conforms_to_iface_elem(vt, want, actual)
             || self.exc_elem_compatible(vt, want)
+            || int_widens_to_float_elem(vt, want)
     }
 
     /// Coerce a key/member value `v` (type `vt`) to a collection's key element
@@ -11678,10 +11713,15 @@ impl<'a> FnLower<'a> {
                         Ok((d, int_ty))
                     }
                     _ => {
-                        let (d, rty) = self.binop(*op, l, lt, r, rt).map_err(|mut error| {
-                            error.span.get_or_insert(*span);
-                            error
-                        })?;
+                        // A membership probe the container rejects is located
+                        // at the probed value (#2558); any other operator
+                        // error at the expression.
+                        let at = if matches!(op, AstBin::In | AstBin::NotIn) {
+                            expr_span(lhs)
+                        } else {
+                            *span
+                        };
+                        let (d, rty) = self.binop(*op, l, lt, r, rt).map_err(|e| locate(e, at))?;
                         // #1654 / I#1677: fixed-width integer arithmetic is
                         // width-stable. The arithmetic arms compute at a 64-bit
                         // width; wrap the result back to the declared width
@@ -17094,7 +17134,8 @@ impl<'a> FnLower<'a> {
                         Some(kind) => self.expr_collection_context(el, self.elem_ty(kind))?,
                         None => self.expr(el)?,
                     };
-                    push(self, v, t)?;
+                    // A mismatched element names its source (#2558).
+                    push(self, v, t).map_err(|e| locate(e, expr_span(el)))?;
                 }
             }
         }
@@ -17983,8 +18024,14 @@ impl<'a> FnLower<'a> {
                     self.expr_coerced(&args[0].value, elem.ty(), zapc_diag::ErrorCode::ZAP4021)?
                 } else {
                     let (v, vt) = self.expr(&args[0].value)?;
+                    // A bare `T` added to a `set[Optional[T]]` is wrapped in
+                    // `Some`, as a display member is (#2486, #2558).
+                    let (v, vt) = self.lift_optional_member(v, vt, elem);
                     if !self.key_member_ok(vt, elem, elem_kind(vt, &self.ctx.nested)?) {
-                        return Err(err("add() value has the wrong element type"));
+                        return Err(err_at(
+                            "add() value has the wrong element type",
+                            expr_span(&args[0].value),
+                        ));
                     }
                     self.coerce(v, vt, elem.ty())
                 };
@@ -19769,8 +19816,13 @@ impl<'a> FnLower<'a> {
                 let (v, vt) = self.expr(&args[0].value)?;
                 // `heap[float64]` admits an `f64` element (#800), so classify the
                 // pushed value with `value_elem_kind` too.
-                if value_elem_kind(vt, &self.ctx.nested)? != elem {
-                    return Err(err("push() value has the wrong element type"));
+                if value_elem_kind(vt, &self.ctx.nested)? != elem
+                    && !int_widens_to_float_elem(vt, elem)
+                {
+                    return Err(err_at(
+                        "push() value has the wrong element type",
+                        expr_span(&args[0].value),
+                    ));
                 }
                 let v = self.coerce(v, vt, elem.ty());
                 let v = self.box_elem_for_store(v, elem.ty());
@@ -19837,8 +19889,13 @@ impl<'a> FnLower<'a> {
                     return Err(err(format!("{name}() takes exactly one argument")));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem {
-                    return Err(err(format!("{name}() value has the wrong element type")));
+                if value_elem_kind(vt, &self.ctx.nested)? != elem
+                    && !int_widens_to_float_elem(vt, elem)
+                {
+                    return Err(err_at(
+                        format!("{name}() value has the wrong element type"),
+                        expr_span(&args[0].value),
+                    ));
                 }
                 let v = self.coerce(v, vt, elem.ty());
                 let v = self.box_elem_for_store(v, elem.ty());
@@ -20297,7 +20354,8 @@ impl<'a> FnLower<'a> {
                     return Err(err(format!("deque.{name}() takes one iterable")));
                 };
                 let (src, ty) = self.expr_collection_context(&arg.value, Ty::List(elem))?;
-                self.extend_deque(recv, elem, src, ty, name == "extendleft")?;
+                self.extend_deque(recv, elem, src, ty, name == "extendleft")
+                    .map_err(|e| locate(e, expr_span(&arg.value)))?;
                 Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "count" | "index" | "remove" => {
@@ -20507,11 +20565,15 @@ impl<'a> FnLower<'a> {
                 }
                 // A bare `None` member lowers as the element's `Optional` none.
                 let (v, vt) = self.expr_probe_key(&args[0].value, elem)?;
+                let at = expr_span(&args[0].value);
                 if name == "add" {
-                    self.oset_member_call(recv, v, vt, elem, true)?;
+                    self.oset_member_call(recv, v, vt, elem, true)
+                        .map_err(|e| locate(e, at))?;
                     return Ok((self.iconst(NONE_TY, 0), NONE_TY));
                 }
-                let b = self.oset_contains(recv, v, vt, elem)?;
+                let b = self
+                    .oset_contains(recv, v, vt, elem)
+                    .map_err(|e| locate(e, at))?;
                 Ok((b, Ty::I1))
             }
             "get" => {
@@ -23023,7 +23085,8 @@ impl<'a> FnLower<'a> {
                 let (iv, it) = self.expr(index)?;
                 let iv = self.coerce_index(iv, it);
                 let (v, vt) = self.expr_collection_context(value, self.elem_ty(elem))?;
-                self.check_index_value(vt, elem, true)?;
+                self.check_index_value(vt, elem, true)
+                    .map_err(|e| locate(e, span))?;
                 let v = self.coerce(v, vt, elem.ty());
                 let v = self.box_iface_or_value(v, elem.ty());
                 // --race (#684): a write of a shared heap list element, keyed on
@@ -23048,7 +23111,8 @@ impl<'a> FnLower<'a> {
                 // `box_if_value`, byte-for-byte unchanged.
                 let kv = self.box_elem_for_store(kv, kk.ty());
                 let (v, vt) = self.expr_collection_context(value, self.elem_ty(vk))?;
-                self.check_index_value(vt, vk, false)?;
+                self.check_index_value(vt, vk, false)
+                    .map_err(|e| locate(e, span))?;
                 let v = self.coerce(v, vt, vk.ty());
                 let v = self.box_iface_or_value(v, vk.ty());
                 let kfns = self.key_fn_args(kk)?;
@@ -23266,7 +23330,8 @@ impl<'a> FnLower<'a> {
                 );
                 let (rhs, rt) = self.expr(value)?;
                 let (res, rty) = self.aug_combine(op, cur, ety, rhs, rt)?;
-                self.check_index_value(rty, elem, true)?;
+                self.check_index_value(rty, elem, true)
+                    .map_err(|e| locate(e, span))?;
                 let res = self.coerce(res, rty, elem.ty());
                 let res = self.box_if_value(res, elem.ty());
                 self.emit_race_elem(bv, iv, "list element", true, span);
@@ -23310,7 +23375,8 @@ impl<'a> FnLower<'a> {
                 );
                 let (rhs, rt) = self.expr(value)?;
                 let (res, rty) = self.aug_combine(op, cur, vty, rhs, rt)?;
-                self.check_index_value(rty, vk, false)?;
+                self.check_index_value(rty, vk, false)
+                    .map_err(|e| locate(e, span))?;
                 let res = self.coerce(res, rty, vk.ty());
                 let res = self.box_if_value(res, vk.ty());
                 let kvb = self.box_if_value(kv, kk.ty());
@@ -23526,7 +23592,8 @@ impl<'a> FnLower<'a> {
             Ty::List(elem) => {
                 let (iv, it) = self.expr(index)?;
                 let iv = self.coerce_index(iv, it);
-                self.check_index_value(vt, elem, true)?;
+                self.check_index_value(vt, elem, true)
+                    .map_err(|e| locate(e, span))?;
                 let v = self.coerce(v, vt, elem.ty());
                 let v = self.box_iface_or_value(v, elem.ty());
                 // --race (#684): a write of a shared heap list element (chained).
@@ -23545,7 +23612,8 @@ impl<'a> FnLower<'a> {
                 // scalar / str / value-struct key it is the historical
                 // `box_if_value`, unchanged.
                 let kv = self.box_elem_for_store(kv, kk.ty());
-                self.check_index_value(vt, vk, false)?;
+                self.check_index_value(vt, vk, false)
+                    .map_err(|e| locate(e, span))?;
                 let v = self.coerce(v, vt, vk.ty());
                 let v = self.box_iface_or_value(v, vk.ty());
                 let kfns = self.key_fn_args(kk)?;
@@ -23578,7 +23646,8 @@ impl<'a> FnLower<'a> {
             Ty::Deque(elem) => {
                 let (index, ty) = self.expr(index)?;
                 let index = self.coerce_index(index, ty);
-                self.check_index_value(vt, elem, true)?;
+                self.check_index_value(vt, elem, true)
+                    .map_err(|e| locate(e, span))?;
                 let expected = self.elem_read_ty(elem);
                 let v = self.coerce(v, vt, expected);
                 let word = self.deque_item_word(v, expected, elem);
@@ -23809,8 +23878,12 @@ impl<'a> FnLower<'a> {
                 if actual != elem
                     && !self.conforms_to_iface_elem(vt, elem, actual)
                     && !self.exc_elem_compatible(vt, elem)
+                    && !int_widens_to_float_elem(vt, elem)
                 {
-                    return Err(err("append() value has the wrong element type"));
+                    return Err(err_at(
+                        "append() value has the wrong element type",
+                        expr_span(&args[0].value),
+                    ));
                 }
                 let v = self.coerce(v, vt, elem.ty());
                 let v = self.box_elem_for_store(v, elem.ty());
