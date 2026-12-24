@@ -24,11 +24,21 @@ match a float key.
 Each probe uses the destination collection's own key representation and hash
 table.
 Dict values still use ordinary equality after their keys match.
+Fixed tuple keys are re-keyed recursively into the destination layout, with an
+exact conversion check on each numeric field.
+Mixed unsigned or `float32` numeric tuple fields require an explicit conversion.
 
 Collections whose key types are disjoint share no members, so equality holds
 only when both are empty.
 For sets with disjoint element types, the subset test holds exactly when the
 candidate subset is empty.
-Hash tables for structured keys use their declared type's hash and equality.
+Fixed tuple keys are disjoint when their arities differ or corresponding
+fields have disjoint types.
+Hash tables for user struct, Optional, and variadic tuple keys use their
+declared type's hash and equality. A comparison across different declared
+types for these keys is a located type error because a destination hash cannot
+be inferred from cross-type scalar equality.
 Char/str keys and tuple keys with compatible text fields use the
 [#2559 text conversion](2541-char-str-value-comparison.md).
+The `issubset`, `issuperset`, and `isdisjoint` methods use these same probes
+for set and iterable operands (#2604).

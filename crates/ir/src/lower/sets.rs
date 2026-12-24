@@ -165,37 +165,22 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err(format!("set.{name}(other) takes exactly one argument")));
                 }
-                let other = self.set_operand(&args[0].value, elem)?;
-                let v = match name {
-                    "issubset" | "issuperset" => {
-                        let (subset, superset) = if name == "issubset" {
-                            (recv, other)
-                        } else {
-                            (other, recv)
-                        };
-                        let len = self.comparison_len(subset, "zap_set_len");
-                        self.set_subset(subset, elem, len, superset, elem)?
-                    }
-                    _ => {
-                        let result = self.alloca(Ty::I1);
-                        let t = self.new_value(Ty::I1);
-                        self.emit(Inst::BConst { dest: t, val: true });
-                        self.store(result, t);
-                        self.set_for_each(other, elem, |s, e| {
-                            let present = s.set_contains(recv, elem, e)?;
-                            s.if_then(present, |s| {
-                                let f = s.new_value(Ty::I1);
-                                s.emit(Inst::BConst {
-                                    dest: f,
-                                    val: false,
-                                });
-                                s.store(result, f);
-                                Ok(())
-                            })
-                        })?;
-                        self.load(result, Ty::I1)
-                    }
+                let source = &args[0].value;
+                let locate = |mut error: LowerError| {
+                    error.span.get_or_insert(expr_span(source));
+                    error
                 };
+                let (other, other_elem) =
+                    self.set_predicate_operand(source, elem).map_err(locate)?;
+                let (x, xelem, y, yelem) = if name == "issubset" {
+                    (recv, elem, other, other_elem)
+                } else {
+                    (other, other_elem, recv, elem)
+                };
+                let len = self.comparison_len(x, "zap_set_len");
+                let v = self
+                    .set_members_match(x, xelem, len, y, yelem, name != "isdisjoint")
+                    .map_err(locate)?;
                 Ok(Some((v, Ty::I1)))
             }
             _ => Ok(None),
@@ -377,6 +362,36 @@ impl<'a> FnLower<'a> {
             l.set_add_word(tmp, elem, x)
         })?;
         Ok(tmp)
+    }
+
+    /// Membership predicates keep the iterable's key kind unless its keys
+    /// already coerce to the receiver's kind, as with `set[Hashable]`.
+    fn set_predicate_operand(
+        &mut self,
+        source: &Expr,
+        elem: Elem,
+    ) -> Result<(Value, Elem), LowerError> {
+        let (value, ty) = self.expr(source)?;
+        if let Ty::Set(other) = ty {
+            if other == elem || !self.key_member_ok(self.elem_read_ty(other), elem, other) {
+                return Ok((value, other));
+            }
+        }
+        let declared = self.untyped_set_iterable(source).then_some(elem);
+        let (set, ty) = self.collect_set(source, declared, |s, add| {
+            s.iterate_value(value, ty, |s, item, actual_ty| {
+                let actual = elem_kind(actual_ty, &s.ctx.nested)?;
+                if actual != elem && s.key_member_ok(actual_ty, elem, actual) {
+                    let target = s.elem_read_ty(elem);
+                    let item = s.coerce(item, actual_ty, target);
+                    add(s, item, target)
+                } else {
+                    add(s, item, actual_ty)
+                }
+            })
+        })?;
+        let Ty::Set(elem) = ty else { unreachable!() };
+        Ok((set, elem))
     }
 
     /// A new set of the members of `src` that are (`keep_present`) or are not

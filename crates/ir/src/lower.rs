@@ -11756,7 +11756,11 @@ impl<'a> FnLower<'a> {
             // operand with side effects (e.g. a call) runs a single time, and we
             // branch to a shared join after each link just like `and` does. The
             // IR has no phi, so the result is merged through a stack slot.
-            Expr::Compare { first, rest, .. } => {
+            Expr::Compare { first, rest, span } => {
+                let locate = |mut error: LowerError| {
+                    error.span.get_or_insert(*span);
+                    error
+                };
                 // A single array comparison `a > 3` / `a == b` is a *mask*
                 // (#510, D-0175): return the `array[bool]` directly rather than
                 // reducing it to a scalar truthy. A chained comparison with any
@@ -11767,9 +11771,9 @@ impl<'a> FnLower<'a> {
                     let (lv, lt) = self.expr(first)?;
                     let (rv, rt) = self.expr(&rest[0].1)?;
                     if matches!(lt, Ty::Array(..)) || matches!(rt, Ty::Array(..)) {
-                        return self.binop(rest[0].0, lv, lt, rv, rt);
+                        return self.binop(rest[0].0, lv, lt, rv, rt).map_err(locate);
                     }
-                    let (cv, ct) = self.binop(rest[0].0, lv, lt, rv, rt)?;
+                    let (cv, ct) = self.binop(rest[0].0, lv, lt, rv, rt).map_err(locate)?;
                     let cb = self.truthy(cv, ct);
                     return Ok((cb, Ty::I1));
                 }
@@ -11779,7 +11783,7 @@ impl<'a> FnLower<'a> {
                 let last = rest.len() - 1;
                 for (i, (op, rhs)) in rest.iter().enumerate() {
                     let (rv, rt) = self.expr(rhs)?;
-                    let (cv, ct) = self.binop(*op, prev_v, prev_t, rv, rt)?;
+                    let (cv, ct) = self.binop(*op, prev_v, prev_t, rv, rt).map_err(locate)?;
                     let cb = self.truthy(cv, ct);
                     self.store(slot, cb);
                     if i != last {
@@ -17641,6 +17645,18 @@ impl<'a> FnLower<'a> {
         iterable: &Expr,
         declared: Option<Elem>,
     ) -> Result<(Value, Ty), LowerError> {
+        self.collect_set(iterable, declared, |s, add| s.iterate(iterable, add))
+    }
+
+    fn collect_set(
+        &mut self,
+        iterable: &Expr,
+        declared: Option<Elem>,
+        drive: impl FnOnce(
+            &mut Self,
+            &mut dyn FnMut(&mut Self, Value, Ty) -> Result<(), LowerError>,
+        ) -> Result<(), LowerError>,
+    ) -> Result<(Value, Ty), LowerError> {
         let set = self.new_value(Ty::Set(declared.unwrap_or(Elem::I64)));
         self.emit(Inst::Call {
             dest: Some(set),
@@ -17648,11 +17664,11 @@ impl<'a> FnLower<'a> {
             args: vec![],
         });
         let elem: std::cell::Cell<Option<Elem>> = std::cell::Cell::new(declared);
-        self.iterate(iterable, |s, v, t| {
+        drive(self, &mut |s, v, t| {
             let ek = match elem.get() {
                 Some(e) => {
-                    if !s.key_member_ok(t, e, elem_kind(t, &s.ctx.nested)?) {
-                        return Err(err("set elements must all have the same representation"));
+                    if !s.check_set_ctor_member(iterable, t, e)? {
+                        return Ok(());
                     }
                     e
                 }
@@ -17672,6 +17688,52 @@ impl<'a> FnLower<'a> {
         let ek = elem.get().unwrap_or(Elem::I64);
         self.func.value_types[set as usize] = Ty::Set(ek);
         Ok((set, Ty::Set(ek)))
+    }
+
+    /// An unconstrained element type (such as the element of `[]`, `()`,
+    /// or an expression derived from them) may acquire a fallback storage
+    /// kind in lowering. That kind says nothing about the contents.
+    fn untyped_set_iterable(&self, source: &Expr) -> bool {
+        use crate::mono::SemaTy;
+        if matches!(source, Expr::List(items, _) | Expr::Tuple(items, _) if items.is_empty()) {
+            return true;
+        }
+        match self.ctx.types.type_at(expr_span(source)) {
+            Some(SemaTy::List(elem) | SemaTy::Set(elem) | SemaTy::Dict(elem, _)) => {
+                **elem == SemaTy::Unknown
+            }
+            Some(SemaTy::Tuple(items)) => items.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn check_set_ctor_member(
+        &mut self,
+        source: &Expr,
+        actual: Ty,
+        declared: Elem,
+    ) -> Result<bool, LowerError> {
+        if elem_kind(actual, &self.ctx.nested)
+            .is_ok_and(|kind| self.key_member_ok(actual, declared, kind))
+        {
+            return Ok(true);
+        }
+        let message = format!(
+            "set constructor expects elements of type '{}', found '{}'",
+            self.render_ty(&self.elem_read_ty(declared)),
+            self.render_ty(&actual)
+        );
+        if self.untyped_set_iterable(source) {
+            // Keep evaluating the source normally. Only an iteration that
+            // actually produces an incompatible member can fail.
+            let kind = self.iconst(Ty::I64, exception_type_id_name("TypeError").unwrap());
+            let message = self.strconst(&message);
+            self.throwing_call(None, "zap_panic_typed", vec![kind, message]);
+            return Ok(false);
+        }
+        let mut error = err_code(zapc_diag::ErrorCode::ZAP4024, message);
+        error.span = Some(expr_span(source));
+        Err(error)
     }
 
     /// list(iterable) (#1460): a fresh list of the iterable's elements in order,
@@ -20536,13 +20598,13 @@ impl<'a> FnLower<'a> {
             0 => {}
             1 if args[0].name.is_none() => {
                 let iterable = &args[0].value;
-                // An empty list literal has no elements to add. Its default
-                // integer kind must not constrain the declared oset kind.
-                if !matches!(iterable, Expr::List(items, _) if items.is_empty()) {
-                    self.iterate(iterable, |st, v, t| {
-                        st.oset_member_call(s, v, t, elem, true).map(|_| ())
-                    })?;
-                }
+                self.iterate(iterable, |st, v, t| {
+                    let (v, t) = st.lift_optional_member(v, t, elem);
+                    if st.check_set_ctor_member(iterable, t, elem)? {
+                        st.oset_member_call(s, v, t, elem, true)?;
+                    }
+                    Ok(())
+                })?;
             }
             _ => {
                 return Err(err(
@@ -21533,18 +21595,64 @@ impl<'a> FnLower<'a> {
         Ok((d, Ty::I1))
     }
 
-    fn collection_keys_overlap(&self, l: Elem, r: Elem) -> bool {
-        let numeric = |elem| {
-            matches!(
-                elem,
-                Elem::I64 | Elem::F64 | Elem::Bool | Elem::Char | Elem::Enum(_)
-            )
+    fn collection_keys_overlap(&self, l: Elem, r: Elem) -> Result<bool, LowerError> {
+        self.comparison_key_types_overlap(self.elem_read_ty(l), self.elem_read_ty(r))
+    }
+
+    fn comparison_key_types_overlap(&self, l: Ty, r: Ty) -> Result<bool, LowerError> {
+        if l == r || matches!((l, r), (Ty::Char, Ty::Ptr) | (Ty::Ptr, Ty::Char)) {
+            return Ok(true);
+        }
+        let numeric = |ty: Ty| ty.is_float() || ty.int_width().is_some();
+        if numeric(l) && numeric(r) {
+            // ZAP4024/ZAP4027 keep unsigned integers and f32 out of the
+            // top-level key-word ABI. Tuple fields have their own types.
+            let signed_word_or_f64 = |ty: Ty| !ty.is_unsigned() && ty != Ty::F32;
+            if signed_word_or_f64(l) && signed_word_or_f64(r) {
+                return Ok(true);
+            }
+            return Err(err_code(
+                zapc_diag::ErrorCode::ZAP4024,
+                "mixed tuple key fields involving an unsigned integer or float32 +                 require an explicit conversion",
+            ));
+        }
+        let tuple_fields = |ty| match ty {
+            Ty::Struct(sid) if optional_layout(self.ctx, ty).is_none() => {
+                self.plain_tuple_fields(sid)
+            }
+            _ => None,
         };
-        l == r || (numeric(l) && numeric(r)) || self.text_rekeyable(l, r)
+        let lf = tuple_fields(l);
+        let rf = tuple_fields(r);
+        if let (Some(lf), Some(rf)) = (&lf, &rf) {
+            if lf.len() != rf.len() {
+                return Ok(false);
+            }
+            for (&a, &b) in lf.iter().zip(rf) {
+                if !self.comparison_key_types_overlap(a, b)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let needs_same_type = |ty, fields: &Option<Vec<Ty>>| {
+            matches!(ty, Ty::VarTuple(_)) || (matches!(ty, Ty::Struct(_)) && fields.is_none())
+        };
+        if needs_same_type(l, &lf) || needs_same_type(r, &rf) {
+            return Err(err_code(
+                zapc_diag::ErrorCode::ZAP4024,
+                format!(
+                    "cannot compare collection keys of type '{}' and '{}': +                     structured keys require the same declared type",
+                    self.render_ty(&l),
+                    self.render_ty(&r),
+                ),
+            ));
+        }
+        Ok(false)
     }
 
     /// Convert a key to the destination hash table's representation, branching
-    /// to `missing` if no exact numeric counterpart exists.
+    /// to `missing` if an exact numeric conversion fails.
     fn comparison_probe_key(
         &mut self,
         key: Value,
@@ -21552,15 +21660,45 @@ impl<'a> FnLower<'a> {
         to: Elem,
         missing: BlockId,
     ) -> Value {
+        if from == to {
+            return key;
+        }
         if self.text_rekeyable(from, to) {
             return self.rekey_elem(key, from, to);
         }
-        // All non-float numeric keys use the same signed integer word. Even
-        // for bool/char, a word outside the key's domain simply misses.
-        if from == to || (from != Elem::F64 && to != Elem::F64) {
+        let converted = self.comparison_rekey_field(key, from.ty(), to.ty(), missing);
+        self.coerce_probe_key(converted, to.ty(), to)
+    }
+
+    fn comparison_rekey_field(&mut self, key: Value, from: Ty, to: Ty, missing: BlockId) -> Value {
+        if from == to {
             return key;
         }
-        let float = self.coerce(key, from.ty(), Ty::F64);
+        if let (Ty::Struct(a), Ty::Struct(b)) = (from, to) {
+            let from_fields = self.plain_tuple_fields(a).expect("compatible tuple key");
+            let to_fields = self.plain_tuple_fields(b).expect("compatible tuple key");
+            let dest = self.new_value(to);
+            self.emit(Inst::StructNew { dest, sid: b });
+            for (i, (src_ty, dst_ty)) in from_fields.into_iter().zip(to_fields).enumerate() {
+                let field = self.field_get(key, a, i as u32, src_ty);
+                let val = self.comparison_rekey_field(field, src_ty, dst_ty, missing);
+                self.emit(Inst::FieldSet {
+                    base: dest,
+                    sid: b,
+                    idx: i as u32,
+                    val,
+                });
+            }
+            return dest;
+        }
+        if matches!((from, to), (Ty::Char, Ty::Ptr) | (Ty::Ptr, Ty::Char)) {
+            return self.rekey_text(key, from, to);
+        }
+        if from != Ty::F64 && to != Ty::F64 {
+            let integer = self.coerce(key, from, Ty::I64);
+            return self.comparison_narrow_integer(integer, to, missing);
+        }
+        let float = self.coerce(key, from, Ty::F64);
         // FPToSI is undefined outside [-2^63, 2^63), including infinities.
         // An i64 converted to f64 can round up to the exclusive upper bound.
         let limit = (1u64 << 63) as f64;
@@ -21598,13 +21736,14 @@ impl<'a> FnLower<'a> {
         self.position(check_exact);
         let integer = self.convert(float, Ty::F64, Ty::I64);
         let exact = self.new_value(Ty::I1);
-        let converted = if from != Elem::F64 {
+        let converted = if from != Ty::F64 {
             // An integer may lose precision when represented as a float.
+            let original = self.coerce(key, from, Ty::I64);
             self.emit(Inst::ICmp {
                 dest: exact,
                 pred: CmpPred::Eq,
                 lhs: integer,
-                rhs: key,
+                rhs: original,
             });
             float
         } else {
@@ -21624,7 +21763,35 @@ impl<'a> FnLower<'a> {
             else_bb: missing,
         });
         self.position(probe);
-        converted
+        if to == Ty::F64 {
+            converted
+        } else {
+            self.comparison_narrow_integer(converted, to, missing)
+        }
+    }
+
+    /// A tuple field may have a narrower logical type than the runtime key
+    /// word. Check the round trip so e.g. 3 never probes a bool field as True.
+    fn comparison_narrow_integer(&mut self, integer: Value, to: Ty, missing: BlockId) -> Value {
+        let narrowed = self.coerce(integer, Ty::I64, to);
+        if to.int_width() != Some(64) {
+            let roundtrip = self.coerce(narrowed, to, Ty::I64);
+            let exact = self.new_value(Ty::I1);
+            self.emit(Inst::ICmp {
+                dest: exact,
+                pred: CmpPred::Eq,
+                lhs: roundtrip,
+                rhs: integer,
+            });
+            let probe = self.new_block();
+            self.set_term(Term::BrIf {
+                cond: exact,
+                then_bb: probe,
+                else_bb: missing,
+            });
+            self.position(probe);
+        }
+        narrowed
     }
 
     fn comparison_len(&mut self, collection: Value, len_func: &str) -> Value {
@@ -21686,7 +21853,7 @@ impl<'a> FnLower<'a> {
         let Ty::Dict(rkk, rvk) = rt else {
             return Err(err("a dict compares for equality only with another dict"));
         };
-        let overlap = self.collection_keys_overlap(lkk, rkk);
+        let overlap = self.collection_keys_overlap(lkk, rkk)?;
         let llen = self.comparison_len(l, "zap_dict_len");
         let rlen = self.comparison_len(r, "zap_dict_len");
         if !overlap {
@@ -21893,7 +22060,7 @@ impl<'a> FnLower<'a> {
         });
 
         self.position(subset_bb);
-        let subset = self.set_subset(l, lelem, llen, r, relem)?;
+        let subset = self.set_members_match(l, lelem, llen, r, relem, true)?;
         self.store(result, subset);
         self.set_term(Term::Br(end_bb));
 
@@ -22038,22 +22205,23 @@ impl<'a> FnLower<'a> {
         Ok((eq, Ty::I1))
     }
 
-    /// Whether every member of set `x` is also a member of set `y` (`x ⊆ y`),
-    /// as an `i1`. Walks `x`'s members (`zap_set_items`) and probes each in `y`
-    /// (`zap_set_contains_*`), short-circuiting to False on the first member of
-    /// `x` that `y` lacks. The empty set is a subset of everything, so the result
-    /// starts True. Used by [`FnLower::set_order_cmp`] (#1334). Leaves the builder
-    /// positioned at the join block, with the result loaded from a slot.
-    fn set_subset(
+    /// Probe every member of `x` in `y`. A subset requires every probe to
+    /// succeed, and disjointness requires every probe to miss.
+    fn set_members_match(
         &mut self,
         x: Value,
         xelem: Elem,
         xlen: Value,
         y: Value,
         yelem: Elem,
+        expect_present: bool,
     ) -> Result<Value, LowerError> {
-        if !self.collection_keys_overlap(xelem, yelem) {
-            return Ok(self.comparison_is_empty(xlen));
+        if !self.collection_keys_overlap(xelem, yelem)? {
+            return Ok(if expect_present {
+                self.comparison_is_empty(xlen)
+            } else {
+                self.bconst(true)
+            });
         }
         let result = self.alloca(Ty::I1);
         let t = self.new_value(Ty::I1);
@@ -22072,7 +22240,7 @@ impl<'a> FnLower<'a> {
         let cond_bb = self.new_block();
         let body_bb = self.new_block();
         let incr_bb = self.new_block();
-        let miss_bb = self.new_block();
+        let mismatch_bb = self.new_block();
         let end_bb = self.new_block();
         self.set_term(Term::Br(cond_bb));
 
@@ -22100,15 +22268,20 @@ impl<'a> FnLower<'a> {
             func: format!("zap_list_get_{}", xelem.val_suffix()),
             args: vec![items, i],
         });
-        let probe = self.comparison_probe_key(e, xelem, yelem, miss_bb);
+        let (present_bb, absent_bb) = if expect_present {
+            (incr_bb, mismatch_bb)
+        } else {
+            (mismatch_bb, incr_bb)
+        };
+        let probe = self.comparison_probe_key(e, xelem, yelem, absent_bb);
         let present = self.set_contains(y, yelem, probe)?;
         self.set_term(Term::BrIf {
             cond: present,
-            then_bb: incr_bb,
-            else_bb: miss_bb,
+            then_bb: present_bb,
+            else_bb: absent_bb,
         });
 
-        self.position(miss_bb);
+        self.position(mismatch_bb);
         let f = self.new_value(Ty::I1);
         self.emit(Inst::BConst {
             dest: f,
@@ -22143,7 +22316,7 @@ impl<'a> FnLower<'a> {
     /// - `a >  b` — `a` is a *proper* superset (`b ⊆ a` and `len(a) > len(b)`).
     ///
     /// This is a partial order: two sets can be incomparable (both `<` and `>`
-    /// False). Membership reuses [`FnLower::set_subset`]; strictness ANDs in a
+    /// False). Membership reuses [`FnLower::set_members_match`]; strictness ANDs in a
     /// length inequality. Unlike equality, the operation is **not** symmetric, so
     /// the operands are never swapped (the caller passes the left operand as `l`).
     fn set_order_cmp(
@@ -22162,8 +22335,8 @@ impl<'a> FnLower<'a> {
         // Subset in the direction the operator needs; `<`/`<=` ask `l ⊆ r`,
         // `>`/`>=` ask `r ⊆ l`.
         let subset = match op {
-            AstBin::Le | AstBin::Lt => self.set_subset(l, lelem, llen, r, relem)?,
-            AstBin::Ge | AstBin::Gt => self.set_subset(r, relem, rlen, l, lelem)?,
+            AstBin::Le | AstBin::Lt => self.set_members_match(l, lelem, llen, r, relem, true)?,
+            AstBin::Ge | AstBin::Gt => self.set_members_match(r, relem, rlen, l, lelem, true)?,
             _ => unreachable!("set_order_cmp only handles < <= > >="),
         };
         // Non-strict operators are the subset test alone; strict operators AND in

@@ -87,6 +87,7 @@ fn variadic_algebra_accepts_zero_one_or_many_operands() {
 fn any_iterable_operand_is_accepted() {
     assert_ok(&prog(
         "    print(s.issubset([1, 2, 3, 4]))\n    print(s.isdisjoint(range(10, 20)))\n\
+         \x20   print(s.issubset([1.5]), s.issuperset({1.0}), s.isdisjoint([\"a\"]))\n\
          \x20   print(len(s.symmetric_difference(tuple([1, 9]))))\n    deque[int64] q = deque[int64]()\n\
          \x20   s.update(q)\n    dict[int64, str] m = {5: \"a\"}\n    s.update(m)",
     ));
@@ -96,7 +97,6 @@ fn any_iterable_operand_is_accepted() {
 fn operand_element_type_is_checked() {
     assert_code(&prog("    s.update([\"a\"])"), "ZAP4024", "str");
     assert_code(&prog("    print(s.union({\"a\"}))"), "ZAP4024", "str");
-    assert_code(&prog("    print(s.issubset([1.5]))"), "ZAP4024", "float");
     assert_code(
         &prog("    s.symmetric_difference_update([\"a\"])"),
         "ZAP4024",

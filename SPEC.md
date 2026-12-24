@@ -302,8 +302,10 @@ explicitly. The operand may be any iterable — a list, another set, a `dict`
 rejected: an empty set has no element type to infer, so write `set[T]()`.
 
 **Ordered-set constructors (#983, #2591).** `oset[T]()` and `oset[T]([])` each
-build a fresh empty ordered set of type `oset[T]`. A populated
-`oset[T](iterable)` keeps the first occurrence of each element in iteration order.
+build a fresh empty ordered set of type `oset[T]`. Both typed set constructors
+also accept untyped empty iterables such as `()` and empty comprehensions
+(#2594, #2603). A populated `oset[T](iterable)` keeps the first occurrence of
+each element in iteration order.
 
 **Unpacking in displays (`*` / `**`, #598).** A `*expr` inside a list, set, or
 tuple display splices an iterable's elements in place, and a `**expr` inside a
@@ -614,9 +616,14 @@ feature.
 - Set equality and subset ordering compare membership. Dict equality compares
   keys and their corresponding values. Numeric keys and set elements compare
   across types by exact value (#2590). This includes the numeric values of
-  booleans, character codepoints, and fieldless enum discriminants. Sets and
-  dicts with disjoint key types compare equal only when both are empty. The
-  empty set is a subset of every set.
+  booleans, character codepoints, and fieldless enum discriminants. Fixed tuple
+  keys compare recursively by field using the same numeric and text rules.
+  Keys are disjoint when their builtin types cannot match or when their fixed
+  tuples differ in arity or have disjoint corresponding fields. Collections
+  with disjoint key types compare equal only when both are empty. User struct,
+  Optional, and variadic tuple keys require the same declared type across
+  collections. The empty set is a subset of every set. The `issubset`,
+  `issuperset`, and `isdisjoint` methods use the same key rules (#2604).
 - Membership `in` / `not in` (D-0024, #593): `x in xs` tests whether `x` is a
   member of `xs` (a collection element, a `dict` key, or a substring of a
   `str`); the result is a strict `bool`. `x not in xs` is its negation —
