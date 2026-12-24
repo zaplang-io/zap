@@ -180,35 +180,69 @@ fn render_derive_failure(file: &str, src: Option<&str>, di: &zapc_ir::DeriveErro
     }
 }
 
-/// Print lowering errors to stderr: a `@derive` failure through
-/// [`render_derive_failure`] (with the entry source), and any ordinary lowering
-/// error as the `ZAP6xxx` header — located when the error carries a span (#1753),
-/// otherwise location-free exactly as before.
-fn report_lower_errors(file: &str, errs: Vec<zapc_ir::LowerError>) {
+/// Render lowering errors through the shared renderer, one string per error: a
+/// `@derive` failure through [`render_derive_failure`] (with the entry source),
+/// and any ordinary lowering error as the `error[ZAPnnnn]` header, located with
+/// the source line and caret when the error carries a span (#1753), otherwise
+/// location-free. Every command that lowers a program (`zap ir`, `zap build`,
+/// `zap run`, `zap test`) prints lowering errors through this one function, so
+/// they look the same everywhere (#2602). Split out so it is testable without
+/// capturing stderr.
+fn format_lower_errors(file: &str, errs: Vec<zapc_ir::LowerError>) -> Vec<String> {
     let mut sources = SourceMap::default();
-    for e in errs {
-        if let Some(di) = e.derive {
-            // `render_derive_failure` only consults `src` when a span is present;
-            // the derive payload always carries one (the user's field).
-            let rendered = {
+    errs.into_iter()
+        .map(|e| {
+            if let Some(di) = e.derive {
+                // `render_derive_failure` only consults `src` when a span is
+                // present; the derive payload always carries one (the user's field).
                 let src = sources.source(file);
                 render_derive_failure(file, src, &di)
-            };
-            eprintln!("{rendered}");
-        } else {
-            // A lowering error that knows its source span (#1753) renders with
-            // the caret line like a sema error; the rest stay location-free.
-            let span = e.span.map(|s| (s.start, s.end));
-            let src = if span.is_some() {
-                sources.source(file)
             } else {
-                None
-            };
-            eprintln!(
-                "{}",
+                // A lowering error that knows its source span (#1753) renders
+                // with the caret line like a sema error; the rest stay
+                // location-free.
+                let span = e.span.map(|s| (s.start, s.end));
+                let src = if span.is_some() {
+                    sources.source(file)
+                } else {
+                    None
+                };
                 zapc_diag::render::render_diagnostic(src, file, e.code, &e.message, span)
-            );
-        }
+            }
+        })
+        .collect()
+}
+
+/// Print lowering errors to stderr (see [`format_lower_errors`]).
+fn report_lower_errors(file: &str, errs: Vec<zapc_ir::LowerError>) {
+    for line in format_lower_errors(file, errs) {
+        eprintln!("{line}");
+    }
+}
+
+/// The stderr lines for a failed `zap build` / `zap run` of `file` (#2602).
+/// Lowering diagnostics are errors in the program, so they render exactly as
+/// `zap ir` and sema render them ([`format_lower_errors`]): code, location,
+/// source line and caret, one diagnostic per entry. Only a real backend failure
+/// (LLVM, runtime compile, link) carries the `codegen error:` label.
+#[cfg_attr(not(feature = "codegen"), allow(dead_code))]
+fn format_build_error(file: &str, e: zapc_ir::BuildError) -> Vec<String> {
+    match e {
+        zapc_ir::BuildError::Lower(errs) => format_lower_errors(file, errs),
+        zapc_ir::BuildError::Backend(msg) => vec![format!("{file}: codegen error: {msg}")],
+    }
+}
+
+/// The failure message `zap test` records for a test file whose harness did not
+/// build (#2602). The test report already names the file, so a backend failure
+/// keeps its bare `codegen error: ...` text; lowering diagnostics render through
+/// [`format_lower_errors`] (they name their own `file:line:col`), joined one per
+/// line.
+#[cfg_attr(not(feature = "codegen"), allow(dead_code))]
+fn build_failure_message(file: &str, e: zapc_ir::BuildError) -> String {
+    match e {
+        zapc_ir::BuildError::Lower(errs) => format_lower_errors(file, errs).join("\n"),
+        zapc_ir::BuildError::Backend(msg) => format!("codegen error: {msg}"),
     }
 }
 
@@ -659,7 +693,9 @@ fn backend(
         loc,
         &extra_link,
     ) {
-        eprintln!("{file}: codegen error: {e}");
+        for line in format_build_error(file, e) {
+            eprintln!("{line}");
+        }
         cleanup();
         return ExitCode::from(1);
     }
@@ -711,6 +747,9 @@ fn backend(
     eprintln!("(rebuild with --features zapc/llvm, which requires an LLVM toolchain)");
     ExitCode::from(1)
 }
+
+#[cfg(test)]
+mod build_error_render_tests;
 
 #[cfg(test)]
 mod render_tests {

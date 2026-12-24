@@ -97,6 +97,34 @@ fn feed_line(session: &mut Session, buffer: &mut String, line: &str, interactive
     Feed::Done
 }
 
+/// The diagnostics the REPL prints for an entry that type-checked but did not
+/// compile (#2608). A lowering diagnostic prints with its code, as
+/// `error[ZAPnnnn]: message`, one per error, the same location-free form the
+/// REPL uses for its own type errors (an entry has no source file to point
+/// into). A `@derive` failure under a derive keeps its `ZAP7003` "cannot derive"
+/// header. A real backend failure (LLVM, JIT engine) keeps the `codegen error:`
+/// label, as on the build path.
+#[cfg_attr(not(feature = "codegen"), allow(dead_code))]
+fn build_error_diagnostics(e: zapc_ir::BuildError) -> Vec<String> {
+    match e {
+        zapc_ir::BuildError::Lower(errs) => errs
+            .into_iter()
+            .map(|e| match e.derive.as_deref() {
+                Some(zapc_ir::DeriveErrorInfo {
+                    trait_and_type: Some((trait_name, type_name)),
+                    cause_message,
+                    ..
+                }) => format!(
+                    "error[{}]: cannot derive `{trait_name}` for `{type_name}`: {cause_message}",
+                    zapc_diag::ErrorCode::ZAP7003
+                ),
+                _ => format!("error[{}]: {}", e.code, e.message),
+            })
+            .collect(),
+        zapc_ir::BuildError::Backend(msg) => vec![format!("codegen error: {msg}")],
+    }
+}
+
 /// Evaluate one entry and print its diagnostics / uncaught-exception message.
 #[cfg(feature = "codegen")]
 fn eval_and_report(session: &mut Session, entry: &str) {
@@ -565,7 +593,7 @@ mod engine {
                 Ok(o) => o,
                 Err(e) => {
                     return EvalOutcome {
-                        diagnostics: vec![format!("error: {e}")],
+                        diagnostics: super::build_error_diagnostics(e),
                         runtime_error: None,
                     }
                 }
@@ -1117,5 +1145,123 @@ mod engine {
             | Expr::Cast { span, .. }
             | Expr::Comptime { span, .. } => *span,
         }
+    }
+}
+
+/// How the REPL reports an entry that type-checked but did not compile (#2608):
+/// each lowering diagnostic with its code, one per error, in the REPL's own
+/// location-free form; `codegen error:` only for a real backend failure.
+#[cfg(test)]
+mod build_error_tests {
+    use super::build_error_diagnostics;
+    use zapc_diag::ErrorCode;
+    use zapc_ir::{BuildError, DeriveErrorInfo, LowerError};
+    use zapc_syntax::span::Span;
+
+    fn lower_err(code: ErrorCode, message: &str, span: Option<Span>) -> LowerError {
+        LowerError {
+            code,
+            message: message.to_string(),
+            derive: None,
+            span,
+        }
+    }
+
+    #[test]
+    fn a_lowering_error_prints_with_its_code() {
+        let out = build_error_diagnostics(BuildError::Lower(vec![lower_err(
+            ErrorCode::ZAP6001,
+            "generic specialization limit exceeded for 'depth'",
+            None,
+        )]));
+        assert_eq!(
+            out,
+            vec!["error[ZAP6001]: generic specialization limit exceeded for 'depth'".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_span_does_not_add_a_location() {
+        // The span points into the REPL's generated entry module, which the user
+        // never wrote; like the REPL's type errors, the line is location-free.
+        let out = build_error_diagnostics(BuildError::Lower(vec![lower_err(
+            ErrorCode::ZAP6001,
+            "m",
+            Some(Span { start: 4, end: 9 }),
+        )]));
+        assert_eq!(out, vec!["error[ZAP6001]: m".to_string()]);
+    }
+
+    #[test]
+    fn several_lowering_errors_print_one_each_in_order() {
+        let out = build_error_diagnostics(BuildError::Lower(vec![
+            lower_err(ErrorCode::ZAP6001, "one", None),
+            lower_err(ErrorCode::ZAP4021, "two", None),
+            lower_err(ErrorCode::ZAP5076, "three", None),
+        ]));
+        assert_eq!(
+            out,
+            vec![
+                "error[ZAP6001]: one".to_string(),
+                "error[ZAP4021]: two".to_string(),
+                "error[ZAP5076]: three".to_string(),
+            ]
+        );
+        for d in &out {
+            assert!(!d.contains("; "), "{d}");
+            assert!(!d.contains("codegen error"), "{d}");
+        }
+    }
+
+    fn derive_err(trait_and_type: Option<(&str, &str)>) -> LowerError {
+        let span = Span { start: 0, end: 3 };
+        LowerError {
+            code: ErrorCode::ZAP7002,
+            message: "`Ser`: list element type is not serializable".to_string(),
+            derive: Some(Box::new(DeriveErrorInfo {
+                trait_and_type: trait_and_type.map(|(t, ty)| (t.to_string(), ty.to_string())),
+                cause_message: "`Ser`: list element type is not serializable".to_string(),
+                cause_span: span,
+                cause_is_user: true,
+                instantiation_span: None,
+                frames: vec![("field `items` of `Bag`".to_string(), span)],
+            })),
+            span: None,
+        }
+    }
+
+    #[test]
+    fn a_derive_failure_keeps_its_zap7003_cannot_derive_header() {
+        let out =
+            build_error_diagnostics(BuildError::Lower(vec![derive_err(Some(("Ser", "Bag")))]));
+        assert_eq!(
+            out,
+            vec![
+                "error[ZAP7003]: cannot derive `Ser` for `Bag`: `Ser`: list element type is not \
+                 serializable"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comptime_failure_outside_a_derive_prints_its_own_code() {
+        let out = build_error_diagnostics(BuildError::Lower(vec![derive_err(None)]));
+        assert_eq!(
+            out,
+            vec!["error[ZAP7002]: `Ser`: list element type is not serializable".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_backend_failure_keeps_the_codegen_error_label() {
+        // BACKEND: a JIT engine failure is not a diagnostic about the entry.
+        let out = build_error_diagnostics(BuildError::Backend(
+            "failed to add the entry module to the JIT engine".to_string(),
+        ));
+        assert_eq!(
+            out,
+            vec!["codegen error: failed to add the entry module to the JIT engine".to_string()]
+        );
     }
 }

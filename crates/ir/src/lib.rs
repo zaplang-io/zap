@@ -17,7 +17,7 @@ pub use zapc_mono as mono;
 
 pub use lower::{
     located_lower_message, lower_module, lower_module_opts, lower_module_opts_with_types,
-    lower_module_opts_with_types_located, SourceLoc,
+    lower_module_opts_with_types_located, BuildError, SourceLoc,
 };
 pub use zapc_ir_core::{
     AnyDesc, ArrayMathOp, AtomicOrd, AtomicRmwOp, BinOp, Block, BlockId, CastKind, CmpPred, Dtype,

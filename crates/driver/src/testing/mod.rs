@@ -304,7 +304,10 @@ mod run_impl {
             // The `@test` harness binary links no executable `build.zap` inputs.
             &zapc_codegen::LinkInputs::default(),
         ) {
-            results.push(file_error(&display, format!("codegen error: {e}")));
+            results.push(file_error(
+                &display,
+                crate::build_failure_message(&display, e),
+            ));
             return;
         }
 

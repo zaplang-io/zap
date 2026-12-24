@@ -25,6 +25,7 @@ use inkwell::context::Context;
 use inkwell::execution_engine::ExecutionEngine;
 use inkwell::OptimizationLevel;
 
+use zapc_ir::BuildError;
 use zapc_syntax::ast::Module as AstModule;
 
 /// The process-global runtime: the C runtime is compiled and `dlopen`ed exactly
@@ -115,11 +116,16 @@ impl ReplJit {
     /// catches an uncaught Zap exception instead of exiting. Returns the outcome
     /// (ok, or the caught runtime-error message). `entry` must name a function
     /// defined in `ast` that carries the implicit top-level landing pad.
-    pub fn run_entry(&mut self, ast: &AstModule, entry: &str) -> Result<EntryOutcome, String> {
+    ///
+    /// A program that fails to lower comes back as [`BuildError::Lower`] with its
+    /// structured diagnostics, so the caller can render each with its code
+    /// (#2608); every other failure is [`BuildError::Backend`].
+    pub fn run_entry(&mut self, ast: &AstModule, entry: &str) -> Result<EntryOutcome, BuildError> {
         let addr = self.compile_entry(ast, entry)?;
         // SAFETY: `addr` is the `void()` entry just compiled from `ast` into this
         // engine, exactly what `call_entry` requires.
-        unsafe { self.call_entry(addr) }
+        let outcome = unsafe { self.call_entry(addr) };
+        outcome.map_err(BuildError::Backend)
     }
 
     /// Compile `entry` from `ast` and return its JIT'd address **without calling
@@ -129,8 +135,9 @@ impl ReplJit {
     /// call of the (untrusted) entry. The build worker (FFI-7a-2, #2324) uses this
     /// to compile the build script unconfined and then confine the process (the
     /// build-time sandbox, #2323) before calling it. Pair with
-    /// [`call_entry`](Self::call_entry).
-    pub fn compile_entry(&mut self, ast: &AstModule, entry: &str) -> Result<u64, String> {
+    /// [`call_entry`](Self::call_entry). Lowering diagnostics come back as
+    /// [`BuildError::Lower`] (#2608).
+    pub fn compile_entry(&mut self, ast: &AstModule, entry: &str) -> Result<u64, BuildError> {
         self.add_and_lookup_with_types(ast, &zapc_ir::TypeMap::default(), entry)
     }
 
@@ -145,7 +152,7 @@ impl ReplJit {
         ast: &AstModule,
         types: &zapc_ir::TypeMap,
         entry: &str,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, BuildError> {
         self.add_and_lookup_with_types(ast, types, entry)
     }
 
@@ -182,6 +189,7 @@ impl ReplJit {
         // incrementally), so generic inference uses the monomorphizer's own
         // inferer (#1167): an empty map makes the sema backfill a no-op here.
         self.add_and_lookup_with_types(ast, &zapc_ir::TypeMap::default(), entry)
+            .map_err(String::from)
     }
 
     /// Translate `ast` with the given `types`, add the module to the engine, and
@@ -192,7 +200,7 @@ impl ReplJit {
         ast: &AstModule,
         types: &zapc_ir::TypeMap,
         entry: &str,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, BuildError> {
         self.gen += 1;
         let name = format!("zap_repl_{}", self.gen);
         let builder = self.ctx.create_builder();
@@ -215,7 +223,7 @@ impl ReplJit {
             .map_err(|()| "failed to add the entry module to the JIT engine".to_string())?;
         self.engine
             .get_function_address(entry)
-            .map_err(|e| format!("JIT lookup of `{entry}` failed: {e:?}"))
+            .map_err(|e| BuildError::Backend(format!("JIT lookup of `{entry}` failed: {e:?}")))
             .map(|a| a as u64)
     }
 

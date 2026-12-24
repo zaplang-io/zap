@@ -1,1 +1,1 @@
-zlib_nonexistent_xyz
+codegen error: `link: pkg_config "zlib_nonexistent_xyz"`:

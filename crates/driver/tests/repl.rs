@@ -69,6 +69,29 @@ fn type_error_is_reported_and_the_session_survives() {
 }
 
 #[test]
+fn lowering_error_prints_its_code_and_the_session_survives() {
+    // #2608: an entry that type-checks but fails in lowering prints each
+    // diagnostic with its code, not a bare `error: <message>`.
+    let script = concat!(
+        "def depth[T](T value, int64 n) -> int64:\n",
+        "    if n == 0:\n",
+        "        return 0\n",
+        "    return 1 + depth[list[T]]([value], n - 1)\n",
+        "\n",
+        "print(depth[int64](1, 3))\n",
+        "print(7)\n",
+    );
+    let (stdout, stderr, code) = repl(script);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("error[ZAP6001]: generic specialization limit exceeded"),
+        "stderr: {stderr:?}"
+    );
+    assert!(!stderr.contains("error: generic"), "stderr: {stderr:?}");
+    assert!(stdout.contains('7'), "session should survive: {stdout:?}");
+}
+
+#[test]
 fn runtime_exception_is_caught_and_the_session_survives() {
     let (stdout, stderr, code) = repl("raise \"boom\"\nprint(123)\n");
     assert_eq!(code, 0);

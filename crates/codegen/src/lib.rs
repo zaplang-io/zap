@@ -43,6 +43,9 @@ use zapc_syntax::ast::Module as AstModule;
 /// C header by an agreement test (#943, ISA-acceleration epic #139, D-0192).
 /// Consumed by the function-multiversioning cloner/resolvers (#944).
 pub mod cpu_features;
+/// Why [`build_executable`] failed: lowering diagnostics apart from backend
+/// failures (#2602). Defined in host-buildable `zapc_ir`.
+pub use zapc_ir::BuildError;
 mod modules;
 mod runtime_manifest;
 
@@ -64,7 +67,7 @@ pub trait Backend {
         race: bool,
         fp: zir::FpPolicy,
         loc: Option<SourceLoc>,
-    ) -> Result<(), String>;
+    ) -> Result<(), BuildError>;
 }
 
 /// The LLVM backend.
@@ -79,7 +82,7 @@ impl Backend for LlvmBackend {
         race: bool,
         fp: zir::FpPolicy,
         loc: Option<SourceLoc>,
-    ) -> Result<(), String> {
+    ) -> Result<(), BuildError> {
         let ctx = Context::create();
         let builder = ctx.create_builder();
         let (llmod, tm) =
@@ -216,7 +219,7 @@ impl LlvmBackend {
         race: bool,
         fp: zir::FpPolicy,
         loc: Option<SourceLoc>,
-    ) -> Result<(), String> {
+    ) -> Result<(), BuildError> {
         let ctx = Context::create();
         let builder = ctx.create_builder();
         let (llmod, _tm) =
@@ -226,10 +229,10 @@ impl LlvmBackend {
         if llmod.write_bitcode_to_path(bc_path) {
             Ok(())
         } else {
-            Err(format!(
+            Err(BuildError::Backend(format!(
                 "failed to write bitcode file: {}",
                 bc_path.display()
-            ))
+            )))
         }
     }
 }
@@ -694,16 +697,14 @@ pub(crate) fn build_llvm_module<'ctx>(
     race: bool,
     fp: zir::FpPolicy,
     loc: Option<SourceLoc>,
-) -> Result<(LlvmModule<'ctx>, TargetMachine), String> {
+) -> Result<(LlvmModule<'ctx>, TargetMachine), BuildError> {
     let (zir_module, errs) = lower_module_opts_with_types_located(module, race, types, loc);
     if !errs.is_empty() {
-        // A located lowering error (#1753) names its `file:line:col`, so a build
-        // failure points at the offending argument instead of only the message.
-        return Err(errs
-            .iter()
-            .map(|e| zapc_ir::located_lower_message(e, loc))
-            .collect::<Vec<_>>()
-            .join("; "));
+        // Hand the structured diagnostics up (#2602): the driver renders them
+        // through the shared renderer (code, `file:line:col`, source line and
+        // caret), exactly as `zap ir` and sema do. They are errors in the
+        // user's program, not codegen failures.
+        return Err(BuildError::Lower(errs));
     }
 
     let llmod = ctx.create_module(name);
@@ -1419,7 +1420,7 @@ pub fn build_executable(
     fp: zir::FpPolicy,
     loc: Option<SourceLoc>,
     extra_link: &LinkInputs,
-) -> Result<(), String> {
+) -> Result<(), BuildError> {
     // `ZAP_PORTABLE` (any value) is an environment-level alias for `--portable`:
     // it lets a deployment image default all builds to the portable profile.
     let portable = portable || std::env::var_os("ZAP_PORTABLE").is_some();
@@ -1469,6 +1470,32 @@ pub fn build_executable(
         LlvmBackend.compile_object(module, types, &prog_path, race, fp, loc)?;
     }
 
+    // Everything past this point is runtime compile + link: its failures are
+    // backend failures, never lowering diagnostics (#2602).
+    link_program(
+        module, types, out_path, &prog_path, portable, race, debug, extra_link, lto, prune,
+    )
+    .map_err(BuildError::Backend)
+}
+
+/// The runtime-compile and link half of [`build_executable`], run once the
+/// program artifact (`prog_path`: a native object, or LLVM bitcode under
+/// `lto`) is on disk. Every failure here is a backend failure, reported as
+/// plain text (#2602).
+#[allow(clippy::too_many_arguments)]
+fn link_program(
+    module: &AstModule,
+    types: &TypeMap,
+    out_path: &Path,
+    prog_path: &Path,
+    portable: bool,
+    race: bool,
+    debug: bool,
+    extra_link: &LinkInputs,
+    lto: bool,
+    prune: bool,
+) -> Result<(), String> {
+    let prog_path = prog_path.to_path_buf();
     // Write the runtime into a per-build temp dir and let cc compile + link it
     // in. The GC collector include is written alongside so `#include
     // "zapgc.inc.c"` (relative) resolves (ticket #48).
