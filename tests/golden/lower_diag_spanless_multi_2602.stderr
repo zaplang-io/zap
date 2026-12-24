@@ -1,0 +1,1 @@
+: error[ZAP4021]: argument 1 to `Box$str.__getitem__` has type `i64`

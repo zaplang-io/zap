@@ -80,6 +80,11 @@ limits bound type growth in the worklists and the number of lowering rounds.
   module before the backend emits the object, so loop/temporary locals are
   register-promoted (#857, D-0152); the `ZAP_LTO` path optimizes its merged
   bitcode module with `opt -O2` instead (D-0149/D-0150), so neither double-opts.
+  These entry points fail with `zapc_ir::BuildError`. `Lower` carries the
+  structured lowering diagnostics, which the driver renders with
+  `format_lower_errors`, the renderer `zap ir` uses. `Backend` carries the text
+  of a real LLVM, runtime-compile or link failure, which the driver prints as
+  `codegen error:` (#2602).
 - Tooling re-runs the front-end only (lex→parse→type-check, no LLVM) through
   `zapc_analysis` — see [Tooling](#tooling).
 

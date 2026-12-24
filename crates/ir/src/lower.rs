@@ -1317,9 +1317,10 @@ pub struct SourceLoc<'a> {
 }
 
 /// A lowering error's message, prefixed with `file:line:col` when both the
-/// error's span and the source are known (#1753). The build path reports
-/// lowering failures as one joined string, so the location is folded into the
-/// text rather than rendered with a caret.
+/// error's span and the source are known (#1753). A one-line text form for a
+/// caller that has no renderer. The build path no longer uses it: it hands the
+/// structured errors up in [`BuildError::Lower`], and the driver renders them
+/// with code and caret like `zap ir` (#2602).
 pub fn located_lower_message(e: &LowerError, loc: Option<SourceLoc>) -> String {
     match (e.span, loc) {
         (Some(span), Some(loc)) => {
@@ -1330,6 +1331,53 @@ pub fn located_lower_message(e: &LowerError, loc: Option<SourceLoc>) -> String {
             format!("{}:{line}:{col}: {}", loc.file, e.message)
         }
         _ => e.message.clone(),
+    }
+}
+
+/// Why building an executable failed (#2602). The build path keeps lowering
+/// diagnostics apart from backend failures so the driver can render each kind
+/// correctly:
+///
+/// * [`BuildError::Lower`] carries the program's lowering diagnostics as
+///   structured [`LowerError`]s, so the driver prints them through the same
+///   renderer as `zap ir` and sema: `file:line:col: error[ZAPnnnn]: ...`
+///   with the source line and a caret, one diagnostic per entry. They are
+///   errors in the user's program, not compiler failures.
+/// * [`BuildError::Backend`] is a real LLVM, codegen, runtime-compile or link
+///   failure. Only these keep the driver's `codegen error:` label.
+///
+/// Defined here (not in the LLVM-only `zapc_codegen`) so the variants and their
+/// conversions build and test on any host.
+#[derive(Debug)]
+pub enum BuildError {
+    /// The program did not lower. Never empty.
+    Lower(Vec<LowerError>),
+    /// A backend failure after (or outside) lowering, as plain text.
+    Backend(String),
+}
+
+/// Every backend helper reports failures as a `String`; `?` turns those into
+/// [`BuildError::Backend`].
+impl From<String> for BuildError {
+    fn from(message: String) -> Self {
+        BuildError::Backend(message)
+    }
+}
+
+/// Flattens a [`BuildError`] to text for callers that only have a `String`
+/// error channel and no source to render against (the REPL JIT). Lowering
+/// messages are joined with `"; "` exactly as the build path printed them
+/// before #2602, so those callers are unchanged.
+impl From<BuildError> for String {
+    fn from(e: BuildError) -> Self {
+        match e {
+            BuildError::Lower(errs) => errs
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+            BuildError::Backend(message) => message,
+        }
     }
 }
 

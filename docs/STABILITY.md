@@ -521,6 +521,13 @@ Every diagnostic the toolchain emits carries a stable **error code** of the form
 governed identifier that tools and coding agents key off. `zap explain <ZAPnnnn>`
 prints a code's category, title, and meaning.
 
+Every command that compiles a program prints a diagnostic the same way. A
+back-end (`ZAP6xxx`) or `@derive` diagnostic looks the same under `zap build`,
+`zap run` and `zap test` as under `zap ir`: code, `file:line:col`, source line
+and caret (I#2602). Text labelled `codegen error:` is not a diagnostic about the
+program. It reports a toolchain failure (LLVM, runtime compile, link) and has no
+code.
+
 For a code marked **Stable** (see §4), within a MAJOR:
 
 - A code's **documented meaning** — its category and the condition it identifies,
