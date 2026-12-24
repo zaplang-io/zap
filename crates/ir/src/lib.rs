@@ -16,6 +16,10 @@ pub mod lower;
 pub use zapc_mono as mono;
 
 pub use lower::{
+    backstop_assertions_enabled, restore_backstop_assertions, set_backstop_assertions,
+    without_backstop_assertions, SEMA_ADMITTED,
+};
+pub use lower::{
     located_lower_message, lower_module, lower_module_opts, lower_module_opts_with_types,
     lower_module_opts_with_types_located, BuildError, SourceLoc,
 };
@@ -1438,6 +1442,11 @@ def main():
         ));
     }
 
+    // Several of these (`a[0.5:]`, `a[0] = "x"`, `-a`) are programs sema accepts
+    // today, so they are sema ↔ lowering gaps tracked by #2627 (epic #2620) and
+    // allowlisted in the #2621 gate (`tests/sema_lower/2627_*.zap`). This test
+    // lowers without sema and pins the lowering backstop messages; when #2627
+    // moves a case into sema, move its row to a sema test.
     #[test]
     fn unsupported_array_operations_have_lowering_errors() {
         for (operation, message) in [
@@ -4844,11 +4853,14 @@ def main():\n    \
     #[test]
     fn operator_without_dunder_lowers_to_clean_error() {
         // The ir crate runs without sema; a missing dunder is a clean error.
+        // Sema rejects this program (ZAP4071), so the operator-dunder backstop
+        // is reached only because sema did not run: its debug assertion (#2621)
+        // is off here to pin the release-build error.
         let (ast, _p, _l) = parse_str(
             "struct V:\n    int64 x\n\ndef main():\n    \
              auto a = V(x=1)\n    auto b = V(x=2)\n    auto c = a + b\n",
         );
-        let (_m, errs) = lower_module(&ast);
+        let (_m, errs) = crate::without_backstop_assertions(|| lower_module(&ast));
         assert!(!errs.is_empty(), "missing __add__ should error");
         assert!(errs[0].message.contains("__add__"), "{errs:?}");
     }

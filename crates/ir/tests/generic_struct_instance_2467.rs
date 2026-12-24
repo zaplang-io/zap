@@ -175,7 +175,10 @@ fn conditional_expression_arms_of_different_representations() {
     // arm; a second arm of another representation is a located error (the
     // `coerce` backstop), not a reinterpreted pointer.
     let src = main_with("    auto x = b.v if True else \"q\"\n    print(x)\n");
-    let errs = lower_errs(&src);
+    // Sema accepts arms of different types (#2571, probe
+    // tests/sema_lower/2571_ternary_arms_differ_auto.zap), so the
+    // representation backstop's debug assertion (#2621) is off to pin it.
+    let errs = zapc_ir::without_backstop_assertions(|| lower_errs(&src));
     let start = src.find("\"q\"").unwrap();
     assert!(
         errs.iter()

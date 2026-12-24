@@ -187,9 +187,33 @@ Notes that have bitten people:
   starts being *accepted* (silent impl-ahead-of-grammar drift, or a tracked gap
   that got implemented) is caught too. Add a reject case when a PR changes what
   the front end turns away.
+- **Sema-ok ⇒ lowering-ok gate** (`crates/driver/tests/sema_lower_gate.rs`,
+  #2621, epic #2620, decisions/tooling/2621-sema-lower-gate.md). Every golden,
+  conformance, diff and golden-project program, plus the boundary probes in
+  `tests/sema_lower/`, runs through sema and then lowering in process on the
+  host leg. A program sema accepts must lower. When one does not, the gate
+  prints the file and the lowering message: fix sema (a located diagnostic) or
+  lowering, or, for a gap that has a filed issue, add
+  `<file> | <message substring> | #<issue>` to
+  `tests/sema_lower_allowlist.txt`. The allowlist **only shrinks**: the PR that
+  fixes a gap must delete its lines (the gate fails on a stale entry) and lower
+  `ALLOWLIST_CEILING` in the gate; raising the ceiling needs a maintainer's OK.
+  Probes are named `<issue>_<name>.zap` (a tracked gap; turn it into a sema test
+  once sema rejects it) or `ok_<name>.zap` (a guard that must keep lowering), and
+  are `zap fmt`-canonical. Run it alone with
+  `cargo test -p zapc --test sema_lower_gate` (`ZAP_GATE_FILTER=<substring>`
+  narrows it).
+- **Debug builds panic at the lowering backstops.** The Phase-1 catch-all, the
+  representation backstop (`ZAP4001` "different representations") and the
+  `does not define '__x__'` operator fallback panic with `sema admitted this` in
+  a debug build (release builds and the REPL report the error as before). If
+  your change trips one, sema let through something lowering cannot handle:
+  file it under epic #2620. A test that must pin such a tracked gap wraps the
+  lowering in `zapc_ir::without_backstop_assertions` and names the sub-issue;
+  `ZAP_BACKSTOP_ASSERT=0` turns the panic off for a debug `zap` binary.
 - Unit tests live next to the code in each crate; the `driver` crate also has
   integration suites (`golden.rs`, `conformance.rs`, `diff_cpython.rs`, `gc.rs`,
-  `signals.rs`, `profiling.rs`, `zap_cli.rs`).
+  `signals.rs`, `profiling.rs`, `zap_cli.rs`, `sema_lower_gate.rs`).
 
 ## Making a design change: the doc workflow
 

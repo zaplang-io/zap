@@ -54,6 +54,11 @@ check "conformance fixture -> ZAP_FILES"      "tests/conformance/x.zap"   ZAP_FI
 # --- Matrix-only (not host-testable), must NOT fail or fall back -----------
 check "golden .expected sidecar -> MATRIX_ONLY" "tests/golden/hello.expected" MATRIX_ONLY "tests/golden/hello.expected"
 check "golden .expected sidecar -> no fallback" "tests/golden/hello.expected" FALLBACK    0
+check "sema_lower probe -> package zapc"         "tests/sema_lower/2622_len2.zap" CARGO_PKGS zapc
+check "sema_lower probe -> never zap ir'd"       "tests/sema_lower/2622_len2.zap" ZAP_FILES  ""
+check "sema_lower probe -> no fallback"          "tests/sema_lower/2622_len2.zap" FALLBACK   0
+check "sema_lower allowlist -> package zapc"     "tests/sema_lower_allowlist.txt" CARGO_PKGS zapc
+check "sema_lower allowlist -> no fallback"      "tests/sema_lower_allowlist.txt" FALLBACK   0
 check "golden_projects .zap -> MATRIX_ONLY"     "tests/golden_projects/p/main.zap" MATRIX_ONLY "tests/golden_projects/p/main.zap"
 check "codegen source -> MATRIX_ONLY"           "crates/codegen/src/lib.rs"   MATRIX_ONLY "crates/codegen/src/lib.rs"
 check "codegen source -> no fallback"           "crates/codegen/src/lib.rs"   FALLBACK    0

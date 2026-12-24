@@ -46,7 +46,11 @@ def main():
     );
     assert!(parse.is_empty(), "{parse:?}");
     assert!(lex.is_empty(), "{lex:?}");
-    let (_, errors) = lower_module(&module);
+    // Sema accepts this today (a sema ↔ lowering gap tracked by #2622, probe
+    // tests/sema_lower/2622_aug_index_no_setitem.zap), so the operator-dunder
+    // backstop's debug assertion (#2621) would fire. Off here to pin the
+    // lowering error until #2622 moves the check into sema.
+    let (_, errors) = zapc_ir::without_backstop_assertions(|| lower_module(&module));
     assert!(
         errors
             .iter()

@@ -17,17 +17,20 @@ impl<'a> FnLower<'a> {
         // A coercion that `coerce` could only pass through although it changes
         // the value's representation (#2467) is reported at its statement.
         if let Some((from, to, span)) = self.repr_violation.take() {
-            return Err(LowerError {
-                code: zapc_diag::ErrorCode::ZAP4001,
-                message: format!(
-                    "value of type `{}` cannot be used as `{}` here (the types \
-                     have different representations)",
-                    self.source_ty_name(&from),
-                    self.source_ty_name(&to),
-                ),
-                derive: None,
-                span,
-            });
+            return Err(backstop(
+                "representation",
+                LowerError {
+                    code: zapc_diag::ErrorCode::ZAP4001,
+                    message: format!(
+                        "value of type `{}` cannot be used as `{}` here (the types \
+                         have different representations)",
+                        self.source_ty_name(&from),
+                        self.source_ty_name(&to),
+                    ),
+                    derive: None,
+                    span,
+                },
+            ));
         }
         Ok(())
     }

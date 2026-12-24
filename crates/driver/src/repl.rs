@@ -492,7 +492,16 @@ mod engine {
 
         /// Evaluate one entry: type-check it in the session context, then (if it
         /// compiles) JIT-run it, persisting new/updated bindings on success.
+        ///
+        /// The lowering backstop assertions (#2621) are off here, also in a
+        /// debug build: a REPL, doctest or playground entry that reaches a
+        /// sema ↔ lowering gap reports the lowering diagnostic and the session
+        /// continues, as before.
         pub fn eval(&mut self, src: &str) -> EvalOutcome {
+            zapc_ir::without_backstop_assertions(|| self.eval_entry(src))
+        }
+
+        fn eval_entry(&mut self, src: &str) -> EvalOutcome {
             let (module, perrs, lerrs) = zapc_syntax::parser::parse_str(src);
             if !lerrs.is_empty() || !perrs.is_empty() {
                 let mut diagnostics = Vec::new();

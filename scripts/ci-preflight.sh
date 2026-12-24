@@ -106,6 +106,14 @@ plan() {
       *.md|docs/*|design/*|LICENSE*|.github/ISSUE_TEMPLATE/*)
         ;;
 
+      # --- The sema->lowering gate corpus (#2621): its probes are EXPECTED to fail
+      # lowering (allowlisted), so they are never `zap ir`-ed here. A probe or
+      # allowlist change runs the driver package, whose `sema_lower_gate` test
+      # checks them in process (and `zap fmt --check` runs in the host job).
+      tests/sema_lower/*|tests/sema_lower_allowlist.txt)
+        append_unique CARGO_PKGS zapc
+        ;;
+
       # --- Changed .zap fixtures in the single-file corpora: fmt-check + lower
       # (zap ir). Negative/diagnostic fixtures (a `.stderr` sibling) are expected
       # to fail lowering, so they are fmt-checked only — `run` skips `zap ir` on
@@ -222,7 +230,7 @@ run_full() {
   echo "== cargo test (all default members) =="
   cargo test || return 1
   echo "== zap fmt --check (all corpora) =="
-  cargo run -q --bin zap -- fmt --check tests/golden tests/diff tests/conformance || return 1
+  cargo run -q --bin zap -- fmt --check tests/golden tests/diff tests/conformance tests/sema_lower || return 1
   return 0
 }
 
