@@ -22121,11 +22121,14 @@ impl Checker {
                     }
                 }
             }
-            "symmetric_difference"
-            | "symmetric_difference_update"
-            | "issubset"
-            | "issuperset"
-            | "isdisjoint" => {
+            "issubset" | "issuperset" | "isdisjoint" => {
+                if arity(self, 1, &format!("{name}(other)")) {
+                    let operand = &args[0].value;
+                    let ty = self.infer(operand);
+                    self.iter_element(&ty, expr_span(operand));
+                }
+            }
+            "symmetric_difference" | "symmetric_difference_update" => {
                 if arity(self, 1, &format!("{name}(other)")) {
                     check_other(self, &args[0]);
                 }

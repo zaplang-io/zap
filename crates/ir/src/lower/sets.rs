@@ -165,30 +165,38 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err(format!("set.{name}(other) takes exactly one argument")));
                 }
-                let other = self.set_operand(&args[0].value, elem)?;
-                let v = match name {
-                    "issubset" => self.set_subset(recv, elem, other, elem)?,
-                    "issuperset" => self.set_subset(other, elem, recv, elem)?,
-                    _ => {
-                        let result = self.alloca(Ty::I1);
-                        let t = self.new_value(Ty::I1);
-                        self.emit(Inst::BConst { dest: t, val: true });
-                        self.store(result, t);
-                        self.set_for_each(other, elem, |s, e| {
-                            let present = s.set_contains(recv, elem, e)?;
-                            s.if_then(present, |s| {
-                                let f = s.new_value(Ty::I1);
-                                s.emit(Inst::BConst {
-                                    dest: f,
-                                    val: false,
-                                });
-                                s.store(result, f);
-                                Ok(())
-                            })
-                        })?;
-                        self.load(result, Ty::I1)
-                    }
+                let source = &args[0].value;
+                let locate = |mut error: LowerError| {
+                    error.span.get_or_insert(expr_span(source));
+                    error
                 };
+                let (other, other_elem) =
+                    self.set_predicate_operand(source, elem).map_err(locate)?;
+                let recv_ty = self.elem_read_ty(elem);
+                // Reverse widening relies on a built-in capability check or
+                // a known exception subtype. User interfaces need conformance.
+                let reverse_widening = self.set_predicate_key_can_widen(recv_ty, elem, other_elem)
+                    && (is_boxable_hashable_primitive(recv_ty)
+                        || self.exc_elem_compatible(recv_ty, other_elem));
+                let (recv, elem) = if reverse_widening {
+                    let (widened, _) = self
+                        .collect_set(source, Some(other_elem), |s, add| {
+                            s.iterate_value(recv, Ty::Set(elem), add)
+                        })
+                        .map_err(locate)?;
+                    (widened, other_elem)
+                } else {
+                    (recv, elem)
+                };
+                let (x, xelem, y, yelem) = if name == "issubset" {
+                    (recv, elem, other, other_elem)
+                } else {
+                    (other, other_elem, recv, elem)
+                };
+                let len = self.comparison_len(x, "zap_set_len");
+                let v = self
+                    .set_members_match(x, xelem, len, y, yelem, name != "isdisjoint")
+                    .map_err(locate)?;
                 Ok(Some((v, Ty::I1)))
             }
             _ => Ok(None),
@@ -372,6 +380,46 @@ impl<'a> FnLower<'a> {
         Ok(tmp)
     }
 
+    /// Preserve numeric key kinds so their probes can check for exact matches.
+    fn set_predicate_key_can_widen(&self, ty: Ty, from: Elem, to: Elem) -> bool {
+        from != to
+            && (self.conforms_to_iface_elem(ty, to, from) || self.exc_elem_compatible(ty, to))
+    }
+
+    /// Collect a non-set iterable and widen its keys to the receiver's type
+    /// when possible. The caller handles widening in the opposite direction.
+    fn set_predicate_operand(
+        &mut self,
+        source: &Expr,
+        elem: Elem,
+    ) -> Result<(Value, Elem), LowerError> {
+        let (value, ty) = self.expr(source)?;
+        if let Ty::Set(other) = ty {
+            if !self.set_predicate_key_can_widen(self.elem_read_ty(other), other, elem) {
+                return Ok((value, other));
+            }
+        }
+        // An unconstrained empty iterable needs a key-type hint only if
+        // comparison against its fallback kind would reject a structured key.
+        let declared = (matches!(elem, Elem::Struct(_) | Elem::VarTuple(_))
+            && self.untyped_set_iterable(source))
+        .then_some(elem);
+        let (set, ty) = self.collect_set(source, declared, |s, add| {
+            s.iterate_value(value, ty, |s, item, actual_ty| {
+                let actual = elem_kind(actual_ty, &s.ctx.nested)?;
+                if s.set_predicate_key_can_widen(actual_ty, actual, elem) {
+                    let target = s.elem_read_ty(elem);
+                    let item = s.coerce(item, actual_ty, target);
+                    add(s, item, target)
+                } else {
+                    add(s, item, actual_ty)
+                }
+            })
+        })?;
+        let Ty::Set(elem) = ty else { unreachable!() };
+        Ok((set, elem))
+    }
+
     /// A new set of the members of `src` that are (`keep_present`) or are not
     /// in `other` — `intersection` / `difference`.
     fn set_filter(
@@ -466,7 +514,12 @@ impl<'a> FnLower<'a> {
     }
 
     /// `e ∈ s` as an `i1`, for a stored member word `e`.
-    fn set_contains(&mut self, s: Value, elem: Elem, e: Value) -> Result<Value, LowerError> {
+    pub(super) fn set_contains(
+        &mut self,
+        s: Value,
+        elem: Elem,
+        e: Value,
+    ) -> Result<Value, LowerError> {
         let kfns = self.key_fn_args(elem)?;
         let word = self.new_value(Ty::I64);
         let mut cargs = vec![s, e];
