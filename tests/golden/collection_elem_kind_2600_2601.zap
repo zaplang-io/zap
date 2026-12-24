@@ -3,8 +3,8 @@
 # bare None or payload fills an Optional value, an int widens into a float
 # value, and a callable or lambda default is typed by the value type.
 # list / deque count / index / remove probe an Optional list with None or a
-# payload (#2615); a lambda is added to a set of fn (#2617); and
-# list[tuple[A, B]]() is a list of the fixed tuple (#2618).
+# payload (#2615); and list[tuple[A, B]]() is a list of the fixed tuple
+# (#2618).
 def inc(int64 x) -> int64:
     return x + 1
 
@@ -48,11 +48,6 @@ def main():
     print(q.count(None), q.index(4))
     q.remove(None)
     print(len(q), q.count(None))
-
-    auto s = set[fn(int64) -> int64]()
-    s.add(inc)
-    s.add(lambda x: x + k)
-    print(len(s), inc in s)
 
     auto t = list[tuple[str, int64]]()
     t.append(("a", 1))

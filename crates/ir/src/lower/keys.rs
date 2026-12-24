@@ -26,6 +26,16 @@ impl<'a> FnLower<'a> {
                  element (collections have no stable hash)"
             )));
         }
+        // A function value (#2635) is not hashable either: its key kind falls
+        // to the pointer (`str`) path, which hashed the closure record as a
+        // `ZapStr` and crashed at run time. Sema rejects it at the type; this
+        // is the backstop for a lowering-only path.
+        if let Elem::Func(_) = elem {
+            return Err(err(
+                "a function value is not hashable and cannot be used as a dict key or \
+                 a set element",
+            ));
+        }
         // A variadic `tuple[T]` key (#1474): hashable iff its element kind is
         // (word / f64 / str). Synthesize a per-element-kind `__hash__`/`__eq__`
         // wrapper pair over `zap_vartuple_hash`/`zap_vartuple_eq` and route it

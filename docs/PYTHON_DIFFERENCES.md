@@ -971,17 +971,18 @@ for the supported options, stream types and error fields.
   lists is a compile error, where `heapq` orders lists. A heap of functions
   is a compile error too (#2600), where `heapq` raises `TypeError` when it
   first compares two of them.
-- A function value is a `set` element or `dict` key by identity, but not a
-  part of a tuple / `Optional` / struct key (#2612), and not an `oset`
-  element (#2600); Python hashes functions everywhere. Comparing function
-  values with `==` / `in` / `list.count` is not supported yet (#2619).
+- A function value is not hashable yet: it is not a `set` / `oset` element
+  or a `dict` key, bare or inside a tuple / `Optional` / struct key (#2600,
+  #2612, #2635), where Python hashes functions by identity. Comparing
+  function values with `==` / `in` / `list.count` is not supported yet
+  (#2619).
 - An unsigned integer (`uint8` ... `uint64`, `usize`) is not yet a collection
   element (#2518, ZAP4024): use `int64`, an unsigned field of a struct or
   tuple element, or `array[uint8]` for dense byte data.
 - `oset[T]` (an insertion-ordered set, like `dict.fromkeys`) takes any
   hashable element, including structs, tuples, `Optional`s and floats (#2506),
-  but not a function or an interface (`oset[Hashable]`) element (#2600,
-  #2613): use `set[..]`.
+  but not an interface element (`oset[Hashable]`, #2613): use
+  `set[Hashable]`.
 - A `dict.get` / `setdefault` / `pop` default must convert to the value type
   (decisions/lang/2600-collection-element-kinds.md): a callable default is
   checked by signature and `None` needs an `Optional` value type, where

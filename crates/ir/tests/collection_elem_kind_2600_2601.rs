@@ -8,7 +8,6 @@
 //!   with "not supported by codegen yet" and a lambda could not be typed.
 //! - `list.count / index / remove` (and the deque forms) probe a
 //!   `list[Optional[T]]` with `None` or a bare payload (#2615).
-//! - `set[fn(..)].add(lambda ..)` types the lambda by the element (#2617).
 //! - `list[tuple[A, B]]()` builds a list of the fixed tuple `(A, B)`, not
 //!   the variadic `tuple[A]` (#2618).
 //!
@@ -207,19 +206,6 @@ fn scalar_list_probes_are_unchanged() {
 }
 
 #[test]
-fn lambda_added_to_a_set_of_fn_lowers() {
-    lower_ok(&format!(
-        "{FNS}def main():
-    int64 k = 2
-    auto s = set[fn(int64) -> int64]()
-    s.add(inc)
-    s.add(lambda x: x + k)
-    print(len(s))
-"
-    ));
-}
-
-#[test]
 fn constructor_tuple_of_two_is_the_fixed_tuple() {
     lower_ok(
         "def main():
@@ -234,4 +220,26 @@ fn constructor_tuple_of_two_is_the_fixed_tuple() {
     print(d[\"k\"][1])
 ",
     );
+}
+
+#[test]
+fn a_function_key_is_refused_by_lowering_without_sema() {
+    // #2635: `set[fn]` / `dict[fn, V]` hashed the closure record as a `str`
+    // (a run-time SIGSEGV). Sema rejects the type; lowering refuses the key
+    // kind as a backstop instead of taking the `str` key path.
+    for body in [
+        "    auto s = set[fn(int64) -> int64]()\n    s.add(inc)",
+        "    dict[fn(int64) -> int64, int64] d = {}\n    d[inc] = 1",
+        "    auto d = dict[fn(int64) -> int64, int64]()\n    print(inc in d)",
+    ] {
+        let src = format!("{FNS}def main():\n{body}\n");
+        let (ast, perrs, lerrs) = parse_str(&src);
+        assert!(perrs.is_empty() && lerrs.is_empty());
+        let (_, errs) = lower_module(&ast);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("a function value is not hashable")),
+            "{body:?}: {errs:?}"
+        );
+    }
 }

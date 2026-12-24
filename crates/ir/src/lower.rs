@@ -18162,10 +18162,8 @@ impl<'a> FnLower<'a> {
                 }
                 // A bare `None` element needs the set's element type as context so
                 // it lowers to the tagged Optional `None` (`set[Optional[T]]`,
-                // #704), and so does a `lambda` (`set[fn(..)]`, #2617), which is
-                // typed only by its expected `fn` type; every other element keeps
-                // the explicit element-type check.
-                let v = if matches!(&args[0].value, Expr::None(_) | Expr::Lambda { .. }) {
+                // #704); every other element keeps the explicit element-type check.
+                let v = if matches!(&args[0].value, Expr::None(_)) {
                     self.expr_coerced(&args[0].value, elem.ty(), zapc_diag::ErrorCode::ZAP4021)?
                 } else {
                     let (v, vt) = self.expr(&args[0].value)?;

@@ -2533,8 +2533,17 @@ impl Checker {
                 "a {} is mutable and so unhashable (use a tuple, or a frozen value)",
                 t.display()
             )),
-            Ty::Tuple(es) => es.iter().find_map(|e| self.unhashable_part(e, seen)),
-            Ty::Optional(e) => self.unhashable_part(e, seen),
+            Ty::Tuple(es) => es.iter().find_map(|e| self.unhashable_reason(e, seen)),
+            Ty::Optional(e) => self.unhashable_reason(e, seen),
+            // A function value is not a key, bare or inside a tuple /
+            // `Optional` / struct (#2612, #2635): lowering has no hash for it
+            // (it would hash the closure record as a `str` and crash), and
+            // each reference to a function builds a fresh closure record, so
+            // there is no identity to hash either.
+            Ty::Func(_) => Some(format!(
+                "a function value {} is not hashable (it has no identity or hash yet)",
+                t.display()
+            )),
             Ty::Named(n, _) => {
                 // A generic type parameter (`K` of `ConcurrentMap[K: Hashable,
                 // V]`) is not the user struct of the same name.
@@ -2560,7 +2569,7 @@ impl Checker {
                     // A value struct auto-derives Eq/Hash unless a field is
                     // unhashable; name that field.
                     for f in info.fields.clone() {
-                        if let Some(why) = self.unhashable_part(&f.ty, seen) {
+                        if let Some(why) = self.unhashable_reason(&f.ty, seen) {
                             return Some(format!(
                                 "value struct '{n}' field '{}' is not hashable ({why})",
                                 f.name
@@ -2578,40 +2587,20 @@ impl Checker {
         }
     }
 
-    /// Why a *part* of a key — a tuple field, an `Optional` payload, a value
-    /// struct field — is not hashable (#2612). A bare function value is a
-    /// hashable key by identity (`set[fn(int64)]`, `dict[fn(), V]`), but a
-    /// structural key hashes each part by value and has no hash for a
-    /// function part, so `set[(int64, fn(int64))]` / `dict[Optional[fn()],
-    /// V]` are rejected here instead of failing in lowering, unlocated.
-    fn unhashable_part(&self, t: &Ty, seen: &mut HashSet<String>) -> Option<String> {
-        match t {
-            Ty::Func(_) => Some(format!(
-                "a function value {} inside a tuple, Optional or struct key is not \
-                 hashable (only a bare function value is, by identity)",
-                t.display()
-            )),
-            _ => self.unhashable_reason(t, seen),
-        }
-    }
-
-    /// An `oset[T]` element (#2600, #2613): an ordered set hashes its members like a
-    /// `set`, but has no identity-hashed function slot and no existential
-    /// (interface) key path, so `oset[fn(..)]` and `oset[Hashable]` are
-    /// rejected at the type, as lowering would refuse them unlocated. Every
-    /// other element is judged by the shared unhashable-key check.
+    /// An `oset[T]` element (#2613): an ordered set hashes its members like a
+    /// `set`, but has no existential (interface) key path, so `oset[Hashable]`
+    /// is rejected at the type, as lowering would refuse it unlocated. Every
+    /// other element (a function value included, #2600) is judged by the
+    /// shared unhashable-key check.
     fn check_oset_elements(&mut self, ty: &Ty, span: Span) {
         if self.comptime_for_depth > 0 {
             return;
         }
         fn find(s: &Checker, ty: &Ty) -> Option<(Ty, &'static str)> {
             match ty {
+                // A function element is reported by the unhashable-key check
+                // (#2635); only the interface element is oset-specific.
                 Ty::OSet(e) => match e.as_ref() {
-                    Ty::Func(_) => Some((
-                        (**e).clone(),
-                        "a function value has no ordered-set hash; use set[fn(..)] \
-                         or list[fn(..)]",
-                    )),
                     Ty::Named(n, _) if s.is_interface(n) => Some((
                         (**e).clone(),
                         "an interface element has no ordered-set key path; use \

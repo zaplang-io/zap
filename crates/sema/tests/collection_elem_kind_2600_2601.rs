@@ -1,16 +1,18 @@
-//! #2600 / #2601 and the holes found next to them (#2611-#2617): sema, not
+//! #2600 / #2601 and the holes found next to them (#2611-#2618, #2635): sema, not
 //! lowering, rejects a container element kind lowering cannot build and a bad
 //! collection-method argument, each at a location.
 //!
 //! - #2600: `heap[fn(..)]` / `oset[fn(..)]` passed sema and lowering failed
-//!   with an unlocated ZAP6001. A `heap` element must be orderable (#2517) and
-//!   an `oset` element has no function or interface slot (#2613).
+//!   with an unlocated ZAP6001. A `heap` element must be orderable (#2517), a
+//!   function value is not hashable (#2635), and an `oset` has no interface
+//!   element (#2613).
 //! - #2611: a constructor whose type argument is not a bare name
 //!   (`list[list[int64]]()`, `set[(int64, str)]()`, `dict[str, fn(..)]()`)
 //!   was typed with an `Unknown` element, which switched off every element
 //!   check (the root cause of #2600's constructor form).
-//! - #2612: a function value inside a tuple / `Optional` / struct key is not
-//!   hashable (a bare one is, by identity).
+//! - #2612 / #2635: a function value is not hashable, bare or inside a tuple
+//!   / `Optional` / struct key. `set[fn]` / `dict[fn, V]` used to compile and
+//!   hash the closure record as a `str` (a run-time SIGSEGV).
 //! - #2601: `dict.get(k, default)` checks the default by the element-store
 //!   rule (`elem_store_ok`), as `setdefault` / `pop` do: a callable by
 //!   signature, a bare payload into `Optional[V]`, an int into a float.
@@ -132,8 +134,9 @@ fn assert_one_at(body: &str, line: usize, at: &str, code: &str, needle: &str) {
 }
 
 const HEAP_FN: &str = "heap[fn(int64) -> int64] is not supported: a heap element must be orderable";
-const OSET_FN: &str =
-    "oset[fn(int64) -> int64] is not supported: a function value has no ordered-set hash";
+const FN_KEY: &str = "fn(int64) -> int64 cannot be a dict key or a set / oset element: a \
+                      function value fn(int64) -> int64 is not hashable (it has no identity or \
+                      hash yet)";
 
 // --- #2600: the issue's repro, exactly ---------------------------------------
 
@@ -148,8 +151,8 @@ fn issue_2600_repro_heap_and_oset_of_fn() {
         &[
             ("ZAP4024", 1, 14, HEAP_FN),
             // The annotation and the constructor are each a written type.
-            ("ZAP4024", 3, 34, OSET_FN),
-            ("ZAP4024", 3, 5, OSET_FN),
+            ("ZAP4024", 3, 34, FN_KEY),
+            ("ZAP4024", 3, 5, FN_KEY),
         ],
     );
 }
@@ -223,23 +226,28 @@ fn heap_of_fn_annotation_and_heapify_are_rejected() {
 fn oset_of_fn_is_rejected_at_every_written_type() {
     assert_errs(
         "    auto o = oset[fn(int64) -> int64]()\n    o.add(inc)",
-        &[("ZAP4024", 1, 14, OSET_FN)],
+        &[("ZAP4024", 1, 14, FN_KEY)],
     );
     assert_errs(
         "    auto o = oset[fn(int64) -> int64]([inc])",
-        &[("ZAP4024", 1, 14, OSET_FN)],
+        &[("ZAP4024", 1, 14, FN_KEY)],
     );
     assert_errs(
         "    auto o = oset[fn() -> str]()",
-        &[("ZAP4024", 1, 14, "oset[fn() -> str] is not supported")],
+        &[(
+            "ZAP4024",
+            1,
+            14,
+            "fn() -> str cannot be a dict key or a set / oset element",
+        )],
     );
     assert_errs(
         "    list[oset[fn(int64) -> int64]] os = []",
-        &[("ZAP4024", 1, 5, OSET_FN)],
+        &[("ZAP4024", 1, 5, FN_KEY)],
     );
     assert_errs(
         "    auto d = dict[str, oset[fn(int64) -> int64]]()",
-        &[("ZAP4024", 1, 14, OSET_FN)],
+        &[("ZAP4024", 1, 14, FN_KEY)],
     );
 }
 
@@ -249,11 +257,11 @@ fn oset_of_fn_rejects_lambda_and_closure_programs_at_the_type() {
     // it is not reported again.
     assert_errs(
         "    auto o = oset[fn(int64) -> int64]()\n    o.add(lambda x: x + k)",
-        &[("ZAP4024", 1, 14, OSET_FN)],
+        &[("ZAP4024", 1, 14, FN_KEY)],
     );
     assert_errs(
         "    auto f = lambda x: x + k\n    oset[fn(int64) -> int64] o = oset[fn(int64) -> int64]()",
-        &[("ZAP4024", 2, 34, OSET_FN), ("ZAP4024", 2, 5, OSET_FN)],
+        &[("ZAP4024", 2, 34, FN_KEY), ("ZAP4024", 2, 5, FN_KEY)],
     );
 }
 
@@ -267,11 +275,49 @@ fn oset_of_interface_is_rejected() {
     );
 }
 
+// --- #2635: a function value is not a key or set element ---------------------
+
+#[test]
+fn fn_as_a_bare_key_or_set_element_is_unhashable() {
+    // The constructor, the annotation (and its constructor), a display.
+    assert_errs(
+        "    auto s = set[fn(int64) -> int64]()\n    s.add(inc)",
+        &[("ZAP4024", 1, 14, FN_KEY)],
+    );
+    assert_errs(
+        "    set[fn(int64) -> int64] s = set[fn(int64) -> int64]()",
+        &[("ZAP4024", 1, 33, FN_KEY), ("ZAP4024", 1, 5, FN_KEY)],
+    );
+    assert_errs("    auto s = {inc}", &[("ZAP4024", 1, 14, FN_KEY)]);
+    assert_errs(
+        "    dict[fn(int64) -> int64, int64] d = {}\n    d[inc] = 1",
+        &[("ZAP4024", 1, 5, FN_KEY)],
+    );
+    assert_errs(
+        "    auto d = dict[fn(int64) -> int64, str]()",
+        &[("ZAP4024", 1, 14, FN_KEY)],
+    );
+    assert_errs(
+        "    auto s = set[fn(int64) -> int64]()\n    s.add(lambda x: x + k)",
+        &[("ZAP4024", 1, 14, FN_KEY)],
+    );
+    // A function parameter of a set-of-fn type.
+    assert_errs(
+        "    pass\n\ndef take(set[fn() -> str] s) -> int64:\n    return len(s)",
+        &[(
+            "ZAP4024",
+            3,
+            10,
+            "fn() -> str cannot be a dict key or a set / oset element",
+        )],
+    );
+}
+
 // --- #2612: a function value inside a structural key ------------------------
 
 #[test]
 fn fn_inside_a_structural_key_is_unhashable() {
-    let why = "inside a tuple, Optional or struct key is not hashable";
+    let why = "is not hashable (it has no identity or hash yet)";
     assert_one_at(
         "    auto s = set[(int64, fn(int64) -> int64)]()",
         1,
@@ -368,10 +414,10 @@ fn compound_constructor_element_is_checked_on_store() {
             "(parameter 1 is float64, but int64 is expected)",
         ),
         (
-            "    auto s = set[fn(int64) -> int64]()\n    s.add(fneg)",
+            "    auto q = deque[fn(int64) -> int64]()\n    q.append(fneg)",
             "fneg",
             "ZAP4024",
-            "set[fn(int64) -> int64] element has type fn(float64) -> float64",
+            "deque[fn(int64) -> int64] element has type fn(float64) -> float64",
         ),
         (
             "    auto s = set[Optional[int64]]()\n    s.add(\"x\")",
@@ -419,16 +465,7 @@ fn compound_constructor_elements_keep_working() {
 #[test]
 fn callable_elements_in_supported_positions_compile() {
     assert_ok(
-        "    auto s = set[fn(int64) -> int64]()
-    s.add(inc)
-    s.add(lambda x: x * k)
-    print(inc in s)
-    set[fn(int64) -> int64] s2 = {inc}
-    dict[fn(int64) -> int64, int64] dk = {}
-    dk[inc] = 1
-    auto dk2 = dict[fn(int64) -> int64, str]()
-    dk2[inc] = \"a\"
-    list[fn(int64) -> int64] l = [inc, lambda x: x - k]
+        "    list[fn(int64) -> int64] l = [inc, lambda x: x - k]
     l.append(inc)
     l.append(lambda y: y)
     auto l2 = list[fn(int64) -> int64]()
@@ -445,7 +482,7 @@ fn callable_elements_in_supported_positions_compile() {
     list[list[fn(int64) -> int64]] ll = [[inc]]
     dict[str, list[fn(int64) -> int64]] dl = {\"a\": [inc]}
     set[Optional[int64]] so = {1, None}
-    print(len(s), len(l), len(dv), len(q), len(ll), len(dl), len(so))",
+    print(len(l), len(dv), len(q), len(ll), len(dl), len(so))",
     );
 }
 
@@ -737,11 +774,11 @@ fn lambda_arity_is_checked_at_every_typed_position() {
         &[("ZAP4001", 2, 14, msg)],
     );
     assert_errs(
-        "    auto s = set[fn(int64) -> int64]()\n    s.add(lambda a, b: a)",
+        "    auto q = deque[fn(int64) -> int64]()\n    q.append(lambda a, b: a)",
         &[(
             "ZAP4001",
             2,
-            11,
+            14,
             "this lambda takes 2 parameter(s), but its expected type fn(int64) -> int64 takes 1",
         )],
     );
@@ -762,10 +799,10 @@ fn lambda_of_the_right_arity_is_accepted_everywhere() {
     l.append(lambda y: y + k)
     dict[str, fn(int64) -> int64] d = {\"a\": lambda x: x}
     d[\"b\"] = lambda x: x
-    auto s = set[fn(int64) -> int64]()
-    s.add(lambda x: x)
+    auto q = deque[fn(int64) -> int64]()
+    q.append(lambda x: x)
     print(run(lambda x: x * 2))
-    print(h(1), z(), p(1, 2), len(l), len(d), len(s))
+    print(h(1), z(), p(1, 2), len(l), len(d), len(q))
 
 def run(fn(int64) -> int64 f) -> int64:
     return f(1)",
