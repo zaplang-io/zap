@@ -326,7 +326,12 @@ This reuses the spread machinery introduced for starred call arguments (#597).
 (Tuples are **value** aggregates, not reference types — see §4.8.)
 
 `None` (D-0014) is the null value for reference types; scalars are not nullable.
-Member access on `None` throws (D-0007).
+Member access on `None` throws (D-0007). A bare `None` where the expected type
+cannot hold it — a scalar, a named-constant enum or a `value struct`, in any
+typed position (argument, binding, return, field or element store, collection
+display element, tuple field, enum variant payload, conditional branch,
+parameter or field default) — is a compile error at the `None` (ZAP4101,
+#2606); declare the type `Optional[T]` to allow it.
 
 ### 4.4 Structs & methods (D-0015)
 
@@ -456,6 +461,17 @@ a compile error (#1452); write `Optional.Some(v)` to build the inner layer
 explicitly (#2568). Unlike Python's `typing`, which flattens
 `Optional[Optional[T]]` to `Optional[T]`, Zap keeps the layers distinct, so
 `Some(None)` and `None` are different values.
+
+An `Optional[T]` value has none of `T`'s fields or methods: `p.name`,
+`p.name = v` and `p.hi()` on an `Optional[P]` are compile errors (ZAP4102,
+#2606). Reach the payload with `match` (`case Some(v): v.name`),
+`.unwrap()` / `.unwrap_or(d)`, or narrowing (`if p is not None:`, or an early
+`return` on `p is None`, #2175), after which `p.name` is allowed. The
+`Optional` enum's own methods (`is_some`, `is_none`, `unwrap`, `unwrap_or`,
+...) are called directly. This is where Zap's `Optional` matches Rust, Swift
+and Kotlin, and differs from a plain reference type, which can hold `None`
+without `Optional` (D-0014) and raises `NullReferenceError` when dereferenced
+(#1489).
 
 ### 4.7 Generics (D-0017)
 

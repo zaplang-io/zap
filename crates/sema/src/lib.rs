@@ -429,6 +429,7 @@ pub fn analyze(module: &Module) -> (Vec<TypeError>, Vec<TypeError>) {
     c.collect_types(module);
     c.check_value_struct_recursion(module);
     c.check_bitfields(module);
+    c.check_field_none_defaults(module);
     c.check_repr_c(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
@@ -460,6 +461,7 @@ pub fn analyze_queryable(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, An
     c.collect_types(module);
     c.check_value_struct_recursion(module);
     c.check_bitfields(module);
+    c.check_field_none_defaults(module);
     c.check_repr_c(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
@@ -552,6 +554,7 @@ pub fn analyze_reflect(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, Refl
     c.collect_types(module);
     c.check_value_struct_recursion(module);
     c.check_bitfields(module);
+    c.check_field_none_defaults(module);
     c.check_repr_c(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
@@ -5065,6 +5068,143 @@ impl Checker {
         self.check_no_collection_reinterpret(value, vt, dt);
     }
 
+    /// The ZAP4102 message for a member `name` reached on the `Optional` value
+    /// type `opt` without unwrapping it (#2606). `is_call` picks "method" over
+    /// "attribute".
+    fn optional_member_message(&self, opt: &Ty, name: &str, is_call: bool) -> String {
+        let payload = match opt {
+            Ty::Optional(inner) if !matches!(**inner, Ty::Unknown) => {
+                format!(" on '{}'", inner.display())
+            }
+            _ => String::new(),
+        };
+        let (what, verb) = if is_call {
+            ("method", "call")
+        } else {
+            ("attribute", "reach")
+        };
+        format!(
+            "value of type '{}' has no {what} '{name}'; unwrap it first (`match`, \
+             `.unwrap()`, or narrow with `if x is not None:`) to {verb} '{name}'{payload}",
+            opt.display()
+        )
+    }
+
+    /// Why a bare `None` cannot be a value of `t`, or `None` when it can
+    /// (#2606, D-0014). Only reference types and `Optional[T]` are nullable. A
+    /// scalar, a named-constant (tier-1) enum and a `value struct` are not,
+    /// matching the lowering backstop in `lower_none_expr`. Every other type
+    /// (a reference, an `Optional`, a tier-3 enum, `Unknown`, a generic
+    /// parameter) is left alone, so this never rejects a program lowering
+    /// accepts.
+    fn none_rejection(&self, t: &Ty) -> Option<String> {
+        let kind = match t {
+            Ty::Int64
+            | Ty::Int32
+            | Ty::Int16
+            | Ty::Int8
+            | Ty::Uint8
+            | Ty::Uint16
+            | Ty::Uint32
+            | Ty::Uint64
+            | Ty::Usize
+            | Ty::Float64
+            | Ty::Float32
+            | Ty::Bool
+            | Ty::Char => "a scalar",
+            Ty::Named(n, _) if self.is_value_struct(n) => "a value struct",
+            _ if self.is_tier1_enum(t) => "a named-constant enum",
+            _ => return None,
+        };
+        let shown = t.display();
+        Some(format!(
+            "`{shown}` cannot be None ({kind} is not nullable, D-0014); \
+             declare it `Optional[{shown}]` to allow None"
+        ))
+    }
+
+    /// Whether `callee` names the `Some` variant of the prelude `Optional`
+    /// (`Optional.Some` or `Optional[T].Some`).
+    fn is_optional_some_callee(callee: &Expr) -> bool {
+        let Expr::Attr { base, name, .. } = callee else {
+            return false;
+        };
+        if name != "Some" {
+            return false;
+        }
+        match base.as_ref() {
+            Expr::Name(n, _) => n == "Optional",
+            Expr::Index { base: ib, .. } => {
+                matches!(ib.as_ref(), Expr::Name(n, _) if n == "Optional")
+            }
+            _ => false,
+        }
+    }
+
+    /// Report a bare `None` in `value` that lands on a type that cannot hold
+    /// it (ZAP4101, #2606). `value` is checked against `dt` the way lowering
+    /// builds it: a `None` literal directly, both branches of a conditional,
+    /// and each element of a collection or tuple display against its element
+    /// or field type (also through an `Optional` payload, since a display
+    /// assigned to `Optional[list[T]]` is built as a `list[T]`). Any other
+    /// expression already has a real type, checked by `coercible`.
+    fn check_none_value(&mut self, value: &Expr, dt: &Ty) {
+        match (value, dt) {
+            (Expr::None(span), _) => {
+                // One value may be checked more than once (each target of a
+                // chained assignment `a = b = None`); report it once.
+                let reported = self
+                    .errors
+                    .iter()
+                    .any(|e| e.code == ErrorCode::ZAP4101 && e.span == *span);
+                if reported {
+                    return;
+                }
+                if let Some(msg) = self.none_rejection(dt) {
+                    self.error(ErrorCode::ZAP4101, msg, *span);
+                }
+            }
+            (Expr::IfElse { then, els, .. }, _) => {
+                self.check_none_value(then, dt);
+                self.check_none_value(els, dt);
+            }
+            // `Optional.Some(None)` / `Some(None)` where an `Optional[T]` is
+            // expected: the payload is built as a `T` (#2568).
+            (Expr::Call { callee, args, .. }, Ty::Optional(inner))
+                if Self::is_optional_some_callee(callee) =>
+            {
+                if let [a] = args.as_slice() {
+                    self.check_none_value(&a.value, inner);
+                }
+            }
+            (
+                Expr::List(..) | Expr::Set(..) | Expr::Dict(..) | Expr::Tuple(..),
+                Ty::Optional(inner),
+            ) => self.check_none_value(value, inner),
+            (Expr::List(elems, _), Ty::List(de))
+            | (Expr::Set(elems, _), Ty::Set(de))
+            | (Expr::Tuple(elems, _), Ty::VarTuple(de)) => {
+                for el in elems {
+                    self.check_none_value(el, de);
+                }
+            }
+            (Expr::Tuple(elems, _), Ty::Tuple(ftys)) if elems.len() == ftys.len() => {
+                for (el, ft) in elems.iter().zip(ftys) {
+                    self.check_none_value(el, ft);
+                }
+            }
+            (Expr::Dict(items, _), Ty::Dict(dk, dv)) => {
+                for it in items {
+                    if let DictItem::Pair(k, v) = it {
+                        self.check_none_value(k, dk);
+                        self.check_none_value(v, dv);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Collections are invariant in their element type once built (#2493,
     /// ADR `decisions/lang/2493-collection-element-invariance.md`). The
     /// element-wise widenings `coercible` admits for a collection (`T` into
@@ -5086,6 +5226,11 @@ impl Checker {
         if !self.coercible(vt, dt) {
             return;
         }
+        // Every typed position funnels through here once its value is known
+        // to convert, so this is also where a bare `None` meets its expected
+        // type (#2606). A `None` literal infers `Unknown`, which `coercible`
+        // accepts everywhere.
+        self.check_none_value(value, dt);
         self.check_bare_generic_ctor(value, dt);
         if let Some((from_el, to_el)) = self.collection_reinterpret(value, vt, dt) {
             self.error(
@@ -5573,6 +5718,10 @@ impl Checker {
                                     ),
                                     aspan,
                                 );
+                            } else if !p.variadic && !p.kwargs {
+                                // A bare `None` for a non-nullable parameter (#2606).
+                                let pty = p.ty.clone();
+                                self.check_none_value(&a.value, &pty);
                             }
                         }
                     }
@@ -5950,6 +6099,27 @@ impl Checker {
         }
         stack.pop();
         on_stack.remove(node);
+    }
+
+    /// A bare `None` field default (`int64 n = None`) on a field that cannot
+    /// hold it (ZAP4101, #2606). The field's resolved type comes from
+    /// `StructInfo`, so a generic struct's type-parameter field (`Unknown`)
+    /// is left alone.
+    fn check_field_none_defaults(&mut self, module: &Module) {
+        for item in &module.items {
+            let Item::Struct(s) = item else { continue };
+            for f in &s.fields {
+                let Some(d) = &f.default else { continue };
+                let fty = self
+                    .structs
+                    .get(&s.name)
+                    .and_then(|info| info.fields.iter().find(|fi| fi.name == f.name))
+                    .map(|fi| fi.ty.clone());
+                if let Some(fty) = fty {
+                    self.check_none_value(d, &fty);
+                }
+            }
+        }
     }
 
     /// Validate C-style bitfields (I#173, D-0068). A bitfield is a field with an
@@ -9674,6 +9844,17 @@ impl Checker {
             self.check_numeric_container_type(t);
         }
         self.check_param_shape(&f.params);
+        // A bare `None` default for a parameter that cannot hold it (#2606).
+        // The declaration's own type parameters are already in scope, so a
+        // generic `T` resolves to `Unknown` and is left alone.
+        for p in &f.params {
+            if let (Some(t), Some(d)) = (&p.ty, &p.default) {
+                if !p.variadic && !p.kwargs {
+                    let pt = self.resolve_type(t);
+                    self.check_none_value(d, &pt);
+                }
+            }
+        }
         self.push_scope();
         // Interface bounds on this declaration's own type parameters (I#164,
         // slice 5): record `T -> Iface` for each `T: Iface` whose bound names a
@@ -12383,6 +12564,14 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
+                // A field read on an `Optional[T]` that was not unwrapped
+                // (#2606): the payload's fields are reached only after a
+                // `match`, `.unwrap()` or `is not None` narrowing.
+                if let Ty::Optional(_) = &b {
+                    let msg = self.optional_member_message(&b, name, false);
+                    self.error(ErrorCode::ZAP4102, msg, member_span(*span, name));
+                    return Ty::Unknown;
+                }
                 if let Ty::Named(class, _) = &b {
                     if is_exception_type(class) && !self.user_types.contains(class) {
                         if let Some(ty) = builtin_exception_field(class, name) {
@@ -15187,7 +15376,29 @@ impl Checker {
                     }
                     if self.generic_enums.contains(g) {
                         let info = self.enums.get(g).cloned().expect("generic enum registered");
-                        return self.check_variant_construction(g, variant, &info, args, span);
+                        // The explicit type arguments give each payload field
+                        // its concrete type, so a bare `None` for a scalar
+                        // payload (`Optional[int64].Some(None)`) is caught
+                        // (#2606).
+                        let indices: Vec<&Expr> = match index.as_ref() {
+                            Expr::Tuple(xs, _) => xs.iter().collect(),
+                            one => vec![one],
+                        };
+                        let targs: Vec<Ty> = indices
+                            .into_iter()
+                            .map(|expr| {
+                                ctor_type_expr(expr)
+                                    .map_or(Ty::Unknown, |ty| self.resolve_type(&ty))
+                            })
+                            .collect();
+                        return self.check_variant_construction_with(
+                            g,
+                            variant,
+                            &info,
+                            args,
+                            span,
+                            Some(&targs),
+                        );
                     }
                 }
             }
@@ -19363,6 +19574,24 @@ impl Checker {
                     return ret;
                 }
             }
+            // A method call on an `Optional[T]` that is not one of the
+            // `Optional` enum's own methods (#2606): the payload's methods are
+            // reached only after unwrapping. The capability dunders
+            // (`__eq__` / `__hash__` / `__cmp__`) stay on their existing path.
+            if let Ty::Optional(_) = &bt {
+                let own = self
+                    .enums
+                    .get("Optional")
+                    .is_some_and(|info| info.methods.contains_key(name.as_str()));
+                if !own && !is_capability_dunder(name) {
+                    for a in args {
+                        self.infer(&a.value);
+                    }
+                    let msg = self.optional_member_message(&bt, name, true);
+                    self.error(ErrorCode::ZAP4102, msg, member_span(*attr_span, name));
+                    return Ty::Unknown;
+                }
+            }
             if modules::crypto::is_hash(&bt) {
                 return modules::crypto::check_hash_method(self, &bt, name, args, span);
             }
@@ -23455,6 +23684,37 @@ impl Checker {
         args: &[Arg],
         span: Span,
     ) -> Ty {
+        self.check_variant_construction_with(enum_name, variant, info, args, span, None)
+    }
+
+    /// The type of variant payload `field` of `enum_name`: with explicit type
+    /// arguments (`Box[int64].Full(...)`), a field declared as a bare type
+    /// parameter takes its argument; otherwise the resolved field type (a
+    /// type parameter is `Unknown`).
+    fn variant_field_ty(&self, enum_name: &str, field: &FieldInfo, type_args: Option<&[Ty]>) -> Ty {
+        if let (Some(targs), Type::Named { name, args, .. }) = (type_args, &field.decl_ty) {
+            if args.is_empty() {
+                let pos = self
+                    .generic_type_params
+                    .get(enum_name)
+                    .and_then(|ps| ps.iter().position(|p| p == name));
+                if let Some(t) = pos.and_then(|i| targs.get(i)) {
+                    return t.clone();
+                }
+            }
+        }
+        field.ty.clone()
+    }
+
+    fn check_variant_construction_with(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        info: &EnumInfo,
+        args: &[Arg],
+        span: Span,
+        type_args: Option<&[Ty]>,
+    ) -> Ty {
         let Some(v) = info.variant(variant) else {
             self.error(
                 ErrorCode::ZAP4060,
@@ -23518,6 +23778,10 @@ impl Checker {
                         ),
                         expr_span(&a.value),
                     );
+                } else {
+                    // A bare `None` for a payload that cannot hold it (#2606).
+                    let fty = self.variant_field_ty(enum_name, field, type_args);
+                    self.check_none_value(&a.value, &fty);
                 }
             }
         }
