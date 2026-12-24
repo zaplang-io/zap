@@ -2144,6 +2144,7 @@ impl Checker {
         let resolved = self.resolve_type(ty);
         self.check_unhashable_keys(&resolved, span);
         self.check_heap_elements(&resolved, span);
+        self.check_oset_elements(&resolved, span);
         self.check_unsigned_elements(&resolved, span);
         // An `f32`/`float32` slot is a representation gap iff some collection node
         // gated for it holds `f32`/`float32` as a *direct* type argument — e.g.
@@ -2248,6 +2249,7 @@ impl Checker {
         self.check_any_key_value(ty, span);
         self.check_unhashable_keys(ty, span);
         self.check_heap_elements(ty, span);
+        self.check_oset_elements(ty, span);
         self.check_unsigned_elements(ty, span);
         // `complex` is admitted as a *value* element (#928): a `list` element, a
         // `dict` VALUE, or a `channel` element — but not as a `dict`/`set` key or a
@@ -2302,14 +2304,20 @@ impl Checker {
         let mut found: Option<(Ty, String)> = None;
         self.find_unhashable_key(ty, &mut found);
         if let Some((key, why)) = found {
-            self.error(
-                ErrorCode::ZAP4024,
-                format!(
-                    "{} cannot be a dict key or a set / oset element: {why}",
-                    key.display()
-                ),
-                span,
+            let msg = format!(
+                "{} cannot be a dict key or a set / oset element: {why}",
+                key.display()
             );
+            // A constructor's written key is checked both by its own
+            // pre-check and, now that its element resolves fully (#2611), on
+            // the constructed type: report it once.
+            let reported = self
+                .errors
+                .iter()
+                .any(|e| e.code == ErrorCode::ZAP4024 && e.span == span && e.message == msg);
+            if !reported {
+                self.error(ErrorCode::ZAP4024, msg, span);
+            }
         }
     }
 
@@ -2527,6 +2535,15 @@ impl Checker {
             )),
             Ty::Tuple(es) => es.iter().find_map(|e| self.unhashable_reason(e, seen)),
             Ty::Optional(e) => self.unhashable_reason(e, seen),
+            // A function value is not a key, bare or inside a tuple /
+            // `Optional` / struct (#2612, #2635): lowering has no hash for it
+            // (it would hash the closure record as a `str` and crash), and
+            // each reference to a function builds a fresh closure record, so
+            // there is no identity to hash either.
+            Ty::Func(_) => Some(format!(
+                "a function value {} is not hashable (it has no identity or hash yet)",
+                t.display()
+            )),
             Ty::Named(n, _) => {
                 // A generic type parameter (`K` of `ConcurrentMap[K: Hashable,
                 // V]`) is not the user struct of the same name.
@@ -2567,6 +2584,47 @@ impl Checker {
                 ))
             }
             _ => None,
+        }
+    }
+
+    /// An `oset[T]` element (#2613): an ordered set hashes its members like a
+    /// `set`, but has no existential (interface) key path, so `oset[Hashable]`
+    /// is rejected at the type, as lowering would refuse it unlocated. Every
+    /// other element (a function value included, #2600) is judged by the
+    /// shared unhashable-key check.
+    fn check_oset_elements(&mut self, ty: &Ty, span: Span) {
+        if self.comptime_for_depth > 0 {
+            return;
+        }
+        fn find(s: &Checker, ty: &Ty) -> Option<(Ty, &'static str)> {
+            match ty {
+                // A function element is reported by the unhashable-key check
+                // (#2635); only the interface element is oset-specific.
+                Ty::OSet(e) => match e.as_ref() {
+                    Ty::Named(n, _) if s.is_interface(n) => Some((
+                        (**e).clone(),
+                        "an interface element has no ordered-set key path; use \
+                         set[Hashable] or a concrete element type",
+                    )),
+                    _ => find(s, e),
+                },
+                Ty::List(e)
+                | Ty::Set(e)
+                | Ty::Heap(e)
+                | Ty::Chan(e)
+                | Ty::Deque(e)
+                | Ty::Optional(e) => find(s, e),
+                Ty::Dict(k, v) => find(s, k).or_else(|| find(s, v)),
+                Ty::Tuple(es) => es.iter().find_map(|e| find(s, e)),
+                _ => None,
+            }
+        }
+        if let Some((e, why)) = find(self, ty) {
+            self.error(
+                ErrorCode::ZAP4024,
+                format!("oset[{}] is not supported: {why}", e.display()),
+                span,
+            );
         }
     }
 
@@ -5148,8 +5206,38 @@ impl Checker {
     /// or field type (also through an `Optional` payload, since a display
     /// assigned to `Optional[list[T]]` is built as a `list[T]`). Any other
     /// expression already has a real type, checked by `coercible`.
+    ///
+    /// A `lambda` is the other value typed only by its context (it infers
+    /// `Unknown`), so it is checked here too, at the same positions (#2616):
+    /// lowering types it against the expected `fn` type and needs the same
+    /// parameter count, so a mismatch is a located ZAP4001 at the lambda.
     fn check_none_value(&mut self, value: &Expr, dt: &Ty) {
         match (value, dt) {
+            (Expr::Lambda { params, span, .. }, _) => {
+                let mut expected = dt;
+                while let Ty::Optional(inner) = expected {
+                    expected = inner;
+                }
+                if let Ty::Func(sig) = expected {
+                    let reported = self
+                        .errors
+                        .iter()
+                        .any(|e| e.code == ErrorCode::ZAP4001 && e.span == *span);
+                    if params.len() != sig.params.len() && !reported {
+                        self.error(
+                            ErrorCode::ZAP4001,
+                            format!(
+                                "this lambda takes {} parameter(s), but its expected type {} \
+                                 takes {}",
+                                params.len(),
+                                expected.display(),
+                                sig.params.len()
+                            ),
+                            *span,
+                        );
+                    }
+                }
+            }
             (Expr::None(span), _) => {
                 // One value may be checked more than once (each target of a
                 // chained assignment `a = b = None`); report it once.
@@ -8257,7 +8345,17 @@ impl Checker {
                 other if self.is_exception_name(other) => Ty::Named(other.to_string(), vec![]),
                 _ => Ty::Unknown,
             },
-            _ => Ty::Unknown,
+            // A compound type argument — `list[int64]`, a tuple type, an
+            // `Optional[..]`, a `fn(..)` (#2600, #2611) — resolves fully, the
+            // type lowering builds the container with. Before, every compound
+            // element was erased to `Unknown`, so `list[list[int64]]()`,
+            // `set[(int64, str)]()` or `dict[str, fn(int64)]()` switched off
+            // every element-store and element-kind check and lowering rejected
+            // a bad store unlocated.
+            other => match ctor_type_expr(other) {
+                Some(t) => self.resolve_type(&t),
+                None => Ty::Unknown,
+            },
         }
     }
 
@@ -21453,6 +21551,10 @@ impl Checker {
                     ),
                     expr_span(&a.value),
                 );
+            } else {
+                // A `None` probe meets the element type (#2615): ZAP4101 on a
+                // deque of scalars, instead of an unlocated lowering error.
+                s.check_none_value(&a.value, elem);
             }
         };
         // A stored element (`append`/`appendleft`/`insert`) additionally keeps
@@ -21673,12 +21775,12 @@ impl Checker {
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
             let elem = &want;
-            // A callable element is checked by signature, which `assignable`
-            // treats as a wildcard (#2567).
-            if (!assignable(&vt, elem) && !s.exception_upcast(&vt, elem)
-                || Self::first_callable_mismatch(&vt, elem).is_some())
-                && !matches!(vt, Ty::Unknown)
-            {
+            // A probe (`count` / `index` / `remove`) is judged by the
+            // element-store rule (#2615): a bare payload probes an
+            // `Optional[T]` list (lowering wraps it in `Some`), a callable by
+            // signature (#2567), an int a float list; a `None` probe meets the
+            // element type as a stored `None` does (ZAP4101 on a scalar list).
+            if !s.elem_store_ok(&vt, elem) {
                 s.error(
                     ErrorCode::ZAP4024,
                     format!(
@@ -21689,6 +21791,8 @@ impl Checker {
                     ),
                     expr_span(&a.value),
                 );
+            } else {
+                s.check_none_value(&a.value, elem);
             }
         };
         // A value STORED as an element (`append`, `insert`) must convert to the
@@ -22006,6 +22110,9 @@ impl Checker {
                     format!("set[{}] element has type {}", elem.display(), vt.display()),
                     expr_span(&a.value),
                 );
+            } else {
+                // A `None` / `lambda` member is typed by the element (#2616).
+                s.check_none_value(&a.value, elem);
             }
         };
         let check_other = |s: &mut Self, a: &Arg| {
@@ -22414,6 +22521,10 @@ impl Checker {
                                 ),
                                 expr_span(&d.value),
                             );
+                        } else {
+                            // A bare `None` default meets the value type
+                            // (#2614), as `d[k] = None` does.
+                            self.check_no_collection_reinterpret(&d.value, &dt, v);
                         }
                     }
                     // CPython's `setdefault(key)` inserts `None`, so the one-
@@ -22547,20 +22658,30 @@ impl Checker {
                         span,
                     );
                 }
-                // Second argument is the default, unified against the value type
-                // `V` under the ordinary assignment rules — a `str` default for a
-                // `dict[str, int64]` is rejected just as an assignment would be.
-                if i == 1 && n == 2 && !assignable(&at, v) && !matches!(at, Ty::Unknown) {
+                // Second argument is the default, checked against the value type
+                // `V` by the element-store rule (#2601), the rule `setdefault`'s
+                // default and every value store use: a `str` default for a
+                // `dict[str, int64]` is rejected, a callable default is checked
+                // by signature (plain `assignable` wildcards every `fn`), a bare
+                // payload or `None` fills an `Optional[V]` value, and an `int`
+                // widens into a `float` value.
+                if i == 1 && n == 2 && !self.elem_store_ok(&at, v) {
+                    let why = self.conformance_detail(&at, v);
                     self.error(
                         ErrorCode::ZAP4024,
                         format!(
                             "dict.get() default has type {}, but this dict has values \
-                             of type {}",
+                             of type {}{why}",
                             at.display(),
                             v.display()
                         ),
-                        span,
+                        expr_span(&a.value),
                     );
+                } else if i == 1 && n == 2 {
+                    // The default is built as a `V` (#2614): a bare `None`
+                    // meets a non-nullable value type here (ZAP4101), as at
+                    // every typed position.
+                    self.check_no_collection_reinterpret(&a.value, &at, v);
                 }
             }
             if n == 2 {
@@ -24513,6 +24634,12 @@ fn ctor_type_expr(e: &Expr) -> Option<Type> {
 /// reports it. Mirrors `zapc_ir::lower::expr_to_type` so sema and lowering agree.
 fn expr_type_arg(e: &Expr) -> Option<Type> {
     match e {
+        // A function type written as a type argument, `heap[fn(int64)]()` /
+        // `list[fn() -> str]` (#2600): the parser carries it as an
+        // `Expr::TypeArg` (#1488), already a type, exactly as lowering's
+        // `expr_to_type` reads it. Before, sema dropped it, so a constructor's
+        // element checks (heap orderable, oset hashable) never ran on it.
+        Expr::TypeArg { ty, .. } => Some((**ty).clone()),
         Expr::Name(n, span) => Some(Type::Named {
             name: n.clone(),
             args: Vec::new(),
@@ -24526,9 +24653,20 @@ fn expr_type_arg(e: &Expr) -> Option<Type> {
                 Expr::Tuple(xs, _) => xs.iter().collect(),
                 other => vec![other],
             };
+            // A type argument may itself be a parenthesized tuple type,
+            // `list[(int64, fn(int64))]` (#2600), as in lowering.
             let mut args = Vec::with_capacity(elems.len());
             for el in elems {
-                args.push(expr_type_arg(el)?);
+                args.push(ctor_type_expr(el)?);
+            }
+            // `tuple[A, B, ...]` with two or more arguments is the fixed tuple
+            // `(A, B, ...)`, desugared exactly as the type parser does (#2477, #2618);
+            // the one-argument `tuple[T]` stays the variadic tuple.
+            if g == "tuple" && args.len() >= 2 {
+                return Some(Type::Tuple {
+                    elems: args,
+                    span: *span,
+                });
             }
             Some(Type::Named {
                 name: g.clone(),

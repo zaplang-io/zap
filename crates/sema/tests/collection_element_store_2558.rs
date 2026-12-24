@@ -428,18 +428,13 @@ fn indexed_store_checks_a_dict_key() {
             "\"x\"]",
             "key of type str",
         ),
-        (
-            "dict[fn(int64) -> int64, int64] d = {}",
-            "d[fneg] = 1",
-            "fneg]",
-            "parameter 1 is float64, but int64 is expected",
-        ),
+        // A function-keyed dict is itself rejected since #2635 (a function
+        // value is not hashable); see `collection_elem_kind_2600_2601.rs`.
     ];
     for (decl, stmt, at, needle) in cases {
         let body = format!("    {decl}\n    {stmt}");
         assert_one(&body, stmt, at, "ZAP4001", needle);
     }
-    assert_ok("    dict[fn(int64) -> int64, int64] d = {}\n    d[inc] = 1");
 }
 
 #[test]
@@ -524,36 +519,9 @@ fn sliced_store_accepts_a_display_built_against_the_target() {
 #[test]
 fn hashed_mutators_check_a_callable_member_by_signature() {
     let cases: &[(&str, &str, &str, &str)] = &[
-        (
-            "set[fn(int64) -> int64] s = set[fn(int64) -> int64]()",
-            "s.add(fneg)",
-            "fneg)",
-            "ZAP4024",
-        ),
-        (
-            "set[fn(int64) -> int64] s = set[fn(int64) -> int64]()",
-            "s.remove(fneg)",
-            "fneg)",
-            "ZAP4024",
-        ),
-        (
-            "set[fn(int64) -> int64] s = set[fn(int64) -> int64]()",
-            "s.discard(fneg)",
-            "fneg)",
-            "ZAP4024",
-        ),
-        (
-            "set[fn(int64) -> int64] s = set[fn(int64) -> int64]()",
-            "s.update([fneg])",
-            "[fneg]",
-            "ZAP4024",
-        ),
-        (
-            "oset[fn(int64) -> int64] s = oset[fn(int64) -> int64]()",
-            "s.add(fneg)",
-            "fneg)",
-            "ZAP4024",
-        ),
+        // `set[fn(..)]` / `oset[fn(..)]` themselves are rejected since #2635
+        // (a function value is not hashable); see
+        // `collection_elem_kind_2600_2601.rs`.
         (
             "dict[str, fn(int64) -> int64] d = {}",
             "auto r = d.setdefault(\"k\", fneg)",
@@ -571,7 +539,7 @@ fn hashed_mutators_check_a_callable_member_by_signature() {
         let body = format!("    {decl}\n    {stmt}");
         assert_one(&body, stmt, at, code, "fn(float64) -> float64");
     }
-    assert_ok("    set[fn(int64) -> int64] s = set[fn(int64) -> int64]()\n    s.add(inc)");
+    assert_ok("    dict[str, fn(int64) -> int64] d = {}\n    auto r = d.setdefault(\"k\", inc)");
 }
 
 #[test]

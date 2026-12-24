@@ -557,6 +557,30 @@ key and a `None` key works, and a bare `None` literal is accepted in key positio
 (`d[None]`, `None in d`). An `Optional` of an unhashable `T` (e.g.
 `Optional[float]`) is rejected at compile time (`ZAP6001`), never an ICE.
 
+**Element kinds of the hashed and ordered containers (#2600, #2611-#2613,
+#2635).** A function value is not hashable: it is not a dict key or a `set` /
+`oset` element, bare (`set[fn(int64) -> int64]`, `dict[fn() -> str, V]`) or
+inside a tuple / `Optional` / value-struct key, and is rejected at the type
+(`ZAP4024`); it has no identity or hash yet. A `heap[T]` element must be
+orderable, so `heap[fn(..)]` is `ZAP4024`. An `oset[T]` has no interface
+element: `oset[Hashable]` is `ZAP4024` (use `set[Hashable]`). These rules
+apply to every written type, including a constructor's type argument, which
+resolves exactly as an annotation does: `list[list[int64]]()`,
+`set[(int64, str)]()`, `dict[str, fn(int64) -> int64]()` and
+`list[tuple[str, int64]]()` (the fixed tuple `(str, int64)`, #2618) are typed
+with their full element type, so every store into them is checked. See the
+[collection element kinds decision](decisions/lang/2600-collection-element-kinds.md).
+
+**Collection-method arguments (#2601, #2614-#2616).** A `dict.get(k, default)`,
+`setdefault(k, default)` or `pop(k, default)` default, and a
+`list` / `deque` `count` / `index` / `remove` probe, is checked by the
+element-store rule: an `int` widens into a `float64` value, a bare payload
+fills an `Optional[V]` value (`dict[str, Optional[int64]].get(k, 5)`), a bare
+`None` fills an `Optional` and is `ZAP4101` for a non-nullable value, and a
+callable is checked by signature. A `lambda` is typed by its expected `fn`
+type at every typed position; a parameter-count mismatch is `ZAP4001` at the
+lambda (#2616).
+
 #### Variadic `tuple[T]` (#1461)
 
 Distinct from the fixed heterogeneous tuple above, **`tuple[T]`** (the `tuple`

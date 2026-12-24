@@ -3866,6 +3866,15 @@ fn expr_to_type(e: &Expr) -> Result<ast::Type, LowerError> {
                     .collect::<Result<Vec<_>, _>>()?,
                 other => vec![expr_to_type(other)?],
             };
+            // `tuple[A, B, ...]` with two or more arguments is the fixed tuple
+            // `(A, B, ...)`, as the type parser desugars it (#2477, #2618); before,
+            // `set[tuple[char, int64]]()` built a variadic `tuple[char]` set.
+            if name == "tuple" && args.len() >= 2 {
+                return Ok(ast::Type::Tuple {
+                    elems: args,
+                    span: *span,
+                });
+            }
             Ok(ast::Type::Named {
                 name: name.clone(),
                 args,
@@ -18800,9 +18809,18 @@ impl<'a> FnLower<'a> {
         };
 
         // The default, coerced to the dict's value kind — the same `V` the fetch
-        // yields, so both arms agree on the slot's type.
-        let (dv, dt) = self.expr(&args[1].value)?;
-        let default = self.coerce(dv, dt, vk.ty());
+        // yields, so both arms agree on the slot's type. It is lowered exactly
+        // as `setdefault`'s default (#2601): a bare `None` builds the
+        // `Optional[V]` value's empty case in context, and any other default
+        // goes through `expr_coerced`, which wraps a bare payload into an
+        // `Optional[V]` and checks a callable default by signature.
+        let dexpr = &args[1].value;
+        // A rejected default is reported at the default.
+        let default = match dexpr {
+            Expr::None(_) => self.expr_collection_context(dexpr, vk.ty()).map(|(v, _)| v),
+            _ => self.expr_coerced(dexpr, vk.ty(), zapc_diag::ErrorCode::ZAP4001),
+        }
+        .map_err(|e| locate(e, expr_span(dexpr)))?;
 
         // present = (contains(d, key) != 0). A float key canonicalizes + NaN-rejects
         // in the runtime (#803), so this probe may raise; the value fetch below is
@@ -24134,6 +24152,24 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// Lower the probe value of `list.count` / `index` / `remove` (and the
+    /// deque forms, which share them) against the list's element (#2615). A
+    /// bare `None` has no standalone lowering, so it is built as the
+    /// `Optional` element's empty case; a bare payload probing an
+    /// `Optional[T]` list is wrapped in `Some`, as a stored element is. Any
+    /// other probe keeps its own type: the per-element `==` joins it.
+    fn list_probe_arg(&mut self, e: &Expr, elem: Elem) -> Result<(Value, Ty), LowerError> {
+        let ety = self.elem_ty(elem);
+        match e {
+            Expr::None(_) => self.expr_collection_context(e, ety),
+            _ if optional_layout(self.ctx, ety).is_some() => {
+                let v = self.expr_coerced(e, ety, zapc_diag::ErrorCode::ZAP4024)?;
+                Ok((v, ety))
+            }
+            _ => self.expr(e),
+        }
+    }
+
     fn lower_list_method(
         &mut self,
         recv: Value,
@@ -24240,7 +24276,7 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err("count() takes exactly one argument"));
                 }
-                let (x, xt) = self.expr(&args[0].value)?;
+                let (x, xt) = self.list_probe_arg(&args[0].value, elem)?;
                 let cnt = self.alloca(Ty::I64);
                 let zero = self.iconst(Ty::I64, 0);
                 self.store(cnt, zero);
@@ -24324,7 +24360,7 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err("remove() takes exactly one argument"));
                 }
-                let (x, xt) = self.expr(&args[0].value)?;
+                let (x, xt) = self.list_probe_arg(&args[0].value, elem)?;
                 let found = self.alloca(Ty::I1);
                 let ff = self.new_value(Ty::I1);
                 self.emit(Inst::BConst {
@@ -24468,7 +24504,7 @@ impl<'a> FnLower<'a> {
                         "index() takes one to three arguments (value[, start[, stop]])",
                     ));
                 }
-                let (x, xt) = self.expr(&args[0].value)?;
+                let (x, xt) = self.list_probe_arg(&args[0].value, elem)?;
                 let len = self.new_value(Ty::I64);
                 self.emit(Inst::Call {
                     dest: Some(len),
