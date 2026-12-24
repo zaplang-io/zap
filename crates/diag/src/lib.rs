@@ -650,6 +650,24 @@ define_codes! {
          non-callable type (a number, a string, a collection, ...) cannot be \
          called. Rename the local, or call a function value or a callable \
          struct (one with `__call__`).";
+    ZAP4101 = 4101 : "None given for a type that cannot be None",
+        "Only reference types (`str`, `bytes`, collections, plain `struct` \
+         instances, interfaces) and `Optional[T]` can hold `None` (D-0014). A \
+         scalar (`int64`, `float64`, `bool`, `char`, ...), a named-constant \
+         enum and a `value struct` cannot (#2606). This applies to every typed \
+         position: an argument, a binding, a return, a field or element store, \
+         an element of a collection display, a tuple field, a branch of a \
+         conditional expression, and a parameter or field default. Declare the \
+         type as `Optional[T]` (`Optional[int64] n = None`) or pass a real \
+         value.";
+    ZAP4102 = 4102 : "member access on an Optional without unwrapping it",
+        "An `Optional[T]` value is either `Some(T)` or `None`, so it has no \
+         fields or methods of `T` (#2606). Reach the payload first: `match` on \
+         it (`case Some(v): v.name`), call `.unwrap()` / `.unwrap_or(d)`, or \
+         narrow it with `if x is not None:` (or an early `return` on \
+         `x is None`), after which `x.name` is allowed. The `Optional` enum's \
+         own methods (`is_some`, `is_none`, `unwrap`, `unwrap_or`, ...) are \
+         callable directly.";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",
