@@ -16153,7 +16153,18 @@ impl<'a> FnLower<'a> {
                         None => base,
                     }
                 }
-                None => self.render_ty(t),
+                None => {
+                    let Some(fields) = self.plain_tuple_fields(sid) else {
+                        return self.render_ty(t);
+                    };
+                    let comma = if fields.len() == 1 { "," } else { "" };
+                    let types = fields
+                        .iter()
+                        .map(|field| self.source_ty_name(field))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("({types}{comma})")
+                }
             },
             _ => self.render_ty(t),
         }

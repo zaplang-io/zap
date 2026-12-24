@@ -139,7 +139,11 @@ fn mixed_unsigned_tuple_fields_need_an_explicit_conversion() {
 
 #[test]
 fn collection_key_diagnostics_use_source_type_names() {
-    let src = r#"def empty_return():
+    let src = r#"@derive(Hash, Eq)
+struct P:
+    int64 value
+
+def empty_return():
     pass
 
 def wrong_set_element():
@@ -153,13 +157,22 @@ def compare_optionals(set[Optional[int64]] ints, set[Optional[float64]] floats):
 
 def compare_existential_keys(set[Hashable] keys, set[int64] ints):
     print(keys == ints)
+
+def wrong_tuple_element():
+    set[(int64, str)] pairs = set[(int64, str)]([1])
+
+def compare_tuple_and_struct(set[(int64, str)] pairs, set[P] values):
+    print(pairs == values)
+
+def compare_tuple_and_existential(set[Hashable] keys, set[((int64,), str)] pairs):
+    print(keys.issuperset(pairs))
 "#;
     let (ast, parse, lex) = parse_str(src);
     assert!(parse.is_empty() && lex.is_empty(), "{parse:?} {lex:?}");
     let (errors, _, types) = zapc_sema::analyze_types(&ast);
     assert!(errors.is_empty(), "{errors:?}");
     let (_, errors) = lower_module_opts_with_types(&ast, false, &types);
-    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert_eq!(errors.len(), 7, "{errors:?}");
     for error in &errors {
         assert_eq!(error.code, zapc_diag::ErrorCode::ZAP4024);
         assert!(error.span.is_some(), "{error:?}");
@@ -169,6 +182,9 @@ def compare_existential_keys(set[Hashable] keys, set[int64] ints):
         "expects elements of type 'str', found 'None'",
         "keys of type 'Optional[int64]' and 'Optional[float64]'",
         "keys of type 'Hashable' and 'int64'",
+        "expects elements of type '(int64, str)', found 'int64'",
+        "keys of type '(int64, str)' and 'P'",
+        "keys of type '((int64,), str)' and 'Hashable'",
     ] {
         assert!(
             errors.iter().any(|error| error.message.contains(expected)),
