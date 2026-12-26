@@ -710,6 +710,19 @@ struct GenericFnInfo {
     ret: Ty,
 }
 
+/// Which capability-table row a subscript target is checked against (#2642).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubscriptOp {
+    /// `c[i]` read (the default).
+    Load,
+    /// `c[i] = v`.
+    Store,
+    /// `c[i] OP= v`: a read, then a write of the same element.
+    Aug,
+    /// `del c[i]`.
+    Del,
+}
+
 struct Checker {
     sigs: HashMap<String, FnSig>,
     /// A foreign digest can acquire an OpenSSL context only at this with head.
@@ -956,6 +969,11 @@ struct Checker {
     /// `serde`), so the collection element checks skip it; lowering still
     /// refuses an element type that an instantiated branch really uses.
     comptime_for_depth: u32,
+    /// The subscript operation the next `Expr::Index` inferred is the target
+    /// of (#2642): set by an assignment, an augmented assignment or a `del`
+    /// just before it infers its subscript target, and taken by that
+    /// `Expr::Index` (so a nested index inside it is an ordinary load).
+    subscript_op: Option<SubscriptOp>,
     ret_ty: Ty,
     /// `true` while checking the body of a generator function (a free `def`
     /// whose body contains `yield`, I#67/D-0026). Gates `yield`/`return`
@@ -2933,6 +2951,7 @@ impl Checker {
             enclosing_type_params: Vec::new(),
             def_type_params: Vec::new(),
             comptime_for_depth: 0,
+            subscript_op: None,
             ret_ty: Ty::Unit,
             in_generator: false,
             in_internal_fn: false,
@@ -7006,6 +7025,44 @@ impl Checker {
         };
         // The target (and so its base) was already inferred and reported.
         let bt = self.infer_silent(base);
+        // A `bytearray` element takes an integer byte value (#1385) and a
+        // numeric array element a numeric scalar (#2642): the representation
+        // lowering converts, so a `str` / `bytes` / struct value is a located
+        // error here rather than a late, unlocated one.
+        if let Expr::Index { .. } = target {
+            let int_like = |t: &Ty| {
+                matches!(t, Ty::Unknown | Ty::Py | Ty::Bool)
+                    || (t.is_int() && !matches!(t, Ty::Bigint))
+            };
+            let float_like = |t: &Ty| matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat);
+            let bad = match &bt {
+                Ty::ByteArray => !int_like(vt),
+                // Only a scalar element slot: a whole-row store, a mask or
+                // gather scatter, and a rank-unknown target keep their own
+                // handling.
+                Ty::Array(..) if !matches!(tt, Ty::Array(..) | Ty::Unknown) => {
+                    !int_like(vt) && !float_like(vt)
+                }
+                _ => false,
+            };
+            if bad {
+                let want = if matches!(bt, Ty::ByteArray) {
+                    "an int byte value".to_string()
+                } else {
+                    format!("a numeric scalar ({})", tt.display())
+                };
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!(
+                        "cannot assign value of type {} to an element of {}: it takes {want}",
+                        vt.display(),
+                        bt.display(),
+                    ),
+                    expr_span(value),
+                );
+                return;
+            }
+        }
         let builtin = match target {
             Expr::Index { .. } => matches!(bt, Ty::List(_) | Ty::Deque(_) | Ty::Dict(..)),
             _ => matches!(bt, Ty::List(_)),
@@ -10306,7 +10363,7 @@ impl Checker {
                         ),
                     }
                 } else if !self.check_builtin_property_store(target, value, &vt) {
-                    let tt = self.infer(target);
+                    let tt = self.infer_subscript_target(target, SubscriptOp::Store);
                     self.check_struct_field_store(target, value, &vt, &tt);
                     self.check_element_store(target, value, &vt, &tt);
                 }
@@ -10359,7 +10416,7 @@ impl Checker {
                         }
                         Expr::Index { .. } | Expr::Attr { .. } => {
                             if !self.check_builtin_property_store(target, value, &vt) {
-                                let tt = self.infer(target);
+                                let tt = self.infer_subscript_target(target, SubscriptOp::Store);
                                 self.check_element_store(target, value, &vt, &tt);
                             }
                         }
@@ -10377,8 +10434,9 @@ impl Checker {
                 // `del d[k]` / `del xs[i]` (#595). The parser guarantees the
                 // target is a subscript; inferring it type-checks the base and
                 // the key/index exactly as the corresponding read `d[k]` would,
-                // which is also what the removal lowering reuses.
-                self.infer(target);
+                // which is also what the removal lowering reuses. The `del` row
+                // of the capability table decides the container (#2642).
+                self.infer_subscript_target(target, SubscriptOp::Del);
             }
             Stmt::AugAssign {
                 target, op, value, ..
@@ -10465,7 +10523,8 @@ impl Checker {
                 } else if !self.reject_sys_attribute_store(target)
                     && !self.reject_readonly_property_store(target)
                 {
-                    self.infer(target);
+                    // A subscript target is read, then written (#2642).
+                    self.infer_subscript_target(target, SubscriptOp::Aug);
                 }
             }
             Stmt::Expr(e) => {
@@ -12244,195 +12303,8 @@ impl Checker {
             }
             Expr::Call { callee, args, span } => self.check_call(callee, args, *span),
             Expr::Index { base, index, span } => {
-                let b = self.infer(base);
-                // Tuple element access `t[k]` requires a compile-time-constant
-                // `k` and yields that position's static type (D-0049) — the key
-                // difference from `list[i]`, which takes a runtime index.
-                if let Ty::Tuple(elems) = &b {
-                    match const_index(index) {
-                        Some(k) if (k as usize) < elems.len() => {
-                            return elems[k as usize].clone();
-                        }
-                        Some(k) => {
-                            self.error(
-                                ErrorCode::ZAP4050,
-                                format!(
-                                    "tuple index {k} out of range for a {}-element tuple",
-                                    elems.len()
-                                ),
-                                *span,
-                            );
-                            return Ty::Unknown;
-                        }
-                        None => {
-                            self.infer(index);
-                            self.error(
-                                ErrorCode::ZAP4051,
-                                "a tuple index must be a compile-time-constant \
-                                 integer (a tuple is heterogeneous, so the element \
-                                 type must be known statically)"
-                                    .to_string(),
-                                *span,
-                            );
-                            return Ty::Unknown;
-                        }
-                    }
-                }
-                let index_ty = self.infer(index);
-                if self.is_json_value(&b) {
-                    // Any integer whose values all fit `int64` (the index the
-                    // DOM takes) is accepted; `uint64`, `usize` and `bigint`
-                    // could wrap, so they need an explicit `int64(...)`.
-                    let fits_int64 = matches!(
-                        index_ty,
-                        Ty::Int64
-                            | Ty::Int32
-                            | Ty::Int16
-                            | Ty::Int8
-                            | Ty::Uint32
-                            | Ty::Uint16
-                            | Ty::Uint8
-                            | Ty::UntypedInt
-                            | Ty::Unknown
-                    );
-                    if !assignable(&index_ty, &Ty::Str) && !fits_int64 {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            format!(
-                                "JsonValue indexing expects str or an integer that fits int64, found {}",
-                                index_ty.display()
-                            ),
-                            *span,
-                        );
-                    }
-                    return b;
-                }
-                // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
-                if self.struct_info(&b).is_some() {
-                    return self.op_result(&b, "__getitem__", "Index", "[]", *span);
-                }
-                // Indexing a numeric array (#2291, #2293). A single SCALAR index
-                // `a[i]` DROPS ONE AXIS (NumPy/SPEC §15 `m[1]` is a row): on a
-                // known-rank array the result is a rank-`(n-1)` array keeping the
-                // dtype, and at rank 1 the dropped axis reaches a scalar ELEMENT,
-                // typed as the dtype's scalar `Ty` (`array[f64]` → `float64`; a
-                // decayed dtype → `Unknown`). When the rank is NOT statically
-                // known, a plain index is ambiguous (scalar on a 1-D array, a
-                // sub-array on an N-D one) — narrowing it would wrongly reject
-                // `m[1].ndim` — so it stays `Unknown`, exactly the pre-#2291
-                // loose result. An index that is ITSELF an array (a boolean mask
-                // `a[a > 3]` or a fancy integer-array gather `a[array[i64](...)]`)
-                // and a multi-axis tuple subscript (`m[i, j]`, `m[:, 1]`) are
-                // scalar-or-array depending on rank/kind that this phase does not
-                // resolve, so they decay to a rank-unknown `Array(None, None)` (an
-                // array) / `Unknown` respectively — both as permissive as before.
-                // (`a[i:j]` slices parse as `Expr::Slice`, handled separately.)
-                if let Ty::Array(dtype, rank) = &b {
-                    // A mask / fancy gather (array-typed index) → an array whose
-                    // rank is not statically known.
-                    if matches!(index_ty, Ty::Array(..)) {
-                        return Ty::Array(None, None);
-                    }
-                    // A multi-axis subscript `m[i, j]` / `m[:, 1]` (the index is a
-                    // tuple): scalar-or-array by the mix of integer vs slice axes,
-                    // which Phase 3 does not analyse — stay `Unknown`, exactly the
-                    // pre-#2291 loose result (no shape analysis, RFC non-goal).
-                    if matches!(index.as_ref(), Expr::Tuple(..)) {
-                        return Ty::Unknown;
-                    }
-                    // A single scalar index drops one axis.
-                    return match rank {
-                        // Rank 1: the dropped axis reaches a scalar element.
-                        Some(1) => dtype.map(dtype_scalar_ty).unwrap_or(Ty::Unknown),
-                        // Rank ≥ 2: a rank-`(n-1)` sub-array, dtype preserved.
-                        Some(n) if *n >= 2 => Ty::Array(*dtype, Some(n - 1)),
-                        // Rank unknown (or the degenerate `Some(0)`): ambiguous,
-                        // stay loose — never narrow without a known rank.
-                        _ => Ty::Unknown,
-                    };
-                }
-                match b {
-                    Ty::List(t) => *t,
-                    // `tuple[T]` is runtime-indexed like a list (unlike the fixed
-                    // `Ty::Tuple` above, which needs a const index), yielding `T`.
-                    Ty::VarTuple(t) => *t,
-                    // `deque[T]` supports `d[i]` (left-indexed), yielding `T`.
-                    Ty::Deque(t) => *t,
-                    Ty::Dict(_, v) => *v,
-                    Ty::Str => Ty::Char,
-                    // `bytes` indexing yields the byte value as an `int64`
-                    // (0..=255), not a char (I#337).
-                    Ty::Bytes => Ty::Int64,
-                    // `bytearray` indexing likewise yields the byte as an `int64`
-                    // (0..=255); unlike `bytes`, `a[i] = v` is also assignable (#1385).
-                    Ty::ByteArray => Ty::Int64,
-                    Ty::Range => Ty::Int64,
-                    // An opaque streaming-crypto handle (#1942) has no element
-                    // access: it is not a byte buffer, and indexing it would
-                    // otherwise fall through to a silent `Unknown` and let the
-                    // runtime read a byte (potentially key material) out of the
-                    // context. Reject it explicitly.
-                    Ty::CryptoCtx(_) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "an opaque crypto context handle cannot be indexed".to_string(),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    // A `net` socket handle (#1977) is not a byte buffer: indexing
-                    // it previously read a byte of the raw `ZapSock` struct.
-                    Ty::NetHandle(_) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "a net socket handle cannot be indexed".to_string(),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    // An `io` handle (#1805) is not a byte buffer either.
-                    Ty::IoHandle(kind) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            format!("an {} handle cannot be indexed", kind.spelling()),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    // A `tls` handle (#2013) is likewise not a byte buffer: it was
-                    // typed `bytes`, so indexing it read a byte of the raw
-                    // `ZapTls` / `ZapTlsListener` / `ZapTlsCtx` struct.
-                    Ty::TlsHandle(_) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "a tls handle cannot be indexed".to_string(),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    // A native module handle (#2483) is not a byte buffer either.
-                    Ty::NativeHandle(kind) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            format!("a {} handle cannot be indexed", kind.spelling()),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    ref ty if modules::sync::is_handle(self, ty) => {
-                        self.error(ErrorCode::ZAP4024, "a sync handle cannot be indexed", *span);
-                        Ty::Unknown
-                    }
-                    ref ty if modules::random::is_opaque_handle(ty) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "an opaque random handle cannot be indexed".to_string(),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    _ => Ty::Unknown,
-                }
+                let op = self.subscript_op.take().unwrap_or(SubscriptOp::Load);
+                self.check_subscript(base, index, *span, op)
             }
             Expr::Slice {
                 base,
@@ -13242,7 +13114,13 @@ impl Checker {
             }
             Div => {
                 if numeric {
-                    if matches!(l, Ty::Complex) || matches!(r, Ty::Complex) {
+                    // An operand of unknown type may be an array (an `arange`
+                    // result, a decayed view): its quotient is not known to be
+                    // a scalar `float64`, so it stays loose (#2642: indexing
+                    // `(m / v)[i, j]` was reported as indexing a float).
+                    if matches!(l, Ty::Unknown) || matches!(r, Ty::Unknown) {
+                        Ty::Unknown
+                    } else if matches!(l, Ty::Complex) || matches!(r, Ty::Complex) {
                         Ty::Complex
                     } else {
                         Ty::Float64
@@ -14054,6 +13932,288 @@ impl Checker {
             self.error(code, msg, span);
         }
         Ty::Bool
+    }
+
+    /// Infer an assignment / augmented-assignment / `del` target. A subscript
+    /// target is checked against the capability-table row(s) of `op`
+    /// (#2642); any other target is inferred as before.
+    fn infer_subscript_target(&mut self, target: &Expr, op: SubscriptOp) -> Ty {
+        if matches!(target, Expr::Index { .. }) {
+            self.subscript_op = Some(op);
+        }
+        let t = self.infer(target);
+        // `infer` may serve the target from a cache without reaching the
+        // `Expr::Index` arm: never leak the operation to a later subscript.
+        self.subscript_op = None;
+        t
+    }
+
+    /// The specific message for subscripting an opaque runtime handle (the
+    /// `Handle` cell of the subscript rows, rendered per handle family):
+    /// indexing one would otherwise read bytes of the raw runtime struct.
+    fn opaque_handle_index_msg(&self, b: &Ty) -> Option<String> {
+        Some(match b {
+            // An opaque streaming-crypto handle (#1942) is not a byte buffer:
+            // reading it would expose bytes (potentially key material) of the
+            // context.
+            Ty::CryptoCtx(_) => "an opaque crypto context handle cannot be indexed".to_string(),
+            // A `net` socket handle (#1977): a byte of the raw `ZapSock`.
+            Ty::NetHandle(_) => "a net socket handle cannot be indexed".to_string(),
+            // An `io` handle (#1805).
+            Ty::IoHandle(kind) => format!("an {} handle cannot be indexed", kind.spelling()),
+            // A `tls` handle (#2013): a byte of the raw `ZapTls*` struct.
+            Ty::TlsHandle(_) => "a tls handle cannot be indexed".to_string(),
+            // A native module handle (#2483).
+            Ty::NativeHandle(kind) => format!("a {} handle cannot be indexed", kind.spelling()),
+            ty if modules::sync::is_handle(self, ty) => {
+                "a sync handle cannot be indexed".to_string()
+            }
+            ty if modules::random::is_opaque_handle(ty) => {
+                "an opaque random handle cannot be indexed".to_string()
+            }
+            _ => return None,
+        })
+    }
+
+    /// The index shape of a subscript's index operand (#2642).
+    fn cap_index_shape(&self, index: &Expr, it: &Ty) -> zapc_sema_types::cap::IndexShape {
+        let axes = matches!(index, Expr::Tuple(..) | Expr::SliceSpec { .. });
+        zapc_sema_types::cap::sema_index_shape(it, axes, |n| {
+            if self.tyvar_bounds.contains_key(n) {
+                None
+            } else if let Some(e) = self.enums.get(n) {
+                Some(!e.is_sum)
+            } else if self.structs.contains_key(n)
+                || self.interfaces.contains_key(n)
+                || self.is_exception_name(n)
+            {
+                Some(false)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Type-check a subscript `base[index]` used as `op` (#2642): the
+    /// subscript rows of the capability table on the container's shape (a
+    /// rejected container is reported at `base`), then the index-operand rule
+    /// of the chosen strategy (a rejected index is reported at `index`, named
+    /// by the index's type), then the strategy's element type. An augmented
+    /// assignment checks the load cell and then the store cell.
+    ///
+    /// Returns the element type a load reads (for `Store`, the element type
+    /// the store writes; for `Del`, `Unit`).
+    fn check_subscript(&mut self, base: &Expr, index: &Expr, span: Span, op: SubscriptOp) -> Ty {
+        use zapc_sema_types::cap::{
+            index_del_container_cap, index_get_container_cap, index_operand_cap,
+            index_set_container_cap, Cap, IndexGetStrategy as G, IndexPos, Shape,
+        };
+        let b = self.infer(base);
+        let b_span = expr_span(base);
+        let shape = self.cap_shape(&b);
+        let json = self.is_json_value(&b);
+        // The opaque handles keep their per-family message (ZAP4024), at the
+        // whole subscript as before.
+        if !matches!(shape, Shape::Struct) {
+            if let Some(msg) = self.opaque_handle_index_msg(&b) {
+                self.infer(index);
+                self.error(ErrorCode::ZAP4024, msg, span);
+                return Ty::Unknown;
+            }
+        }
+        // The container cells of every row `op` touches, in order: an
+        // augmented assignment reads, then writes, the same element. Each cell
+        // yields the index position of its strategy, or `None` when it
+        // deferred (an interface, a dynamic value, a tier-1 enum declaring the
+        // dunder, #2639).
+        let mut positions: Vec<Option<IndexPos>> = Vec::new();
+        let mut get: Option<G> = None;
+        let rows: &[SubscriptOp] = match op {
+            SubscriptOp::Load => &[SubscriptOp::Load],
+            SubscriptOp::Store => &[SubscriptOp::Store],
+            SubscriptOp::Aug => &[SubscriptOp::Load, SubscriptOp::Store],
+            SubscriptOp::Del => &[SubscriptOp::Del],
+        };
+        for row in rows {
+            let dunder = match row {
+                SubscriptOp::Load | SubscriptOp::Aug => "__getitem__",
+                SubscriptOp::Store => "__setitem__",
+                SubscriptOp::Del => "__delitem__",
+            };
+            if self.tier1_enum_declares(&b, dunder) {
+                positions.push(None);
+                continue;
+            }
+            // `JsonValue` reads through its prelude `__getitem__` adapters.
+            let has = (json && *row == SubscriptOp::Load) || self.nominal_has_method(&b, dunder);
+            let (pos, rej) = match row {
+                SubscriptOp::Load | SubscriptOp::Aug => match index_get_container_cap(shape, has) {
+                    Cap::Lower(s) => {
+                        get = Some(s);
+                        (Some(s.index_pos()), None)
+                    }
+                    Cap::Reject(r) => (None, Some(r)),
+                    Cap::Defer => (None, None),
+                },
+                SubscriptOp::Store => match index_set_container_cap(shape, has) {
+                    Cap::Lower(s) => (Some(s.index_pos()), None),
+                    Cap::Reject(r) => (None, Some(r)),
+                    Cap::Defer => (None, None),
+                },
+                SubscriptOp::Del => match index_del_container_cap(shape, has) {
+                    Cap::Lower(s) => (Some(s.index_pos()), None),
+                    Cap::Reject(r) => (None, Some(r)),
+                    Cap::Defer => (None, None),
+                },
+            };
+            if let Some(r) = rej {
+                self.infer(index);
+                self.error(r.code, r.render(&b.display()), b_span);
+                return Ty::Unknown;
+            }
+            positions.push(pos);
+        }
+        // Tuple element access `t[k]` requires a compile-time-constant `k`
+        // and yields that position's static type (D-0049) — the key
+        // difference from `list[i]`, which takes a runtime index.
+        if get == Some(G::TupleField) {
+            let Ty::Tuple(elems) = &b else {
+                unreachable!("a TupleField cell is a fixed tuple")
+            };
+            return match const_index(index) {
+                Some(k) if (k as usize) < elems.len() => elems[k as usize].clone(),
+                Some(k) => {
+                    self.error(
+                        ErrorCode::ZAP4050,
+                        format!(
+                            "tuple index {k} out of range for a {}-element tuple",
+                            elems.len()
+                        ),
+                        span,
+                    );
+                    Ty::Unknown
+                }
+                None => {
+                    self.infer(index);
+                    self.error(
+                        ErrorCode::ZAP4051,
+                        "a tuple index must be a compile-time-constant \
+                         integer (a tuple is heterogeneous, so the element \
+                         type must be known statically)"
+                            .to_string(),
+                        span,
+                    );
+                    Ty::Unknown
+                }
+            };
+        }
+        let index_ty = self.infer(index);
+        let idx_shape = self.cap_index_shape(index, &index_ty);
+        // Every row of an augmented assignment agrees on the index position
+        // (the same strategy family reads and writes), so the first rejection
+        // is the only one.
+        for pos in positions.into_iter().flatten() {
+            if let Some(r) = index_operand_cap(pos, idx_shape) {
+                self.error(r.code, r.render(&index_ty.display()), expr_span(index));
+                return Ty::Unknown;
+            }
+        }
+        if json {
+            // Any integer whose values all fit `int64` (the index the DOM
+            // takes) is accepted; `uint64`, `usize` and `bigint` could wrap,
+            // so they need an explicit `int64(...)`.
+            let fits_int64 = matches!(
+                index_ty,
+                Ty::Int64
+                    | Ty::Int32
+                    | Ty::Int16
+                    | Ty::Int8
+                    | Ty::Uint32
+                    | Ty::Uint16
+                    | Ty::Uint8
+                    | Ty::UntypedInt
+                    | Ty::Unknown
+            );
+            if !assignable(&index_ty, &Ty::Str) && !fits_int64 {
+                self.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "JsonValue indexing expects str or an integer that fits int64, found {}",
+                        index_ty.display()
+                    ),
+                    span,
+                );
+            }
+            return b;
+        }
+        if op == SubscriptOp::Del {
+            return Ty::Unit;
+        }
+        // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`; a
+        // store-only type (`__setitem__` without `__getitem__`) writes its
+        // `__setitem__` value parameter's type.
+        if self.struct_info(&b).is_some() {
+            if let Some(sig) = self.lookup_dunder(&b, "__getitem__") {
+                return sig.ret;
+            }
+            if op == SubscriptOp::Store {
+                if let Some(sig) = self.lookup_dunder(&b, "__setitem__") {
+                    return sig.params.last().map_or(Ty::Unknown, |p| p.ty.clone());
+                }
+            }
+            return Ty::Unknown;
+        }
+        // Indexing a numeric array (#2291, #2293). A single SCALAR index
+        // `a[i]` DROPS ONE AXIS (NumPy/SPEC §15 `m[1]` is a row): on a
+        // known-rank array the result is a rank-`(n-1)` array keeping the
+        // dtype, and at rank 1 the dropped axis reaches a scalar ELEMENT,
+        // typed as the dtype's scalar `Ty` (`array[f64]` → `float64`; a
+        // decayed dtype → `Unknown`). When the rank is NOT statically known,
+        // a plain index is ambiguous (scalar on a 1-D array, a sub-array on
+        // an N-D one) — narrowing it would wrongly reject `m[1].ndim` — so it
+        // stays `Unknown`, exactly the pre-#2291 loose result. An index that
+        // is ITSELF an array (a boolean mask `a[a > 3]` or a fancy
+        // integer-array gather `a[array[i64](...)]`) and a multi-axis tuple
+        // subscript (`m[i, j]`, `m[:, 1]`) are scalar-or-array depending on
+        // rank/kind that this phase does not resolve, so they decay to a
+        // rank-unknown `Array(None, None)` (an array) / `Unknown`
+        // respectively — both as permissive as before. (`a[i:j]` slices
+        // parse as `Expr::Slice`, handled separately.)
+        if let Ty::Array(dtype, rank) = &b {
+            if matches!(index_ty, Ty::Array(..)) {
+                return Ty::Array(None, None);
+            }
+            if matches!(index, Expr::Tuple(..)) {
+                return Ty::Unknown;
+            }
+            return match rank {
+                // Rank 1: the dropped axis reaches a scalar element.
+                Some(1) => dtype.map(dtype_scalar_ty).unwrap_or(Ty::Unknown),
+                // Rank ≥ 2: a rank-`(n-1)` sub-array, dtype preserved.
+                Some(n) if *n >= 2 => Ty::Array(*dtype, Some(n - 1)),
+                // Rank unknown (or the degenerate `Some(0)`): ambiguous, stay
+                // loose — never narrow without a known rank.
+                _ => Ty::Unknown,
+            };
+        }
+        match b {
+            Ty::List(t) => *t,
+            // `tuple[T]` is runtime-indexed like a list (unlike the fixed
+            // `Ty::Tuple` above, which needs a const index), yielding `T`.
+            Ty::VarTuple(t) => *t,
+            // `deque[T]` supports `d[i]` (left-indexed), yielding `T`.
+            Ty::Deque(t) => *t,
+            Ty::Dict(_, v) => *v,
+            Ty::Str => Ty::Char,
+            // `bytes` indexing yields the byte value as an `int64` (0..=255),
+            // not a char (I#337).
+            Ty::Bytes => Ty::Int64,
+            // `bytearray` indexing likewise yields the byte as an `int64`
+            // (0..=255); unlike `bytes`, `a[i] = v` is also assignable (#1385).
+            Ty::ByteArray => Ty::Int64,
+            Ty::Range => Ty::Int64,
+            _ => Ty::Unknown,
+        }
     }
 
     /// The signature of a struct's dunder, if defined or derived.

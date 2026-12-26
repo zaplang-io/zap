@@ -10,7 +10,10 @@
 //! two stages fails the #2621 gate at the exact site.
 
 use super::*;
-use zapc_sema_types::cap::{self, Cap, ContainsStrategy, LenStrategy, Shape};
+use zapc_sema_types::cap::{
+    self, Cap, ContainsStrategy, IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy,
+    IndexShape, LenStrategy, Shape,
+};
 
 impl<'a> FnLower<'a> {
     /// The capability-table shape of a ZIR type. Tuples, Optionals, views,
@@ -78,8 +81,26 @@ impl<'a> FnLower<'a> {
     /// reports `Optional[list[int64]]`, not `Optional$list$int64`), else the
     /// lowering name.
     pub(super) fn cap_display(&self, vt: Ty, span: Option<Span>) -> String {
-        if let Some(t) = span.and_then(|s| self.ctx.types.type_at(s)) {
+        // Sema's `Unknown` (an earlier error, or a builtin `except X as e`
+        // binding) names nothing: fall back to lowering's own name.
+        if let Some(t) = span
+            .and_then(|s| self.ctx.types.type_at(s))
+            .filter(|t| !matches!(t, zapc_sema_types::Ty::Unknown))
+        {
             return t.display();
+        }
+        if let Some(class) = self.exc_view_class(vt) {
+            return class;
+        }
+        if let Some(opt) = optional_layout(self.ctx, vt) {
+            return format!("Optional[{}]", self.cap_display(opt.payload_ty, None));
+        }
+        if let Some(fields) = match vt {
+            Ty::Struct(sid) => self.plain_tuple_fields(sid),
+            _ => None,
+        } {
+            let names: Vec<String> = fields.iter().map(|f| self.cap_display(*f, None)).collect();
+            return format!("tuple ({})", names.join(", "));
         }
         match vt {
             Ty::Struct(sid) => self
@@ -104,7 +125,7 @@ impl<'a> FnLower<'a> {
             Ty::Char => "char".to_string(),
             Ty::Bigint => "bigint".to_string(),
             Ty::Complex => "complex".to_string(),
-            other => format!("{other:?}"),
+            other => self.render_ty(&other),
         }
     }
 
@@ -360,6 +381,202 @@ impl<'a> FnLower<'a> {
                 r_span,
             )),
             Cap::Lower(_) => Ok(()),
+        }
+    }
+}
+
+/// Which subscript row a lowering site reads (#2642).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubscriptRow {
+    Load,
+    Store,
+    Del,
+}
+
+impl SubscriptRow {
+    fn dunder(self) -> &'static str {
+        match self {
+            SubscriptRow::Load => "__getitem__",
+            SubscriptRow::Store => "__setitem__",
+            SubscriptRow::Del => "__delitem__",
+        }
+    }
+
+    fn construct(self) -> &'static str {
+        match self {
+            SubscriptRow::Load => "subscript",
+            SubscriptRow::Store => "subscript assignment",
+            SubscriptRow::Del => "del",
+        }
+    }
+
+    /// The message for a container the table defers (an interface, a dynamic
+    /// value): lowering has no strategy for it. Kept verbatim from the
+    /// fallbacks the table replaced.
+    fn unsupported(self) -> &'static str {
+        match self {
+            SubscriptRow::Load => "indexing is only supported on str, list, dict, and array values",
+            SubscriptRow::Store => {
+                "indexed assignment is only supported on list, dict, and array values"
+            }
+            SubscriptRow::Del => {
+                "del is only supported on dict and list subscripts (`del d[k]` / `del xs[i]`)"
+            }
+        }
+    }
+}
+
+impl<'a> FnLower<'a> {
+    // --- subscript load / store / del (CAP-2, #2642) ------------------------
+
+    /// The subscript shape of a container of ZIR type `bty`: its capability
+    /// shape, except that an anonymous record registered as a tuple layout
+    /// that is not a source tuple (a generator-expression iterator record)
+    /// keeps its constant-field access, as before the table. The flag says
+    /// whether that override applied (such a record is never written in the
+    /// source, so it skips the agreement assertion).
+    fn subscript_shape(&self, bty: Ty) -> (Shape, bool) {
+        let shape = self.cap_shape(bty);
+        if let (Shape::Struct, Ty::Struct(sid)) = (shape, bty) {
+            if self.ctx.tuples.borrow().fields(sid).is_some() {
+                return (Shape::Tuple, true);
+            }
+        }
+        (shape, false)
+    }
+
+    /// Whether a struct-backed container answers `row`'s dunder. `JsonValue`
+    /// read with a `str` key goes through the prelude adapter
+    /// `__json_index_key`.
+    fn subscript_has_dunder(&self, bty: Ty, row: SubscriptRow) -> bool {
+        let Ty::Struct(sid) = bty else {
+            return false;
+        };
+        self.struct_has_dunder(sid, row.dunder())
+            || (row == SubscriptRow::Load
+                && self.ctx.ids.get("JsonValue") == Some(&sid)
+                && self.sigs.contains_key("__json_index_key"))
+    }
+
+    /// The located half of a subscript cell: the agreement assertion for a
+    /// `Lower` cell, and a located, source-named error for a `Reject` or a
+    /// `Defer` cell. `base` is the container expression.
+    fn subscript_choose<S>(
+        &self,
+        row: SubscriptRow,
+        cell: Cap<S>,
+        shape: Shape,
+        record: bool,
+        bty: Ty,
+        base: &Expr,
+    ) -> Result<S, LowerError> {
+        let b_span = expr_span(base);
+        let source = !is_synthesized_operand(base);
+        match cell {
+            Cap::Lower(s) => {
+                if source && !record {
+                    self.cap_check_agreement(row.construct(), shape, b_span);
+                }
+                Ok(s)
+            }
+            Cap::Reject(r) if source => {
+                Err(self.cap_reject(row.construct(), row.dunder(), r, bty, b_span))
+            }
+            Cap::Reject(r) => Err(err_at(r.render(&self.cap_display(bty, None)), b_span)),
+            Cap::Defer => Err(err(row.unsupported())),
+        }
+    }
+
+    /// `c[i]`: the load row on the container, after `c` is evaluated.
+    pub(super) fn index_get_strategy(
+        &self,
+        bty: Ty,
+        base: &Expr,
+    ) -> Result<IndexGetStrategy, LowerError> {
+        let (shape, record) = self.subscript_shape(bty);
+        let has = self.subscript_has_dunder(bty, SubscriptRow::Load);
+        let cell = cap::index_get_container_cap(shape, has);
+        self.subscript_choose(SubscriptRow::Load, cell, shape, record, bty, base)
+    }
+
+    /// `c[i] = v`: the store row on the container, after `c` is evaluated.
+    pub(super) fn index_set_strategy(
+        &self,
+        bty: Ty,
+        base: &Expr,
+    ) -> Result<IndexSetStrategy, LowerError> {
+        let (shape, record) = self.subscript_shape(bty);
+        let has = self.subscript_has_dunder(bty, SubscriptRow::Store);
+        let cell = cap::index_set_container_cap(shape, has);
+        self.subscript_choose(SubscriptRow::Store, cell, shape, record, bty, base)
+    }
+
+    /// `del c[i]`: the `del` row on the container, after `c` is evaluated.
+    pub(super) fn index_del_strategy(
+        &self,
+        bty: Ty,
+        base: &Expr,
+    ) -> Result<IndexDelStrategy, LowerError> {
+        let (shape, record) = self.subscript_shape(bty);
+        let has = self.subscript_has_dunder(bty, SubscriptRow::Del);
+        let cell = cap::index_del_container_cap(shape, has);
+        self.subscript_choose(SubscriptRow::Del, cell, shape, record, bty, base)
+    }
+
+    /// The index shape of an evaluated index of ZIR type `it`. A tier-1 enum
+    /// is its unboxed integer; `py` is decided at run time.
+    fn lower_index_shape(&self, it: Ty, index: &Expr) -> IndexShape {
+        if matches!(index, Expr::Tuple(..) | Expr::SliceSpec { .. }) {
+            return IndexShape::Axes;
+        }
+        match it {
+            Ty::I1
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Enum(_) => IndexShape::Int,
+            Ty::Array(..) => IndexShape::Array,
+            Ty::Py => IndexShape::Dynamic,
+            _ => IndexShape::Other,
+        }
+    }
+
+    /// The index-operand rule of a subscript cell (#2642), run on the
+    /// evaluated index of ZIR type `it` before it is converted: a rejection
+    /// is located at the index and named by its source type. Sema rejects the
+    /// same index, so reaching a rejection with a decided sema type is a
+    /// backstop. Emits nothing.
+    pub(super) fn cap_check_index(
+        &self,
+        row: SubscriptRow,
+        pos: IndexPos,
+        it: Ty,
+        index: &Expr,
+    ) -> Result<(), LowerError> {
+        let Some(r) = cap::index_operand_cap(pos, self.lower_index_shape(it, index)) else {
+            return Ok(());
+        };
+        let span = expr_span(index);
+        let e = err_at(r.render(&self.cap_display(it, Some(span))), span);
+        let decided = !is_synthesized_operand(index)
+            && self.ctx.types.type_at(span).is_some_and(|t| {
+                !matches!(
+                    t,
+                    zapc_sema_types::Ty::Unknown
+                        | zapc_sema_types::Ty::Py
+                        | zapc_sema_types::Ty::Any
+                ) && !matches!(t, zapc_sema_types::Ty::Named(n, _) if !self.ctx.ids.contains_key(n)
+                    && !self.ctx.enums.contains_key(n))
+            });
+        if decided {
+            Err(backstop(row.construct(), e))
+        } else {
+            Err(e)
         }
     }
 }

@@ -88,12 +88,19 @@ limits bound type growth in the worklists and the number of lowering rounds.
   `decisions/lang/2637-capability-table.md`): `crates/sema_types/src/cap.rs`
   maps an operand `Shape` (a flat vocabulary both type models reach) to
   `Cap::Lower(strategy)`, `Cap::Reject { code, template }` or `Cap::Defer` for
-  `len` (`len_cap`) and `in` / `not in` (`contains_cap`); index, slice and
-  iteration rows follow (#2642-#2644). Sema reads the cell on the source type
-  (`cap::sema_shape`, `Checker::cap_shape`); lowering repeats the lookup on its
-  concrete ZIR type (`crates/ir/src/lower/capability.rs`: `cap_shape`,
-  `lower_len`; `lower_contains` in `src/lower/operators.rs`) and emits the
-  strategy. Nothing is recorded in the `TypeMap`. In debug builds lowering
+  `len` (`len_cap`), `in` / `not in` (`contains_cap`) and subscript load /
+  store / `del` (`index_get_cap` / `index_set_cap` / `index_del_cap`, #2642,
+  keyed by container `Shape` and `IndexShape`: the container half, then
+  `index_operand_cap` on the strategy's `IndexPos`); slice and iteration rows
+  follow (#2643, #2644). Sema reads the cell on the source type
+  (`cap::sema_shape`, `Checker::cap_shape`; subscripts in
+  `Checker::check_subscript`, told the operation by the statement through
+  `SubscriptOp`); lowering repeats the lookup on its concrete ZIR type
+  (`crates/ir/src/lower/capability.rs`: `cap_shape`, `lower_len`,
+  `index_get_strategy` / `index_set_strategy` / `index_del_strategy`,
+  `cap_check_index`; `lower_contains` in `src/lower/operators.rs`) and emits
+  the strategy (`lower_index_get` / `lower_index_set` / `store_index` /
+  `lower_aug_index` / `lower_index_del` in `src/lower.rs`). Nothing is recorded in the `TypeMap`. In debug builds lowering
   asserts its shape agrees with sema's recorded type for the operand whenever
   sema's cell was decided (through `backstop()`), skipping operands the
   compiler synthesized (rooted at a `$` name). The generated grid in

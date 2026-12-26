@@ -43,7 +43,6 @@ tests/sema_lower/2617_lambda_yield.zap | 'yield' outside a generator function (I
 tests/sema_lower/2617_lambda_yield.zap | type '$gen:gen' is not iterable: define '__iter__' (the 'Iterable' interface, D-0048) | #2617
 tests/sema_lower/2617_print_lambda.zap | cannot infer this lambda's type here | #2617
 tests/sema_lower/2618_vt_eq_tuple.zap | does not support == yet | #2629
-tests/sema_lower/2622_ba_set_str.zap | a bytearray element assignment requires an int value | #2622
 tests/sema_lower/2622_map_arity.zap | map() function must take one argument per iterable | #2622
 tests/sema_lower/2622_raise_nonexc.zap | raise currently expects a str value (the exception message) | #2622
 tests/sema_lower/2622_vt_mixed.zap | tuple[T](iterable) element type does not match T | #2622
@@ -53,9 +52,6 @@ tests/sema_lower/2623_list_struct_eq.zap | type 'P' does not define '__eq__' | #
 tests/sema_lower/2623_tup_lt_diff_type.zap | unsupported operation on a reference type (str supports +, ==, !=, <, <=, >, >=) | #2623
 tests/sema_lower/2623_tup_lt_struct.zap | type 'P' does not define '__cmp__' | #2623
 tests/sema_lower/2623_tuple_lt_list.zap | a tuple's `< <= > >=` (lexicographic) compares only with another tuple | #2623
-tests/sema_lower/2624_opt_idx_dict.zap | type 'Optional$dict$str$int64' does not define '__getitem__' | #2624
-tests/sema_lower/2624_opt_index.zap | type 'Optional$list$int64' does not define '__getitem__' | #2624
-tests/sema_lower/2624_opt_setidx.zap | type 'Optional$list$int64' does not define '__setitem__' | #2624
 tests/sema_lower/2624_opt_slice.zap | slicing is only supported on str, bytes, bytearray, list, and array values | #2624
 tests/sema_lower/2625_iface_opt.zap | no method 'area' on that value | #2625
 tests/sema_lower/2625_kw_opt.zap | this expression is not supported by codegen yet (Phase 1 slice) | #2625
@@ -71,13 +67,11 @@ tests/sema_lower/2626_pat_or_types.zap | or-pattern bindings must have matching 
 tests/sema_lower/2626_pat_or_types2.zap | or-pattern bindings must have matching types | #2626
 tests/sema_lower/2626_pat_toomany.zap | too many pattern fields | #2626
 tests/sema_lower/2627_array_eq_list.zap | array comparison takes two arrays or an array and a numeric scalar | #2627
-tests/sema_lower/2627_array_idx_str.zap | array indices must be integers | #2627
 tests/sema_lower/2627_array_iter_comp.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
 tests/sema_lower/2627_array_list.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
 tests/sema_lower/2627_array_min.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
 tests/sema_lower/2627_array_neg.zap | element-wise unary array operations are unsupported | #2627
 tests/sema_lower/2627_array_reshape_str.zap | reshape() dimensions must be integers | #2627
-tests/sema_lower/2627_array_setidx_str.zap | array element assignment requires a numeric scalar | #2627
 tests/sema_lower/2627_array_slice_float.zap | array slice bounds must be integers | #2627
 tests/sema_lower/2627_array_sorted.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
 tests/sema_lower/2627_array_sum_start.zap | sum(array, start) is not supported; sum(array) | #2627
@@ -107,7 +101,6 @@ tests/sema_lower/2630_list_in_fn.zap | value of type `fn() -> i64` cannot be use
 # --- Found by the backstop assertions while landing #2621 ---------------------
 
 tests/sema_lower/2571_ternary_arms_differ_auto.zap | value of type `str` cannot be used as `int64` here | #2571
-tests/sema_lower/2622_aug_index_no_setitem.zap | type 'Reader' does not define '__setitem__' | #2622
 tests/sema_lower/2623_optional_payload_no_cmp.zap | type 'NoCmp' does not define '__cmp__' | #2623
 tests/sema_lower/2623_optional_payload_no_eq.zap | type 'NoEq' does not define '__eq__' | #2623
 tests/sema_lower/2632_generic_method_dict_eq.zap | type 'P' does not define '__eq__' | #2632

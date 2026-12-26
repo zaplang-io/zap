@@ -12,8 +12,8 @@ superseded-by:
 # One capability table for protocol operations, read by sema and lowering
 
 **Status:** Accepted (Discussion #2637, epic #2645). CAP-1 (#2641) lands the
-module and the `len` / `in` rows; index (#2642), slice (#2643) and iteration /
-element support (#2644) follow.
+module and the `len` / `in` rows; CAP-2 (#2642) the subscript load / store /
+`del` rows; slice (#2643) and iteration / element support (#2644) follow.
 
 ## Decision
 
@@ -83,6 +83,46 @@ expression with ZAP4021.
 A tier-1 enum that declares `__len__` / `__contains__` / `__iter__` is left to
 lowering (`Defer` in sema), which reports a located error: whether such a dunder
 takes effect is #2639's decision, not the table's.
+
+### The subscript rows (CAP-2)
+
+Subscript load `c[i]`, store `c[i] = v` and `del c[i]` share one key:
+(container `Shape`, `IndexShape`). `IndexShape` is `Int` (a fixed-width
+integer, an untyped literal, `bool`, a tier-1 enum), `Array` (a mask or gather),
+`Axes` (a tuple index `m[i, j]`), `Other` and `Dynamic` (`py`, a type variable,
+an earlier error; never rejected). A cell is the container half
+(`index_*_container_cap`), then `index_operand_cap` on what the chosen strategy
+does with its index (`IndexPos`): an integer position rejects any non-`Int`
+index, an array subscript rejects `Other`, and a dict key, a fixed tuple's
+constant index and a dunder argument are left to assignability in code.
+
+| Shape | load | store | `del` |
+|---|---|---|---|
+| `List` | `zap_list_get_*` | `zap_list_set_*` | `zap_list_del_at` |
+| `VarTuple` | `zap_list_get_*` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
+| `Deque` | `zap_deque_get_*` | `zap_deque_set_*` | `zap_deque_del` |
+| `Dict` | `zap_dict_index_*` (any key) | `zap_dict_set_*` | `zap_dict_del_*` |
+| `Str` / `Bytes` | codepoint `char` / byte `int64` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
+| `ByteArray` | `zap_bytearray_get` | `zap_bytearray_set` | **Reject** ZAP4024 (not implemented) |
+| `Range` | `zap_range_get` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
+| `Array` | scalar or rank-reduced view (int / mask / gather / axes) | element store or scatter | **Reject** ZAP4024 |
+| `Tuple` | constant field (ZAP4050 / ZAP4051 in code) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
+| `Struct` / `Exception` | `__getitem__`, else **Reject** ZAP4071 | `__setitem__`, else **Reject** ZAP4071 | `__delitem__`, else **Reject** ZAP4071 |
+| `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 | **Reject** ZAP4102 |
+| `StrView` / `BytesView` | **Reject** ZAP4024 (not supported yet, #2655) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
+| `Set` / `OSet` / `Heap` / `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4024 | **Reject** ZAP4024 | **Reject** ZAP4024 |
+| `Iface` / `Dynamic` | `Defer` | `Defer` | `Defer` |
+
+A container rejection is reported at the container with its source type; an
+index rejection at the index, named by the index's type (`indices must be
+integers, not str`). `c[i] OP= v` reads the load cell, then the store cell, of
+the same container (so `q[i] += v` on a `deque` and `b[i] += v` on a `bytearray`
+lower too). The opaque handles keep their per-family message ("a tls handle
+cannot be indexed"). `JsonValue` reads through its prelude adapters and has no
+`__setitem__` / `__delitem__`. A tier-1 enum declaring a subscript dunder is
+`Defer`, as for `len` / `in` (#2639). Sema learns the operation from the
+statement (`Stmt::Assign` / `AssignChain` / `AugAssign` / `Del`) through a
+one-shot `SubscriptOp`, which only the outermost subscript of the target takes.
 
 ## Rationale
 
