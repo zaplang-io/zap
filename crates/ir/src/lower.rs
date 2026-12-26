@@ -19,6 +19,7 @@ use zapc_syntax::span::Span;
 
 use crate::ir::*;
 use crate::mono::{method_symbol, DeferredMethod, SPECIALIZATION_LIMIT};
+use zapc_sema_types::{binary_op_dunder, inplace_op_dunder, reflected_op_dunder};
 
 /// The synthetic function that runs every module-level global initializer once
 /// before `main` (D-0112). Its body is the single-threaded init pre-pass, which
@@ -1224,55 +1225,6 @@ fn is_lvalue_read(e: &ast::Expr) -> bool {
         e,
         ast::Expr::Name(..) | ast::Expr::Attr { .. } | ast::Expr::Index { .. }
     )
-}
-
-/// The in-place augmented-assignment dunder for an operator (D-0047): `a OP= b`
-/// calls `a.__iOP__(b)` when the LHS struct type defines it, mutating in place
-/// and avoiding the fresh allocation the binary `__OP__` form needs. Only the
-/// arithmetic / bitwise / shift operators that can appear in an augmented
-/// assignment have one; everything else returns `None` (and falls back to the
-/// derive-from-binary form).
-fn inplace_op_dunder(op: AstBin) -> Option<&'static str> {
-    use AstBin::*;
-    Some(match op {
-        Add => "__iadd__",
-        Sub => "__isub__",
-        Mul => "__imul__",
-        Div => "__itruediv__",
-        FloorDiv => "__ifloordiv__",
-        Mod => "__imod__",
-        Pow => "__ipow__",
-        BitAnd => "__iand__",
-        BitOr => "__ior__",
-        BitXor => "__ixor__",
-        Shl => "__ilshift__",
-        Shr => "__irshift__",
-        _ => return None,
-    })
-}
-
-/// The *reflected* binary-operator dunder for an operator (D-0047, #1180): `a OP
-/// b` falls back to `b.__rOP__(a)` when the left operand cannot handle the
-/// operator itself. Mirrors sema's `reflected_op_dunder`; only the arithmetic /
-/// bitwise / shift / matmul operators have a reflected form.
-fn reflected_op_dunder(op: AstBin) -> Option<&'static str> {
-    use AstBin::*;
-    Some(match op {
-        Add => "__radd__",
-        Sub => "__rsub__",
-        Mul => "__rmul__",
-        Div => "__rtruediv__",
-        FloorDiv => "__rfloordiv__",
-        Mod => "__rmod__",
-        Pow => "__rpow__",
-        MatMul => "__rmatmul__",
-        BitAnd => "__rand__",
-        BitOr => "__ror__",
-        BitXor => "__rxor__",
-        Shl => "__rlshift__",
-        Shr => "__rrshift__",
-        _ => return None,
-    })
 }
 
 /// The ordered list of ZIR symbols for an operator dunder's overload set on a

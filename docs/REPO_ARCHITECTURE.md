@@ -76,6 +76,14 @@ limits bound type growth in the worklists and the number of lowering rounds.
   `coerce` representation backstop, the operator-dunder fallback) go through
   `backstop()` in `crates/ir/src/lower.rs`, which panics with
   `sema admitted this` in debug builds.
+- One operator → dunder table (#2640): `binary_op_dunder`,
+  `reflected_op_dunder`, `inplace_op_dunder` and `OVERLOADABLE_BINOPS` in
+  `crates/sema_types/src/lib.rs` are the only map from a binary operator to its
+  forward, reflected (`__radd__`) and in-place (`__iadd__`) dunders. Sema,
+  monomorphization (`crates/mono`) and lowering (`crates/ir/src/lower.rs`,
+  `src/lower/operators.rs`) all call them; a new overloadable operator is added
+  there once. Comparison (`__eq__`/`__cmp__`/`__lt__`) and unary dunders are
+  still mapped where they are used.
 - The module linker retains stdlib imports for alias resolution and prelude
   discovery. This also covers a module used only in an f-string replacement
   field, which sema and lowering parse from the literal's contents (#2445).

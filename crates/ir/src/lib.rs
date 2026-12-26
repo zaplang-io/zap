@@ -4918,6 +4918,76 @@ def main():\n    \
     }
 
     #[test]
+    fn aug_assign_matmul_uses_imatmul_2646() {
+        // #2646: `a @= b` calls `__imatmul__` like every other augmented
+        // operator. Lowering's former private in-place table had no `MatMul`
+        // entry, so `@=` fell back to the binary `__matmul__` (a rebinding, not a
+        // mutation) even when `__imatmul__` was defined.
+        let m = lower_ok(
+            "struct M:\n    int64 v\n\n    \
+             def __imatmul__(self, M other) -> M:\n        \
+             self.v = self.v * other.v\n        return self\n\n    \
+             def __matmul__(self, M other) -> M:\n        return M(v=0)\n\n\
+             def main():\n    auto a = M(v=2)\n    a @= M(v=3)\n    print(a.v)\n",
+        );
+        // Both methods are emitted as functions; only the call site matters.
+        let text = format!("{m}");
+        let calls = |f: &str| {
+            text.contains(&format!("call @{f}(")) || text.contains(&format!("invoke @{f}("))
+        };
+        assert!(calls("M____imatmul__"), "text:\n{text}");
+        assert!(
+            !calls("M____matmul__"),
+            "the in-place form must not call the binary __matmul__:\n{text}"
+        );
+    }
+
+    #[test]
+    fn aug_assign_imatmul_only_lowers_2646() {
+        // #2646: a struct that defines only `__imatmul__` (no `__matmul__`) is
+        // accepted by sema; lowering must accept it too instead of demanding
+        // `__matmul__`.
+        let m = lower_ok(
+            "struct M:\n    int64 v\n\n    \
+             def __imatmul__(self, M other) -> M:\n        \
+             self.v = self.v * other.v\n        return self\n\n\
+             def main():\n    auto a = M(v=2)\n    a @= M(v=3)\n    print(a.v)\n",
+        );
+        assert!(format!("{m}").contains("@M____imatmul__"));
+    }
+
+    #[test]
+    fn aug_assign_every_operator_uses_its_inplace_dunder_2640() {
+        // The whole in-place table, as lowering sees it (#2640): each augmented
+        // operator on a struct defining only the in-place dunder calls exactly
+        // that dunder.
+        for (sym, dunder) in [
+            ("+=", "__iadd__"),
+            ("-=", "__isub__"),
+            ("*=", "__imul__"),
+            ("/=", "__itruediv__"),
+            ("//=", "__ifloordiv__"),
+            ("%=", "__imod__"),
+            ("@=", "__imatmul__"),
+            ("**=", "__ipow__"),
+            ("&=", "__iand__"),
+            ("|=", "__ior__"),
+            ("^=", "__ixor__"),
+            ("<<=", "__ilshift__"),
+            (">>=", "__irshift__"),
+        ] {
+            let m = lower_ok(&format!(
+                "struct W:\n    int64 n\n\n    \
+                 def {dunder}(self, int64 k) -> W:\n        \
+                 self.n = self.n + k\n        return self\n\n\
+                 def main():\n    auto w = W(n=0)\n    w {sym} 1\n    print(w.n)\n"
+            ));
+            let text = format!("{m}");
+            assert!(text.contains(&format!("@W__{dunder}")), "{sym}:\n{text}");
+        }
+    }
+
+    #[test]
     fn aug_assign_scalar_is_a_plain_binop() {
         // Built-in scalar `+=` is unchanged: a direct `Add`, no dunder call.
         let m = lower_ok("def main():\n    auto a = 1\n    a += 2\n    print(a)\n");

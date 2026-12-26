@@ -623,6 +623,99 @@ struct Vec:
     def __add__(self, Vec other) -> Vec:
         return Vec(x=self.x + other.x)
 
+# `@=` calls `__imatmul__` in place like every other augmented operator
+# (#2646): before the shared dunder table (#2640), lowering's private in-place
+# table had no `@` entry, so `@=` fell back to `__matmul__` (rebinding, alias
+# untouched) and a struct with only `__imatmul__` failed to lower.
+struct MatAcc:
+    int64 v
+
+    def __imatmul__(self, MatAcc other) -> MatAcc:
+        self.v = self.v * other.v
+        return self
+
+    def __matmul__(self, MatAcc other) -> MatAcc:
+        return MatAcc(v=-1)
+
+# Defines only `__imatmul__`: `@=` must still lower and run.
+struct MatOnly:
+    int64 v
+
+    def __imatmul__(self, MatOnly other) -> MatOnly:
+        self.v = self.v + other.v
+        return self
+
+# Every augmented operator reaches its own in-place dunder: each records its
+# name and mutates `self`, so the alias sees every step.
+struct IpAll:
+    str last
+    int64 n
+
+    def __iadd__(self, int64 k) -> IpAll:
+        self.last = "__iadd__"
+        self.n = self.n + k
+        return self
+
+    def __isub__(self, int64 k) -> IpAll:
+        self.last = "__isub__"
+        self.n = self.n + k
+        return self
+
+    def __imul__(self, int64 k) -> IpAll:
+        self.last = "__imul__"
+        self.n = self.n + k
+        return self
+
+    def __itruediv__(self, int64 k) -> IpAll:
+        self.last = "__itruediv__"
+        self.n = self.n + k
+        return self
+
+    def __ifloordiv__(self, int64 k) -> IpAll:
+        self.last = "__ifloordiv__"
+        self.n = self.n + k
+        return self
+
+    def __imod__(self, int64 k) -> IpAll:
+        self.last = "__imod__"
+        self.n = self.n + k
+        return self
+
+    def __imatmul__(self, int64 k) -> IpAll:
+        self.last = "__imatmul__"
+        self.n = self.n + k
+        return self
+
+    def __ipow__(self, int64 k) -> IpAll:
+        self.last = "__ipow__"
+        self.n = self.n + k
+        return self
+
+    def __iand__(self, int64 k) -> IpAll:
+        self.last = "__iand__"
+        self.n = self.n + k
+        return self
+
+    def __ior__(self, int64 k) -> IpAll:
+        self.last = "__ior__"
+        self.n = self.n + k
+        return self
+
+    def __ixor__(self, int64 k) -> IpAll:
+        self.last = "__ixor__"
+        self.n = self.n + k
+        return self
+
+    def __ilshift__(self, int64 k) -> IpAll:
+        self.last = "__ilshift__"
+        self.n = self.n + k
+        return self
+
+    def __irshift__(self, int64 k) -> IpAll:
+        self.last = "__irshift__"
+        self.n = self.n + k
+        return self
+
 def c7_main():
     auto a = Acc(total=10)
     auto alias = a  # shares identity with `a` (reference struct)
@@ -641,6 +734,46 @@ def c7_main():
     v += Vec(x=2)  # fallback: rebinds `v` to a fresh Vec, no mutation
     print(v.x)  # 3
     print(valias.x)  # 1 — the original instance is left unchanged
+
+    auto m = MatAcc(v=2)
+    auto malias = m
+    m @= MatAcc(v=3)  # in-place __imatmul__, not __matmul__
+    print(m.v)  # 6
+    print(malias.v)  # 6 — mutated in place, visible via the alias
+
+    auto mo = MatOnly(v=4)
+    mo @= MatOnly(v=5)
+    print(mo.v)  # 9
+
+    auto ip = IpAll(last="", n=0)
+    auto ipalias = ip
+    ip += 1
+    print(ipalias.last)  # __iadd__
+    ip -= 2
+    print(ipalias.last)  # __isub__
+    ip *= 3
+    print(ipalias.last)  # __imul__
+    ip /= 4
+    print(ipalias.last)  # __itruediv__
+    ip //= 5
+    print(ipalias.last)  # __ifloordiv__
+    ip %= 6
+    print(ipalias.last)  # __imod__
+    ip @= 7
+    print(ipalias.last)  # __imatmul__
+    ip **= 8
+    print(ipalias.last)  # __ipow__
+    ip &= 9
+    print(ipalias.last)  # __iand__
+    ip |= 10
+    print(ipalias.last)  # __ior__
+    ip ^= 11
+    print(ipalias.last)  # __ixor__
+    ip <<= 12
+    print(ipalias.last)  # __ilshift__
+    ip >>= 13
+    print(ipalias.last)  # __irshift__
+    print(ipalias.n)  # 91
 
 # === case: operators ===
 # Golden fixture: operator overloading for user types (ticket #52, D-0047).

@@ -620,22 +620,11 @@ impl<'a> FnLower<'a> {
             Send => Err(err("'<-' (channel send) is not an overloadable operator")),
             In => unreachable!("'in' dispatches on the right operand"),
             _ => {
-                let dunder = match op {
-                    Add => "__add__",
-                    Sub => "__sub__",
-                    Mul => "__mul__",
-                    Div => "__truediv__",
-                    FloorDiv => "__floordiv__",
-                    Mod => "__mod__",
-                    Pow => "__pow__",
-                    MatMul => "__matmul__",
-                    BitAnd => "__and__",
-                    BitOr => "__or__",
-                    BitXor => "__xor__",
-                    Shl => "__lshift__",
-                    Shr => "__rshift__",
-                    _ => unreachable!(),
-                };
+                // The shared operator → dunder table (#2640); every operator
+                // reaching this arm has a forward dunder (the others are handled
+                // above).
+                let (dunder, _) = binary_op_dunder(op)
+                    .expect("an overloadable binary operator has a forward dunder");
                 // Forward on the left, parameter-aware (#1200). The left owns the
                 // operator only when it defines the forward dunder AND that
                 // dunder's monomorphized parameter accepts the right operand's
