@@ -51,7 +51,7 @@ def main():
     auto t = (1, "two", 3.5)
     print(t[0], t[1], t[2])
     auto a = array[f64]([1.5, 2.5, 3.5])
-    print(a[0], a[-1])
+    print(a[0], a[2])
     auto m = array[i64]([[1, 2], [3, 4]])
     print(m[1, 0], m[0, 1])
     Grid g = Grid([1, 2, 3])
