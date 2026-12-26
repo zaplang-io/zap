@@ -47,7 +47,7 @@ use zapc::{sema_lower_check, SemaLowerOutcome};
 /// ceiling to the new count (the gate fails until it does, so the ceiling never
 /// drifts above the list). Raising it is a maintainer decision for a newly
 /// filed gap issue, never a way to land a regression.
-const ALLOWLIST_CEILING: usize = 91;
+const ALLOWLIST_CEILING: usize = 85;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

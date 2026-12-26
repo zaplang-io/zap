@@ -12079,6 +12079,11 @@ impl Checker {
                 }
                 let l = self.infer(lhs);
                 let r = self.infer(rhs);
+                // `in` / `not in` read the capability table (#2641).
+                if matches!(op, BinOp::In | BinOp::NotIn) {
+                    let r = none_literal_as_unit(rhs, r);
+                    return self.check_membership(&l, &r, expr_span(rhs), *span);
+                }
                 // `is` / `is not` (#611, D18) are not operator-overloadable and
                 // follow their own operand rules (reference identity, or a
                 // `None` check), so they are checked before the struct/built-in
@@ -12200,6 +12205,9 @@ impl Checker {
                             matches!(&rest[i].1, Expr::None(_)),
                             *span,
                         );
+                    } else if matches!(op, BinOp::In | BinOp::NotIn) {
+                        let r = none_literal_as_unit(&rest[i].1, r.clone());
+                        self.check_membership(l, &r, expr_span(&rest[i].1), *span);
                     } else if self.check_struct_binop(*op, l, r, *span).is_none() {
                         self.arith_result(*op, l, r, *span);
                     }
@@ -13361,59 +13369,9 @@ impl Checker {
                     Ty::Bool
                 }
             }
-            In | NotIn => {
-                // A set / oset member probe hashes the value as the element
-                // type, so it must convert to it (#2558): a stored-key
-                // conversion, `T` into an `Optional[T]` element, an int into a
-                // float element, or text of the other layout (`char` / `str`,
-                // also inside a tuple key) compared by value (#2541, #2559). Any fixed-width integer probes an integer element
-                // (a lookup, not a store, so a wider integer is not narrowed
-                // by an assignment rule). Lowering rejects anything else.
-                if let Ty::Set(elem) | Ty::OSet(elem) = r {
-                    let int_probe = l.is_int()
-                        && elem.is_int()
-                        && !matches!(l, Ty::Bigint)
-                        && !matches!(**elem, Ty::Bigint);
-                    if !matches!(l, Ty::Unknown)
-                        && !int_probe
-                        && !self.coercible_probe_key(l, elem)
-                        && !self.coercible(l, elem)
-                        && !self
-                            .coercible_probe_key(&text_layout_erased(l), &text_layout_erased(elem))
-                    {
-                        let kind = if matches!(r, Ty::Set(_)) {
-                            "set"
-                        } else {
-                            "oset"
-                        };
-                        self.error(
-                            ErrorCode::ZAP4021,
-                            format!(
-                                "{kind} membership expects {}, found {}",
-                                elem.display(),
-                                l.display()
-                            ),
-                            span,
-                        );
-                    }
-                }
-                if let Ty::Heap(elem) | Ty::Deque(elem) = r {
-                    // A `char` probing `str` elements (or a `str` probing `char`
-                    // elements) compares by value (#2541).
-                    if !self.coercible(l, elem) && !is_char_text_pair(l, elem) {
-                        self.error(
-                            ErrorCode::ZAP4021,
-                            format!(
-                                "heap membership expects {}, found {}",
-                                elem.display(),
-                                l.display()
-                            ),
-                            span,
-                        );
-                    }
-                }
-                Ty::Bool
-            }
+            // Membership is checked by `check_membership` (the capability
+            // table, #2641) before this is reached.
+            In | NotIn => Ty::Bool,
             // `is` / `is not` (#611, D18): the operand rules are enforced by
             // `check_identity` (which has the operand expressions, so it can see
             // a literal `None`); reaching here the result is simply `bool`.
@@ -13867,6 +13825,237 @@ impl Checker {
         }
     }
 
+    // --- capability table (#2641) ---
+
+    /// The capability-table shape of a source type (`zapc_sema_types::cap`).
+    /// A nominal name is classified with the checker's tables: a type variable
+    /// is decided after specialization, an exception / interface / struct is
+    /// itself, a data (tier-3) enum is a struct (it lowers to one, and its
+    /// dunders apply), and a tier-1 enum is a scalar (an unboxed integer,
+    /// #2190). A sync handle is an opaque handle.
+    fn cap_shape(&self, t: &Ty) -> zapc_sema_types::cap::Shape {
+        use zapc_sema_types::cap::{sema_shape, Shape};
+        if modules::sync::is_handle(self, t) {
+            return Shape::Handle;
+        }
+        sema_shape(t, |n| {
+            if self.tyvar_bounds.contains_key(n) {
+                Shape::Dynamic
+            } else if self.is_exception_name(n) {
+                Shape::Exception
+            } else if self.interfaces.contains_key(n) {
+                Shape::Iface
+            } else if let Some(e) = self.enums.get(n) {
+                if e.is_sum {
+                    Shape::Struct
+                } else {
+                    Shape::Scalar
+                }
+            } else if self.structs.contains_key(n) {
+                Shape::Struct
+            } else {
+                Shape::Dynamic
+            }
+        })
+    }
+
+    /// Whether a nominal type defines method `name`: a struct's dunder
+    /// ([`Self::lookup_dunder`]) or an enum's method (#2639: `lookup_dunder`
+    /// sees only structs, so a data enum such as `JsonValue` would otherwise
+    /// look as if it had no `__len__`).
+    fn nominal_has_method(&self, t: &Ty, name: &str) -> bool {
+        if self.lookup_dunder(t, name).is_some() {
+            return true;
+        }
+        match t {
+            Ty::Named(n, _) if !self.tyvar_bounds.contains_key(n) => self
+                .enums
+                .get(n)
+                .is_some_and(|e| e.methods.contains_key(name)),
+            _ => false,
+        }
+    }
+
+    /// A tier-1 enum that declares `dunder`. Whether such a dunder takes effect
+    /// is undecided (#2639); its cell is left to lowering, which reports a
+    /// located error, instead of being decided here.
+    fn tier1_enum_declares(&self, t: &Ty, dunder: &str) -> bool {
+        matches!(t, Ty::Named(n, _) if !self.tyvar_bounds.contains_key(n)
+            && self.enums.get(n).is_some_and(|e| !e.is_sum && e.methods.contains_key(dunder)))
+    }
+
+    /// Check one `len(x)` operand against the `len` row (#2641). A rejection
+    /// is reported at the operand with its source type name.
+    fn check_len_operand(&mut self, at: &Ty, at_span: Span) {
+        use zapc_sema_types::cap::{len_cap, Cap};
+        if self.tier1_enum_declares(at, "__len__") {
+            return;
+        }
+        let shape = self.cap_shape(at);
+        let has = self.nominal_has_method(at, "__len__");
+        if let Cap::Reject(r) = len_cap(shape, has) {
+            self.error(r.code, r.render(&at.display()), at_span);
+        }
+    }
+
+    /// Type-check `l in r` / `l not in r` (#2641): the `in` row of the
+    /// capability table on the container's shape, then the element-probe
+    /// rules of the chosen strategy. A rejected container is reported at the
+    /// right operand; a probe of the wrong type at the whole expression.
+    fn check_membership(&mut self, l: &Ty, r: &Ty, r_span: Span, span: Span) -> Ty {
+        use zapc_sema_types::cap::{contains_cap, Cap, ContainsStrategy as C};
+        if modules::sync::is_handle(self, l) || modules::sync::is_handle(self, r) {
+            self.error(
+                ErrorCode::ZAP4024,
+                "sync handles support identity tests only",
+                span,
+            );
+            return Ty::Unknown;
+        }
+        // `JsonValue` membership: a str key or a JsonValue element (prelude
+        // `__json_contains_text`, not a dunder).
+        if self.is_json_value(r) {
+            if !self.is_json_value(l) && !assignable(l, &Ty::Str) {
+                self.error(
+                    ErrorCode::ZAP4024,
+                    "JsonValue membership expects str or JsonValue",
+                    span,
+                );
+            }
+            return Ty::Bool;
+        }
+        // A `char` container probed with text is its one-codepoint `str`
+        // (#2541): `"/" in c`, `c in c`.
+        let r_text;
+        let r = if matches!(r, Ty::Char) && matches!(l, Ty::Str | Ty::Char) {
+            r_text = Ty::Str;
+            &r_text
+        } else {
+            r
+        };
+        let cell = if self.tier1_enum_declares(r, "__contains__")
+            || self.tier1_enum_declares(r, "__iter__")
+        {
+            Cap::Defer
+        } else {
+            let shape = self.cap_shape(r);
+            let has = self.nominal_has_method(r, "__contains__");
+            let iterable = matches!(shape, zapc_sema_types::cap::Shape::Struct)
+                && self.iterable_elem(r).is_some();
+            contains_cap(shape, has, iterable)
+        };
+        let strategy = match cell {
+            Cap::Reject(rej) => {
+                self.error(rej.code, rej.render(&r.display()), r_span);
+                return Ty::Bool;
+            }
+            Cap::Defer => return Ty::Bool,
+            Cap::Lower(s) => s,
+        };
+        // An array probe into a container is element-wise array arithmetic
+        // territory (#2627), typed as before.
+        if matches!(l, Ty::Array(..)) {
+            return self.arith_result(BinOp::In, l, r, span);
+        }
+        if matches!(l, Ty::Unknown | Ty::Py) {
+            return Ty::Bool;
+        }
+        // An exception value stands for its message in a text probe (#2070).
+        let l_exc = matches!(self.cap_shape(l), zapc_sema_types::cap::Shape::Exception);
+        let text = |t: &Ty| matches!(t, Ty::Str | Ty::Char | Ty::StrView) || l_exc;
+        let byte_int = |t: &Ty| t.is_int() && !matches!(t, Ty::Bigint);
+        let probe_err = |what: &str| (ErrorCode::ZAP4021, what.to_string());
+        let bad = match strategy {
+            C::SetMember | C::OSetMember => {
+                let (Ty::Set(elem) | Ty::OSet(elem)) = r else {
+                    return Ty::Bool;
+                };
+                // A set / oset member probe hashes the value as the element
+                // type, so it must convert to it (#2558): a stored-key
+                // conversion, `T` into an `Optional[T]` element, an int into a
+                // float element, or text of the other layout (`char` / `str`,
+                // also inside a tuple key) compared by value (#2541, #2559).
+                // Any fixed-width integer probes an integer element (a lookup,
+                // not a store, so a wider integer is not narrowed by an
+                // assignment rule).
+                let int_probe = l.is_int()
+                    && elem.is_int()
+                    && !matches!(l, Ty::Bigint)
+                    && !matches!(**elem, Ty::Bigint);
+                let ok = int_probe
+                    || self.coercible_probe_key(l, elem)
+                    || self.coercible(l, elem)
+                    || self.coercible_probe_key(&text_layout_erased(l), &text_layout_erased(elem));
+                let kind = if matches!(r, Ty::Set(_)) {
+                    "set"
+                } else {
+                    "oset"
+                };
+                (!ok).then(|| {
+                    probe_err(&format!(
+                        "{kind} membership expects {}, found {}",
+                        elem.display(),
+                        l.display()
+                    ))
+                })
+            }
+            C::HeapProbe | C::DequeSnapshot => {
+                let (Ty::Heap(elem) | Ty::Deque(elem)) = r else {
+                    return Ty::Bool;
+                };
+                // A `char` probing `str` elements (or a `str` probing `char`
+                // elements) compares by value (#2541).
+                (!self.coercible(l, elem) && !is_char_text_pair(l, elem)).then(|| {
+                    probe_err(&format!(
+                        "heap membership expects {}, found {}",
+                        elem.display(),
+                        l.display()
+                    ))
+                })
+            }
+            // `sub in s`: a substring (or one `char`) of a `str` / `strview`;
+            // an exception container is its message.
+            C::Substring | C::ExcMessage if !text(l) => Some(probe_err(&format!(
+                "'in <{}>' requires a str, char or strview on the left, found {}",
+                r.display(),
+                l.display()
+            ))),
+            C::ViewSubstring if matches!(r, Ty::StrView) && !text(l) => Some(probe_err(&format!(
+                "'in <strview>' requires a str, char or strview on the left, found {}",
+                l.display()
+            ))),
+            C::ViewSubstring
+                if matches!(r, Ty::BytesView) && !matches!(l, Ty::Bytes | Ty::BytesView) =>
+            {
+                Some(probe_err(&format!(
+                    "'in <bytesview>' requires bytes or a bytesview on the left, found {}",
+                    l.display()
+                )))
+            }
+            // `bytes`: an integer byte value or a `bytes` subsequence (#1355).
+            C::BytesProbe if !byte_int(l) && !matches!(l, Ty::Bytes) => Some(probe_err(&format!(
+                "'in <bytes>' requires an int (a byte value) or bytes (a subsequence) on \
+                 the left, found {}",
+                l.display()
+            ))),
+            C::ByteArrayScan if !byte_int(l) => Some(probe_err(&format!(
+                "'in <bytearray>' requires an int (a byte value) on the left, found {}",
+                l.display()
+            ))),
+            C::RangeProbe if !(l.is_numeric() && !matches!(l, Ty::Complex)) => {
+                Some(probe_err(&format!(
+                    "'in <range>' requires a number on the left, found {}",
+                    l.display()
+                )))
+            }
+            _ => None,
+        };
+        if let Some((code, msg)) = bad {
+            self.error(code, msg, span);
+        }
+        Ty::Bool
+    }
+
     /// The signature of a struct's dunder, if defined or derived.
     fn lookup_dunder(&self, t: &Ty, dunder: &str) -> Option<FnSig> {
         self.struct_info(t)
@@ -13944,40 +14133,12 @@ impl Checker {
             }
         }
         use BinOp::*;
-        if op == In && self.is_json_value(r) {
-            if !self.is_json_value(l) && !assignable(l, &Ty::Str) {
-                self.error(
-                    ErrorCode::ZAP4024,
-                    "JsonValue membership expects str or JsonValue",
-                    span,
-                );
-            }
-            return Some(Ty::Bool);
-        }
         if matches!(op, Eq | Ne) && self.is_json_value(l) && self.is_json_value(r) {
             return Some(Ty::Bool);
         }
-        // `x in a` dispatches on the container (right operand). A struct that
-        // defines `__contains__` uses it; otherwise, if the container is iterable
-        // (D-0048), membership falls back to iterating and comparing. Only a
-        // struct that is neither is an error.
-        if matches!(op, In) {
-            if self.struct_info(r).is_some() {
-                if self.lookup_dunder(r, "__contains__").is_none()
-                    && self.iterable_elem(r).is_none()
-                {
-                    self.error(
-                        ErrorCode::ZAP4072,
-                        format!(
-                            "type '{}' does not support operator 'in': define \
-                             '__contains__' or make it iterable ('__iter__', D-0048)",
-                            r.display()
-                        ),
-                        span,
-                    );
-                }
-                return Some(Ty::Bool);
-            }
+        // `in` / `not in` never reach here: `check_membership` reads the
+        // capability table (#2641).
+        if matches!(op, In | NotIn) {
             return None;
         }
         // Arithmetic / bitwise / shift / matmul (the operators with a reflected
@@ -17666,27 +17827,20 @@ impl Checker {
                     return Ty::List(Box::new(elem));
                 }
                 "len" => {
+                    // The `len` row of the capability table (#2641, Discussion
+                    // #2637): exactly one argument, then the cell for the
+                    // operand's shape. Lowering repeats the same lookup on its
+                    // concrete type, so the two stages cannot drift apart.
+                    if args.len() != zapc_sema_types::cap::LEN_ARITY {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            format!("len() takes exactly one argument ({} given)", args.len()),
+                            span,
+                        );
+                    }
                     for a in args {
-                        let at = self.infer(&a.value);
-                        // A `net` socket handle (#1977) or a `tls` handle (#2013)
-                        // is not a sized value: `len(sock)` previously read the
-                        // handle as `bytes` and returned the raw struct byte
-                        // length. `len` is otherwise permissive (any value ->
-                        // int64), so reject the handles explicitly.
-                        if matches!(
-                            at,
-                            Ty::NetHandle(_)
-                                | Ty::TlsHandle(_)
-                                | Ty::IoHandle(_)
-                                | Ty::NativeHandle(_)
-                        ) || modules::sync::is_handle(self, &at)
-                        {
-                            self.error(
-                                ErrorCode::ZAP4024,
-                                format!("{} has no len()", at.display()),
-                                expr_span(&a.value),
-                            );
-                        }
+                        let at = none_literal_as_unit(&a.value, self.infer(&a.value));
+                        self.check_len_operand(&at, expr_span(&a.value));
                     }
                     return Ty::Int64;
                 }
@@ -24481,6 +24635,18 @@ fn seam_callee_head(callee: &Expr) -> &Expr {
     match callee {
         Expr::Index { base, .. } => base.as_ref(),
         other => other,
+    }
+}
+
+/// A literal `None` operand of a protocol operation (`len(None)`,
+/// `x in None`) as the `None` scalar (#2641). Sema types the bare literal
+/// `Unknown` so it can flow into any `Optional`; as the operand of `len` / `in`
+/// it is definitely `NoneType`, which has neither (Python: `TypeError`).
+fn none_literal_as_unit(e: &Expr, t: Ty) -> Ty {
+    if matches!(e, Expr::None(_)) {
+        Ty::Unit
+    } else {
+        t
     }
 }
 

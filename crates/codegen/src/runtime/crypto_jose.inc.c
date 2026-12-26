@@ -7914,8 +7914,13 @@ void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int he
 void *zap_http_final_url(void *resp_) { return (void *)((ZapHttpResp *)resp_)->final_url; }
 
 /* http.redirects(resp) -> list[str]. The redirect targets followed, in order;
- * the empty list when none were (#987). */
-void *zap_http_redirects(void *resp_) { return ((ZapHttpResp *)resp_)->chain; }
+ * the empty list when none were (#987). A response that never went through the
+ * redirect wrapper (a raw parse) has no chain: it followed no redirects, so it
+ * reads as an empty list (#2638). */
+void *zap_http_redirects(void *resp_) {
+    void *chain = ((ZapHttpResp *)resp_)->chain;
+    return chain ? chain : zap_list_new();
+}
 
 /* http.request(method, url, body) — no caller headers. */
 void *zap_http_request(void *method_, void *url_, void *body_) {

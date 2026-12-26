@@ -203,8 +203,59 @@ static void test_range(void) {
     assert(exception == ZAP_EXC_VALUE_ERROR);
 }
 
+/* `zap_range_contains` (#2641) agrees with a scan of the range for every
+ * probe near the ends, for ascending, descending, empty and wide ranges. */
+static int range_scan_contains(ZapRange *r, int64_t x) {
+    for (uint64_t i = 0; i < r->len; i++) {
+        if (zap_range_get(r, (int64_t)i) == x) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_range_contains(void) {
+    const int64_t bounds[][3] = {
+        {0, 10, 1},  {0, 10, 3},   {10, 0, -1}, {10, 0, -3}, {-5, 5, 2},
+        {5, -5, -2}, {0, 0, 1},    {3, 1, 1},   {1, 3, -1},  {-7, -1, 3},
+        {0, 1, 5},   {7, 8, -100},
+    };
+    for (size_t b = 0; b < sizeof(bounds) / sizeof(bounds[0]); b++) {
+        ZapRange *r = zap_range_new(bounds[b][0], bounds[b][1], bounds[b][2]);
+        for (int64_t x = -15; x <= 15; x++) {
+            assert(zap_range_contains(r, x, 0) == range_scan_contains(r, x));
+            assert(zap_range_contains(r, x, x >= 0) == range_scan_contains(r, x));
+        }
+        free(r);
+    }
+
+    /* Extremes: no overflow in the distance or the step. */
+    ZapRange *full = zap_range_new(INT64_MIN, INT64_MAX, INT64_MAX);
+    assert(zap_range_contains(full, INT64_MIN, 0) == 1);
+    assert(zap_range_contains(full, -1, 0) == 1);
+    assert(zap_range_contains(full, INT64_MAX - 1, 0) == 1);
+    assert(zap_range_contains(full, INT64_MAX, 0) == 0);
+    assert(zap_range_contains(full, 0, 0) == 0);
+    free(full);
+    ZapRange *down = zap_range_new(INT64_MAX, INT64_MIN, INT64_MIN);
+    assert(zap_range_contains(down, INT64_MAX, 0) == 1);
+    assert(zap_range_contains(down, -1, 0) == 1);
+    assert(zap_range_contains(down, INT64_MIN, 0) == 0);
+    free(down);
+    ZapRange *huge = zap_range_new(INT64_MIN, INT64_MAX, 1);
+    assert(zap_range_contains(huge, INT64_MIN, 0) == 1);
+    assert(zap_range_contains(huge, 0, 0) == 1);
+    assert(zap_range_contains(huge, INT64_MAX - 1, 0) == 1);
+    assert(zap_range_contains(huge, INT64_MAX, 0) == 0);
+    /* A uint64 probe above INT64_MAX arrives as a negative bit pattern. */
+    assert(zap_range_contains(huge, -1, 1) == 0);
+    assert(zap_range_contains(huge, -1, 0) == 1);
+    free(huge);
+}
+
 int main(void) {
     test_bounds();
+    test_range_contains();
     test_typed_probes();
     test_pointer_insertion();
     test_range();

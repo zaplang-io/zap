@@ -3802,7 +3802,7 @@ impl<'a> FnLower<'a> {
         self.iterate_i64_indexed(data, Ty::Bytes, body)
     }
 
-    fn iterate_i64_indexed(
+    pub(super) fn iterate_i64_indexed(
         &mut self,
         data: Value,
         ty: Ty,

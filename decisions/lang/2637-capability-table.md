@@ -1,0 +1,113 @@
+---
+title: One capability table for protocol operations, read by sema and lowering
+status: Accepted
+issue: 2641
+pr:
+date: 2026-12-26
+domain: lang
+supersedes:
+superseded-by:
+---
+
+# One capability table for protocol operations, read by sema and lowering
+
+**Status:** Accepted (Discussion #2637, epic #2645). CAP-1 (#2641) lands the
+module and the `len` / `in` rows; index (#2642), slice (#2643) and iteration /
+element support (#2644) follow.
+
+## Decision
+
+1. **Scope: type-shape rules only.** The table decides which operand *shapes*
+   a protocol operation (`len`, `in`, index, slice, iteration, element support)
+   accepts, how lowering emits each accepted shape, and the diagnostic for each
+   rejected one. Assignability, overload selection, narrowing, inference and
+   checks at generic specialization stay in code.
+2. **Home: `zapc_sema_types::cap`.** It is the lowest crate sema, mono and ir
+   all depend on, and the one that can see the source `Ty`. It gains a
+   dependency on the leaf `zapc_diag` (for `ErrorCode`). Name-keyed builtin and
+   prelude-constructor signatures stay next to `crates/syntax/src/seam_sigs.rs`.
+3. **Repeat, don't record.** Each row is a pure function
+   `(Shape, per-stage dunder answers) -> Cap { Lower(strategy) | Reject { code,
+   template } | Defer }`. Sema calls it on the source type (`cap::sema_shape`);
+   lowering calls it again on its concrete ZIR type (`FnLower::cap_shape`). No
+   strategy is stored in the `TypeMap`: a generic body has no sema-time answer,
+   and span keying collides between prelude and user code (#2234) and with
+   spans lowering reuses for code it synthesizes.
+4. **Agreement assertion.** In debug builds lowering compares its shape with the
+   shape of sema's recorded type for the same operand (`TypeMap::type_at`)
+   whenever sema's cell was decided (not `Defer`), through the #2621
+   `backstop()`. Operands the compiler synthesized (rooted at a `$` name:
+   `key=len`'s `$heap_key_item`, `@cache`'s `$k` / `fib$cache`) are skipped:
+   they carry a borrowed span.
+5. **Tracking:** its own epic, #2645, a sub-issue of #2620.
+
+### The shape vocabulary
+
+`Shape` is a flat enum both type models reach: `Str, Bytes, ByteArray, StrView,
+BytesView, List, VarTuple, Tuple, Dict, Set, OSet, Heap, Deque, Array, Range,
+Optional, Struct, Exception, Iface, Scalar, Fn, Chan, Handle, Dynamic, Other`.
+Payload types are not part of the key. A data (tier-3) enum is a `Struct` (it
+lowers to one and its dunders apply); a tier-1 enum is a `Scalar` (an unboxed
+integer, #2190). A nominal name sema cannot resolve to a struct, enum,
+exception or interface (a generic type variable) is `Dynamic`.
+
+### The `len` and `in` rows (CAP-1)
+
+| Shape | `len` | `in` (container on the right) |
+|---|---|---|
+| `Str` | `zap_str_len_cp` (codepoints) | substring search |
+| `Bytes` | `zap_str_len` (bytes) | int byte value or `bytes` subsequence |
+| `ByteArray` | `zap_bytearray_len` | int byte value (new) |
+| `StrView` / `BytesView` | codepoint count / length field | substring over the borrowed bytes (new) |
+| `List` | `zap_list_len` | `==` scan |
+| `VarTuple` | `zap_list_len` | `==` scan of the frozen buffer (new) |
+| `Tuple` | static arity | per-field `==` |
+| `Dict` / `Set` / `OSet` / `Heap` | runtime length | key / member probe |
+| `Deque` | runtime length | snapshot, then `==` scan |
+| `Array` | `zap_array_len` | **Reject** ZAP4072 (not supported yet, #2627) |
+| `Range` | `zap_range_len` (`throws`) | O(1) `zap_range_contains` for an integer probe, `==` scan otherwise (new) |
+| `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 |
+| `Struct` | `__len__`, else **Reject** ZAP4071 | `__contains__`, else iterate and `==`, else **Reject** ZAP4072 |
+| `Exception` | length of the message | substring of the message |
+| `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4024 | **Reject** ZAP4072 |
+| `Iface` / `Dynamic` | `Defer` | `Defer` |
+
+`len()` takes exactly one argument (`cap::LEN_ARITY`, ZAP4025). A rejection is
+reported at the operand (for `in`, the right operand) with the source type name
+(`Ty::display()`), never a mangled ZIR name. A literal `None` operand is the
+`None` scalar. The `in` strategies keep their element-probe rules (a set probe
+must convert to the element type, a `str` / `strview` needs a text probe, `bytes`
+an int or `bytes`, `bytearray` an int, `range` a number), reported at the whole
+expression with ZAP4021.
+
+A tier-1 enum that declares `__len__` / `__contains__` / `__iter__` is left to
+lowering (`Defer` in sema), which reports a located error: whether such a dunder
+takes effect is #2639's decision, not the table's.
+
+## Rationale
+
+Sema and lowering each kept a copy of these facts, and the #2616 audit found
+every drift between the copies: sema too loose (invalid code passes sema and
+fails late with an unlocated `ZAP6001`), or lowering missing a shape sema
+accepts. The #2621 gate detects drift; one table stops new drift being written.
+
+- **Recording** the strategy in the `TypeMap` was rejected: generic bodies (361
+  `len` sites in the spike's corpus run) have no sema-time answer, and span
+  keying is unsafe (#2234, synthesized code). Repeating costs a `match` on a
+  `Copy` enum, and the cross-check found a silent miscompile (#2638) on its
+  first corpus run.
+- **A `syntax`-level table** (next to `seam_sigs`) cannot see `Ty`; **a new
+  crate** would sit exactly where `sema_types` already is.
+- **A fully declarative table** would have to encode assignability for overload
+  selection. Cells stay flat; `Dunder` and `Defer` are the only exits into code.
+
+## Consequences
+
+- A protocol operation's shape rules are written once. A new shape is a new
+  `Shape` variant, and the generated grid (`crates/sema_types/src/cap/tests.rs`)
+  fails until every row decides it.
+- Every PR in epic #2645 keeps `zap ir` byte-identical for the programs it does
+  not intend to change, does not grow the set of corpus files sema rejects, and
+  deletes its lines from `tests/sema_lower_allowlist.txt`.
+- Comparisons (step 2) and builtin / prelude-constructor signatures (step 3) get
+  their own epics.

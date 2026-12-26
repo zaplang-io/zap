@@ -1091,6 +1091,12 @@ impl<'a> FnLower<'a> {
             return self.binop(op, l, lt, r, rt);
         }
 
+        // Membership `x in c` (#2641): the `in` row of the capability table
+        // picks the strategy from the container's shape.
+        if matches!(op, In) {
+            return self.lower_contains(l, lt, r, rt);
+        }
+
         if zapc_sema_types::decimal_promotes_integer(op) {
             if let Some((l, r, sid)) = self.promote_decimal_pair(l, lt, r, rt) {
                 return self.struct_binop(op, sid, l, r, Ty::Struct(sid));
@@ -1814,17 +1820,11 @@ impl<'a> FnLower<'a> {
             }
         }
 
-        if let Ty::Deque(elem) = rt {
-            if matches!(op, In) {
-                let snapshot = self.deque_snapshot(r, elem);
-                return self.binop(op, l, lt, snapshot, Ty::List(elem));
-            }
-        }
         // Operator overloading on user structs (D-0047): `a op b` desugars to the
         // matching dunder method, resolved like any struct method call. `in`
         // dispatches on the right operand (`x in a` -> `a.__contains__(x)`); every
         // other operator dispatches on the left.
-        if let (Ty::Struct(sid), false) = (lt, matches!(op, In)) {
+        if let Ty::Struct(sid) = lt {
             return self.struct_binop(op, sid, l, r, rt);
         }
         // Reflected fallback when the LEFT is a built-in (non-struct) and the
@@ -1877,425 +1877,6 @@ impl<'a> FnLower<'a> {
                 _ => {}
             }
         }
-        // Tuple membership: `x in (a, b, c)` (#2172) is the disjunction of the
-        // per-field equalities `x == a | x == b | x == c` — CPython's tuple `in`,
-        // which compares the probe to each element in order. Each comparison
-        // routes through `binop(Eq, ..)`, so elements use the same equality
-        // semantics as `==` (numeric joins, `str`/`bytes` by contents, a struct's
-        // `__eq__`), and an element whose type cannot be compared with the probe
-        // surfaces `binop`'s normal type error — exactly as a direct `x == elem`
-        // would. The empty tuple yields a constant `false`. Recognized before the
-        // generic struct `__contains__` path, which a tuple does not define and
-        // whose `ctx.names[sid]` lookup would panic on a tuple sid.
-        if matches!(op, In) {
-            if let Ty::Struct(sid) = rt {
-                if let Some(fields) = self.plain_tuple_fields(sid) {
-                    let mut acc = self.new_value(Ty::I1);
-                    self.emit(Inst::BConst {
-                        dest: acc,
-                        val: false,
-                    });
-                    for (idx, &fty) in fields.iter().enumerate() {
-                        let fv = self.new_value(fty);
-                        self.emit(Inst::FieldGet {
-                            dest: fv,
-                            base: r,
-                            sid,
-                            idx: idx as u32,
-                        });
-                        let (eq, _) = self.binop(AstBin::Eq, l, lt, fv, fty)?;
-                        let next = self.new_value(Ty::I1);
-                        self.emit(Inst::Bin {
-                            dest: next,
-                            op: BinOp::Or,
-                            lhs: acc,
-                            rhs: eq,
-                        });
-                        acc = next;
-                    }
-                    return Ok((acc, Ty::I1));
-                }
-            }
-        }
-        if matches!(op, In) {
-            if let Ty::Struct(sid) = rt {
-                if lt == Ty::Ptr
-                    && self.ctx.ids.get("JsonValue") == Some(&sid)
-                    && self.sigs.contains_key("__json_contains_text")
-                {
-                    let out = self.new_value(Ty::I1);
-                    self.throwing_call(Some(out), "__json_contains_text", vec![r, l]);
-                    return Ok((out, Ty::I1));
-                }
-                let contains = format!("{}__{}", self.ctx.names[sid as usize], "__contains__");
-                if self.sigs.contains_key(&contains) {
-                    let (ret, rty) =
-                        self.call_dunder(sid, "__contains__", vec![(r, rt), (l, lt)])?;
-                    return Ok((ret, rty));
-                }
-                // No `__contains__`: membership falls back to iterating the
-                // container and comparing each element for equality (D-0048).
-                let result = self.alloca(Ty::I1);
-                let f = self.new_value(Ty::I1);
-                self.emit(Inst::BConst {
-                    dest: f,
-                    val: false,
-                });
-                self.store(result, f);
-                self.drive_iteration(r, sid, |s, ev, ety| {
-                    let (eq, _) = s.binop(AstBin::Eq, ev, ety, l, lt)?;
-                    let then_bb = s.new_block();
-                    let cont_bb = s.new_block();
-                    s.set_term(Term::BrIf {
-                        cond: eq,
-                        then_bb,
-                        else_bb: cont_bb,
-                    });
-                    s.position(then_bb);
-                    let t = s.new_value(Ty::I1);
-                    s.emit(Inst::BConst { dest: t, val: true });
-                    s.store(result, t);
-                    let brk = s.loops.last().expect("in-iteration loop").brk;
-                    s.set_term(Term::Br(brk));
-                    s.position(cont_bb);
-                    Ok(())
-                })?;
-                let d = self.load(result, Ty::I1);
-                return Ok((d, Ty::I1));
-            }
-        }
-
-        // Substring membership: `sub in s` -> `zap_str_contains` (ticket #284).
-        // Both operands lower to `Ptr` (str); sema has checked the types.
-        if matches!(op, In) && lt == Ty::Ptr && rt == Ty::Ptr {
-            let raw = self.new_value(Ty::I64);
-            self.emit(Inst::Call {
-                dest: Some(raw),
-                func: "zap_str_contains".to_string(),
-                args: vec![r, l],
-            });
-            let zero = self.iconst(Ty::I64, 0);
-            let d = self.new_value(Ty::I1);
-            self.emit(Inst::ICmp {
-                dest: d,
-                pred: CmpPred::Ne,
-                lhs: raw,
-                rhs: zero,
-            });
-            return Ok((d, Ty::I1));
-        }
-
-        // Key membership: `k in <dict>` -> `zap_dict_contains_*`, normalized to a
-        // bool (ticket #299). The key kind selects the entry point; a struct key
-        // passes its `__hash__`/`__eq__` as the trailing function pointers.
-        if matches!(op, In) {
-            if let Ty::Dict(kk, _vk) = rt {
-                // Borrowed-bytes probe (#1082): `v in d` with a `strview`/`bytesview`
-                // key and a str/bytes-keyed dict looks up the borrowed bytes
-                // directly — no owned key alloc, no root.
-                if matches!(kk, Elem::Ptr | Elem::Bytes) {
-                    if let Ty::Struct(sid) = lt {
-                        if self.is_any_view_sid(sid) {
-                            let (base, off, len) = self.view_fields(l, sid);
-                            let word = self.new_value(Ty::I64);
-                            self.emit(Inst::Call {
-                                dest: Some(word),
-                                func: "zap_dict_contains_strview".to_string(),
-                                args: vec![r, base, off, len],
-                            });
-                            let zero = self.iconst(Ty::I64, 0);
-                            let d = self.new_value(Ty::I1);
-                            self.emit(Inst::ICmp {
-                                dest: d,
-                                pred: CmpPred::Ne,
-                                lhs: word,
-                                rhs: zero,
-                            });
-                            return Ok((d, Ty::I1));
-                        }
-                    }
-                }
-                let (l, lt) = self.rekey_text_probe(l, lt, kk)?;
-                let l = self.coerce_probe_key(l, lt, kk);
-                let kfns = self.key_fn_args(kk)?;
-                let word = self.new_value(Ty::I64);
-                let mut cargs = vec![r, l];
-                cargs.extend_from_slice(&kfns);
-                // A float key canonicalizes + NaN-rejects in the runtime (#803), so
-                // `k in d` may raise a catchable ValueError on a NaN key.
-                self.key_rt_call(
-                    Some(word),
-                    format!("zap_dict_contains_{}", kk.key_suffix()),
-                    cargs,
-                    kk,
-                );
-                let zero = self.iconst(Ty::I64, 0);
-                let d = self.new_value(Ty::I1);
-                self.emit(Inst::ICmp {
-                    dest: d,
-                    pred: CmpPred::Ne,
-                    lhs: word,
-                    rhs: zero,
-                });
-                return Ok((d, Ty::I1));
-            }
-        }
-
-        // List membership: `x in <list>` — a list has no hash index, so this is a
-        // linear scan comparing each element to `x` for equality (ticket #399). The
-        // comparison routes through `binop(Eq, ..)`, so elements use the same
-        // equality semantics as `==` (numeric joins, `str` by contents, a struct's
-        // `__eq__`). Lowered in-IR like a `for` loop, breaking on the first match.
-        if matches!(op, In) {
-            if let Ty::List(elem) = rt {
-                let result = self.alloca(Ty::I1);
-                let f = self.new_value(Ty::I1);
-                self.emit(Inst::BConst {
-                    dest: f,
-                    val: false,
-                });
-                self.store(result, f);
-                let idx = self.alloca(Ty::I64);
-                let zero = self.iconst(Ty::I64, 0);
-                self.store(idx, zero);
-
-                let cond_bb = self.new_block();
-                let body_bb = self.new_block();
-                let incr_bb = self.new_block();
-                let end_bb = self.new_block();
-
-                self.set_term(Term::Br(cond_bb));
-                self.position(cond_bb);
-                let cur = self.load(idx, Ty::I64);
-                let len = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(len),
-                    func: "zap_list_len".to_string(),
-                    args: vec![r],
-                });
-                let c = self.new_value(Ty::I1);
-                self.emit(Inst::ICmp {
-                    dest: c,
-                    pred: CmpPred::Lt,
-                    lhs: cur,
-                    rhs: len,
-                });
-                self.set_term(Term::BrIf {
-                    cond: c,
-                    then_bb: body_bb,
-                    else_bb: end_bb,
-                });
-
-                self.position(body_bb);
-                let i = self.load(idx, Ty::I64);
-                // Read the element back at its full type: a nested collection or
-                // tuple element read as a bare `ptr` (a `str`) made `[1] in [[1]]`
-                // a constant `False` (#2559).
-                let ety = self.elem_ty(elem);
-                let e = self.new_value(ety);
-                self.emit(Inst::Call {
-                    dest: Some(e),
-                    func: format!("zap_list_get_{}", elem.val_suffix()),
-                    args: vec![r, i],
-                });
-                let (eq, _) = self.binop(AstBin::Eq, e, ety, l, lt)?;
-                let found_bb = self.new_block();
-                self.set_term(Term::BrIf {
-                    cond: eq,
-                    then_bb: found_bb,
-                    else_bb: incr_bb,
-                });
-
-                self.position(found_bb);
-                let t = self.new_value(Ty::I1);
-                self.emit(Inst::BConst { dest: t, val: true });
-                self.store(result, t);
-                self.set_term(Term::Br(end_bb));
-
-                self.position(incr_bb);
-                let cur2 = self.load(idx, Ty::I64);
-                let one = self.iconst(Ty::I64, 1);
-                let next = self.new_value(Ty::I64);
-                self.emit(Inst::Bin {
-                    dest: next,
-                    op: BinOp::Add,
-                    lhs: cur2,
-                    rhs: one,
-                });
-                self.store(idx, next);
-                self.set_term(Term::Br(cond_bb));
-
-                self.position(end_bb);
-                let d = self.load(result, Ty::I1);
-                return Ok((d, Ty::I1));
-            }
-        }
-
-        // Membership: `x in <oset>` (#983) -> `zap_oset_contains_*`, bool.
-        if matches!(op, In) {
-            if let Ty::OSet(elem) = rt {
-                let d = self.oset_contains(r, l, lt, elem)?;
-                return Ok((d, Ty::I1));
-            }
-        }
-
-        // Membership: `x in <bytes>` (#1355). An `int` left operand tests
-        // byte-value membership — the byte values `for b in data` yields,
-        // 0..=255 — via a linear scan reading each byte with `zap_bytes_index`
-        // (so `85 in b"UTC"` is true, `0 in b"UTC"` false). A `bytes` left
-        // operand tests subsequence membership via `zap_str_contains`, a
-        // byte-level search (bytes share `str`'s buffer). `not in` reuses this
-        // and negates.
-        if matches!(op, In) && rt == Ty::Bytes {
-            if lt == Ty::Bytes {
-                let raw = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(raw),
-                    func: "zap_str_contains".to_string(),
-                    args: vec![r, l],
-                });
-                let zero = self.iconst(Ty::I64, 0);
-                let d = self.new_value(Ty::I1);
-                self.emit(Inst::ICmp {
-                    dest: d,
-                    pred: CmpPred::Ne,
-                    lhs: raw,
-                    rhs: zero,
-                });
-                return Ok((d, Ty::I1));
-            }
-            if !matches!(
-                lt,
-                Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
-            ) {
-                return Err(err(
-                    "'in' on bytes expects an int (a byte value) or bytes (a subsequence) \
-                     on the left",
-                ));
-            }
-            let needle = self.coerce(l, lt, Ty::I64);
-            let result = self.alloca(Ty::I1);
-            let f = self.new_value(Ty::I1);
-            self.emit(Inst::BConst {
-                dest: f,
-                val: false,
-            });
-            self.store(result, f);
-            let idx = self.alloca(Ty::I64);
-            let zero = self.iconst(Ty::I64, 0);
-            self.store(idx, zero);
-
-            let cond_bb = self.new_block();
-            let body_bb = self.new_block();
-            let incr_bb = self.new_block();
-            let end_bb = self.new_block();
-
-            self.set_term(Term::Br(cond_bb));
-            self.position(cond_bb);
-            let cur = self.load(idx, Ty::I64);
-            let len = self.new_value(Ty::I64);
-            self.emit(Inst::Call {
-                dest: Some(len),
-                func: "zap_str_len".to_string(),
-                args: vec![r],
-            });
-            let c = self.new_value(Ty::I1);
-            self.emit(Inst::ICmp {
-                dest: c,
-                pred: CmpPred::Lt,
-                lhs: cur,
-                rhs: len,
-            });
-            self.set_term(Term::BrIf {
-                cond: c,
-                then_bb: body_bb,
-                else_bb: end_bb,
-            });
-
-            self.position(body_bb);
-            let i = self.load(idx, Ty::I64);
-            let byte = self.new_value(Ty::I64);
-            self.emit(Inst::Call {
-                dest: Some(byte),
-                func: "zap_bytes_index".to_string(),
-                args: vec![r, i],
-            });
-            let eq = self.new_value(Ty::I1);
-            self.emit(Inst::ICmp {
-                dest: eq,
-                pred: CmpPred::Eq,
-                lhs: byte,
-                rhs: needle,
-            });
-            let found_bb = self.new_block();
-            self.set_term(Term::BrIf {
-                cond: eq,
-                then_bb: found_bb,
-                else_bb: incr_bb,
-            });
-
-            self.position(found_bb);
-            let t = self.new_value(Ty::I1);
-            self.emit(Inst::BConst { dest: t, val: true });
-            self.store(result, t);
-            self.set_term(Term::Br(end_bb));
-
-            self.position(incr_bb);
-            let cur2 = self.load(idx, Ty::I64);
-            let one = self.iconst(Ty::I64, 1);
-            let next = self.new_value(Ty::I64);
-            self.emit(Inst::Bin {
-                dest: next,
-                op: BinOp::Add,
-                lhs: cur2,
-                rhs: one,
-            });
-            self.store(idx, next);
-            self.set_term(Term::Br(cond_bb));
-
-            self.position(end_bb);
-            let d = self.load(result, Ty::I1);
-            return Ok((d, Ty::I1));
-        }
-
-        if let (In, Ty::Heap(elem)) = (op, rt) {
-            return Ok((self.heap_probe(r, elem, l, lt, false)?, Ty::I1));
-        }
-
-        // Membership: `x in <set>` -> `zap_set_contains_*`, normalized to a bool.
-        if matches!(op, In) {
-            let Ty::Set(elem) = rt else {
-                return Err(err("'in' is only supported with a set on the right"));
-            };
-            let (l, lt) = self.lift_optional_member(l, lt, elem);
-            let (l, lt) = self.rekey_text_probe(l, lt, elem)?;
-            if !self.key_member_ok(lt, elem, elem_kind(lt, &self.ctx.nested)?) {
-                return Err(err("'in' element has the wrong type for this set"));
-            }
-            let l = self.coerce_probe_key(l, lt, elem);
-            let kfns = self.key_fn_args(elem)?;
-            let word = self.new_value(Ty::I64);
-            let mut cargs = vec![r, l];
-            cargs.extend_from_slice(&kfns);
-            // A float member canonicalizes + NaN-rejects in the runtime (#803), so
-            // `x in s` may raise a catchable ValueError on a NaN member.
-            self.key_rt_call(
-                Some(word),
-                format!("zap_set_contains_{}", elem.key_suffix()),
-                cargs,
-                elem,
-            );
-            let zero = self.iconst(Ty::I64, 0);
-            let d = self.new_value(Ty::I1);
-            self.emit(Inst::ICmp {
-                dest: d,
-                pred: CmpPred::Ne,
-                lhs: word,
-                rhs: zero,
-            });
-            return Ok((d, Ty::I1));
-        }
-
         // `bytes` operands (I#337): `+` (concatenation -> bytes), `==`/`!=`
         // (content equality), and ordering `< <= > >=` (byte-wise), reusing the
         // `ZapStr` byte-wise runtime. Both operands share the physical repr, so
@@ -2766,7 +2347,7 @@ impl<'a> FnLower<'a> {
             MatMul => Err(err(
                 "operator '@' (matrix multiply) is only defined for arrays",
             )),
-            In => Err(err("'in' is not supported by codegen yet")),
+            In => unreachable!("'in' is dispatched by lower_contains"),
             NotIn => unreachable!("'not in' is rewritten to a negated 'in' in binop()"),
             // `Send` is intercepted at the top of `binop` (before the generic
             // reference-type guard), so it never reaches here.
@@ -2775,5 +2356,605 @@ impl<'a> FnLower<'a> {
             Is | IsNot => unreachable!("'is'/'is not' handled above"),
             Eq | Ne | Lt | Le | Gt | Ge => unreachable!(),
         }
+    }
+}
+
+/// Membership `x in c` (#2641): the strategy comes from the `in` row of the
+/// capability table (`zapc_sema_types::cap::contains_cap`) on the container's
+/// shape; each arm is the emit code of one strategy.
+impl<'a> FnLower<'a> {
+    pub(super) fn lower_contains(
+        &mut self,
+        l: Value,
+        lt: Ty,
+        r: Value,
+        rt: Ty,
+    ) -> Result<(Value, Ty), LowerError> {
+        use zapc_sema_types::cap::{Cap, ContainsStrategy as C};
+        // An array probe is element-wise array territory (#2627): unchanged.
+        if matches!(lt, Ty::Array(..)) {
+            return self.array_binop(AstBin::In, l, lt, r, rt);
+        }
+        let strategy = match self.contains_cell(lt, rt) {
+            Cap::Lower(s) => s,
+            // Sema rejects these containers, and the source-level `in`
+            // lowerer reports them located (`cap_check_contains`, where the
+            // backstop decision is made); a synthesized `in` lands here.
+            Cap::Reject(rej) => return Err(err(rej.render(&self.cap_display(rt, None)))),
+            Cap::Defer => {
+                return Err(err(format!(
+                    "'in' on {} is not supported",
+                    self.cap_display(rt, None)
+                )))
+            }
+        };
+        match strategy {
+            C::ExcMessage => {
+                let m = self.exc_message(r);
+                self.lower_contains(l, lt, m, Ty::Ptr)
+            }
+            // `x in <deque>`: snapshot it into a list and scan that.
+            C::DequeSnapshot => {
+                let Ty::Deque(elem) = rt else {
+                    unreachable!("deque strategy on a deque")
+                };
+                let snapshot = self.deque_snapshot(r, elem);
+                self.binop(AstBin::In, l, lt, snapshot, Ty::List(elem))
+            }
+            // Tuple membership: `x in (a, b, c)` (#2172) is the disjunction of
+            // the per-field equalities `x == a | x == b | x == c` — CPython's
+            // tuple `in`, which compares the probe to each element in order.
+            // Each comparison routes through `binop(Eq, ..)`, so elements use
+            // the same equality semantics as `==` (numeric joins, `str`/`bytes`
+            // by contents, a struct's `__eq__`), and an element whose type
+            // cannot be compared with the probe surfaces `binop`'s normal type
+            // error — exactly as a direct `x == elem` would. The empty tuple
+            // yields a constant `false`.
+            C::TupleFields => {
+                let Ty::Struct(sid) = rt else {
+                    unreachable!("a tuple is a struct layout")
+                };
+                let fields = self.plain_tuple_fields(sid).unwrap_or_default();
+                let mut acc = self.new_value(Ty::I1);
+                self.emit(Inst::BConst {
+                    dest: acc,
+                    val: false,
+                });
+                for (idx, &fty) in fields.iter().enumerate() {
+                    let fv = self.new_value(fty);
+                    self.emit(Inst::FieldGet {
+                        dest: fv,
+                        base: r,
+                        sid,
+                        idx: idx as u32,
+                    });
+                    let (eq, _) = self.binop(AstBin::Eq, l, lt, fv, fty)?;
+                    let next = self.new_value(Ty::I1);
+                    self.emit(Inst::Bin {
+                        dest: next,
+                        op: BinOp::Or,
+                        lhs: acc,
+                        rhs: eq,
+                    });
+                    acc = next;
+                }
+                Ok((acc, Ty::I1))
+            }
+            // `x in c` -> `c.__contains__(x)` (D-0047). A `JsonValue` probed
+            // with a `str` goes through the prelude adapter that wraps the key.
+            C::Dunder => {
+                let Ty::Struct(sid) = rt else {
+                    unreachable!("a __contains__ owner is a struct layout")
+                };
+                if self.json_text_probe(lt, sid) {
+                    let out = self.new_value(Ty::I1);
+                    self.throwing_call(Some(out), "__json_contains_text", vec![r, l]);
+                    return Ok((out, Ty::I1));
+                }
+                self.call_dunder(sid, "__contains__", vec![(r, rt), (l, lt)])
+            }
+            // No `__contains__`: membership falls back to iterating the
+            // container and comparing each element for equality (D-0048).
+            C::IterateCompare => {
+                let Ty::Struct(sid) = rt else {
+                    unreachable!("an iterable container is a struct layout")
+                };
+                let result = self.contains_result_slot();
+                self.drive_iteration(r, sid, |s, ev, ety| {
+                    let (eq, _) = s.binop(AstBin::Eq, ev, ety, l, lt)?;
+                    s.contains_found_if(eq, result);
+                    Ok(())
+                })?;
+                let d = self.load(result, Ty::I1);
+                Ok((d, Ty::I1))
+            }
+            // Substring membership: `sub in s` -> `zap_str_contains` (ticket
+            // #284). A borrowed view probe searches the view's bytes.
+            C::Substring => match lt {
+                Ty::Ptr => {
+                    let raw = self.new_value(Ty::I64);
+                    self.emit(Inst::Call {
+                        dest: Some(raw),
+                        func: "zap_str_contains".to_string(),
+                        args: vec![r, l],
+                    });
+                    Ok((self.nonzero(raw), Ty::I1))
+                }
+                Ty::Struct(sid) if self.is_strview_sid(sid) => self.view_contains(r, rt, l, lt),
+                // Sema checks the probe when it knows the container's type
+                // (a builtin exception binding is untyped there).
+                _ => Err(err(
+                    "'in <str>' requires a str, char or strview on the left",
+                )),
+            },
+            // `sub in view` over a borrowed `strview` / `bytesview` (#2641):
+            // `zap_strview_contains` searches the borrowed bytes, with no
+            // owned allocation. A `char` probe is its one-codepoint `str`.
+            C::ViewSubstring => {
+                let (l, lt) = if lt == Ty::Char {
+                    (self.char_as_str(l), Ty::Ptr)
+                } else {
+                    (l, lt)
+                };
+                self.view_contains(r, rt, l, lt)
+            }
+            // Key membership: `k in <dict>` -> `zap_dict_contains_*`,
+            // normalized to a bool (ticket #299). The key kind selects the
+            // entry point; a struct key passes its `__hash__`/`__eq__` as the
+            // trailing function pointers.
+            C::DictKey => {
+                let Ty::Dict(kk, _vk) = rt else {
+                    unreachable!("dict strategy on a dict")
+                };
+                // Borrowed-bytes probe (#1082): `v in d` with a
+                // `strview`/`bytesview` key and a str/bytes-keyed dict looks
+                // up the borrowed bytes directly — no owned key alloc, no root.
+                if matches!(kk, Elem::Ptr | Elem::Bytes) {
+                    if let Ty::Struct(sid) = lt {
+                        if self.is_any_view_sid(sid) {
+                            let (base, off, len) = self.view_fields(l, sid);
+                            let word = self.new_value(Ty::I64);
+                            self.emit(Inst::Call {
+                                dest: Some(word),
+                                func: "zap_dict_contains_strview".to_string(),
+                                args: vec![r, base, off, len],
+                            });
+                            return Ok((self.nonzero(word), Ty::I1));
+                        }
+                    }
+                }
+                let (l, lt) = self.rekey_text_probe(l, lt, kk)?;
+                let l = self.coerce_probe_key(l, lt, kk);
+                let kfns = self.key_fn_args(kk)?;
+                let word = self.new_value(Ty::I64);
+                let mut cargs = vec![r, l];
+                cargs.extend_from_slice(&kfns);
+                // A float key canonicalizes + NaN-rejects in the runtime
+                // (#803), so `k in d` may raise a catchable ValueError on a NaN
+                // key.
+                self.key_rt_call(
+                    Some(word),
+                    format!("zap_dict_contains_{}", kk.key_suffix()),
+                    cargs,
+                    kk,
+                );
+                Ok((self.nonzero(word), Ty::I1))
+            }
+            // List membership: `x in <list>` (ticket #399).
+            C::ListScan => {
+                let Ty::List(elem) = rt else {
+                    unreachable!("list strategy on a list")
+                };
+                self.contains_list_scan(l, lt, r, elem)
+            }
+            // `x in <tuple[T, ...]>` (#2629): a variadic tuple is a frozen
+            // list buffer (#1461), so it is scanned exactly like a list.
+            C::VarTupleScan => {
+                let Ty::VarTuple(elem) = rt else {
+                    unreachable!("variadic-tuple strategy on a variadic tuple")
+                };
+                self.contains_list_scan(l, lt, r, elem)
+            }
+            // Membership: `x in <oset>` (#983) -> `zap_oset_contains_*`, bool.
+            C::OSetMember => {
+                let Ty::OSet(elem) = rt else {
+                    unreachable!("oset strategy on an oset")
+                };
+                let d = self.oset_contains(r, l, lt, elem)?;
+                Ok((d, Ty::I1))
+            }
+            // Membership: `x in <bytes>` (#1355). An `int` left operand tests
+            // byte-value membership — the byte values `for b in data` yields,
+            // 0..=255 — via a linear scan reading each byte with
+            // `zap_bytes_index` (so `85 in b"UTC"` is true, `0 in b"UTC"`
+            // false). A `bytes` left operand tests subsequence membership via
+            // `zap_str_contains`, a byte-level search (bytes share `str`'s
+            // buffer). `not in` reuses this and negates.
+            C::BytesProbe => self.contains_bytes(l, lt, r),
+            // `x in <bytearray>` (#2641): byte-value membership, a scan of the
+            // bytes `for b in data` yields.
+            C::ByteArrayScan => {
+                let needle = self.byte_probe(l, lt, "bytearray")?;
+                let result = self.contains_result_slot();
+                self.iterate_bytearray(r, |s, byte, _| {
+                    let eq = s.new_value(Ty::I1);
+                    s.emit(Inst::ICmp {
+                        dest: eq,
+                        pred: CmpPred::Eq,
+                        lhs: byte,
+                        rhs: needle,
+                    });
+                    s.contains_found_if(eq, result);
+                    Ok(())
+                })?;
+                let d = self.load(result, Ty::I1);
+                Ok((d, Ty::I1))
+            }
+            // `x in range(...)` (#2641): an integer probe is O(1) arithmetic in
+            // `zap_range_contains`, like CPython; any other number compares
+            // with each element by `==` (CPython iterates for a non-int too).
+            C::RangeProbe => {
+                if matches!(
+                    lt,
+                    Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
+                ) {
+                    let x = self.coerce(l, lt, Ty::I64);
+                    let unsigned = self.iconst(Ty::I64, i64::from(lt == Ty::U64));
+                    let raw = self.new_value(Ty::I64);
+                    self.emit(Inst::Call {
+                        dest: Some(raw),
+                        func: "zap_range_contains".to_string(),
+                        args: vec![r, x, unsigned],
+                    });
+                    return Ok((self.nonzero(raw), Ty::I1));
+                }
+                let result = self.contains_result_slot();
+                self.iterate_i64_indexed(r, Ty::Range, |s, ev, ety| {
+                    let (eq, _) = s.binop(AstBin::Eq, ev, ety, l, lt)?;
+                    s.contains_found_if(eq, result);
+                    Ok(())
+                })?;
+                let d = self.load(result, Ty::I1);
+                Ok((d, Ty::I1))
+            }
+            C::HeapProbe => {
+                let Ty::Heap(elem) = rt else {
+                    unreachable!("heap strategy on a heap")
+                };
+                Ok((self.heap_probe(r, elem, l, lt, false)?, Ty::I1))
+            }
+            // Membership: `x in <set>` -> `zap_set_contains_*`, normalized to
+            // a bool.
+            C::SetMember => {
+                let Ty::Set(elem) = rt else {
+                    unreachable!("set strategy on a set")
+                };
+                let (l, lt) = self.lift_optional_member(l, lt, elem);
+                let (l, lt) = self.rekey_text_probe(l, lt, elem)?;
+                if !self.key_member_ok(lt, elem, elem_kind(lt, &self.ctx.nested)?) {
+                    return Err(err("'in' element has the wrong type for this set"));
+                }
+                let l = self.coerce_probe_key(l, lt, elem);
+                let kfns = self.key_fn_args(elem)?;
+                let word = self.new_value(Ty::I64);
+                let mut cargs = vec![r, l];
+                cargs.extend_from_slice(&kfns);
+                // A float member canonicalizes + NaN-rejects in the runtime
+                // (#803), so `x in s` may raise a catchable ValueError on a NaN
+                // member.
+                self.key_rt_call(
+                    Some(word),
+                    format!("zap_set_contains_{}", elem.key_suffix()),
+                    cargs,
+                    elem,
+                );
+                Ok((self.nonzero(word), Ty::I1))
+            }
+        }
+    }
+
+    /// `raw != 0` as a bool: the runtime membership probes return an int word.
+    fn nonzero(&mut self, raw: Value) -> Value {
+        let zero = self.iconst(Ty::I64, 0);
+        let d = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: d,
+            pred: CmpPred::Ne,
+            lhs: raw,
+            rhs: zero,
+        });
+        d
+    }
+
+    /// The `false`-initialized result slot of a scanning membership probe.
+    fn contains_result_slot(&mut self) -> Value {
+        let result = self.alloca(Ty::I1);
+        let f = self.new_value(Ty::I1);
+        self.emit(Inst::BConst {
+            dest: f,
+            val: false,
+        });
+        self.store(result, f);
+        result
+    }
+
+    /// Inside a membership scan's loop body: when `eq` holds, store `true` in
+    /// `result` and break out of the loop; otherwise continue.
+    fn contains_found_if(&mut self, eq: Value, result: Value) {
+        let then_bb = self.new_block();
+        let cont_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: eq,
+            then_bb,
+            else_bb: cont_bb,
+        });
+        self.position(then_bb);
+        let t = self.new_value(Ty::I1);
+        self.emit(Inst::BConst { dest: t, val: true });
+        self.store(result, t);
+        let brk = self.loops.last().expect("in-iteration loop").brk;
+        self.set_term(Term::Br(brk));
+        self.position(cont_bb);
+    }
+
+    /// The `(base, offset, byte length)` triple of a text operand: a borrowed
+    /// view's fields, or a whole `str` / `bytes` (offset 0, its byte length).
+    fn text_triple(&mut self, v: Value, t: Ty) -> (Value, Value, Value) {
+        if let Ty::Struct(sid) = t {
+            if self.is_any_view_sid(sid) {
+                return self.view_fields(v, sid);
+            }
+        }
+        let zero = self.iconst(Ty::I64, 0);
+        let len = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(len),
+            func: "zap_str_len".to_string(),
+            args: vec![v],
+        });
+        (v, zero, len)
+    }
+
+    /// `needle in haystack` where either side is a borrowed view (#2641):
+    /// `zap_strview_contains` over the two byte ranges.
+    fn view_contains(
+        &mut self,
+        haystack: Value,
+        ht: Ty,
+        needle: Value,
+        nt: Ty,
+    ) -> Result<(Value, Ty), LowerError> {
+        let (hb, ho, hl) = self.text_triple(haystack, ht);
+        let (nb, no, nl) = self.text_triple(needle, nt);
+        let raw = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(raw),
+            func: "zap_strview_contains".to_string(),
+            args: vec![hb, ho, hl, nb, no, nl],
+        });
+        Ok((self.nonzero(raw), Ty::I1))
+    }
+
+    /// An integer byte-value probe widened to `int64`; any other probe type is
+    /// rejected (sema reports it first).
+    fn byte_probe(&mut self, l: Value, lt: Ty, what: &str) -> Result<Value, LowerError> {
+        if !matches!(
+            lt,
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
+        ) {
+            return Err(err(format!(
+                "'in' on {what} expects an int (a byte value) on the left"
+            )));
+        }
+        Ok(self.coerce(l, lt, Ty::I64))
+    }
+
+    /// List membership: `x in <list>` — a list has no hash index, so this is
+    /// a linear scan comparing each element to `x` for equality (ticket #399).
+    /// The comparison routes through `binop(Eq, ..)`, so elements use the same
+    /// equality semantics as `==` (numeric joins, `str` by contents, a
+    /// struct's `__eq__`). Lowered in-IR like a `for` loop, breaking on the
+    /// first match. A variadic tuple's frozen buffer is scanned the same way.
+    fn contains_list_scan(
+        &mut self,
+        l: Value,
+        lt: Ty,
+        r: Value,
+        elem: Elem,
+    ) -> Result<(Value, Ty), LowerError> {
+        let result = self.alloca(Ty::I1);
+        let f = self.new_value(Ty::I1);
+        self.emit(Inst::BConst {
+            dest: f,
+            val: false,
+        });
+        self.store(result, f);
+        let idx = self.alloca(Ty::I64);
+        let zero = self.iconst(Ty::I64, 0);
+        self.store(idx, zero);
+
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let incr_bb = self.new_block();
+        let end_bb = self.new_block();
+
+        self.set_term(Term::Br(cond_bb));
+        self.position(cond_bb);
+        let cur = self.load(idx, Ty::I64);
+        let len = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(len),
+            func: "zap_list_len".to_string(),
+            args: vec![r],
+        });
+        let c = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: c,
+            pred: CmpPred::Lt,
+            lhs: cur,
+            rhs: len,
+        });
+        self.set_term(Term::BrIf {
+            cond: c,
+            then_bb: body_bb,
+            else_bb: end_bb,
+        });
+
+        self.position(body_bb);
+        let i = self.load(idx, Ty::I64);
+        // Read the element back at its full type: a nested collection or
+        // tuple element read as a bare `ptr` (a `str`) made `[1] in [[1]]`
+        // a constant `False` (#2559).
+        let ety = self.elem_ty(elem);
+        let e = self.new_value(ety);
+        self.emit(Inst::Call {
+            dest: Some(e),
+            func: format!("zap_list_get_{}", elem.val_suffix()),
+            args: vec![r, i],
+        });
+        let (eq, _) = self.binop(AstBin::Eq, e, ety, l, lt)?;
+        let found_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: eq,
+            then_bb: found_bb,
+            else_bb: incr_bb,
+        });
+
+        self.position(found_bb);
+        let t = self.new_value(Ty::I1);
+        self.emit(Inst::BConst { dest: t, val: true });
+        self.store(result, t);
+        self.set_term(Term::Br(end_bb));
+
+        self.position(incr_bb);
+        let cur2 = self.load(idx, Ty::I64);
+        let one = self.iconst(Ty::I64, 1);
+        let next = self.new_value(Ty::I64);
+        self.emit(Inst::Bin {
+            dest: next,
+            op: BinOp::Add,
+            lhs: cur2,
+            rhs: one,
+        });
+        self.store(idx, next);
+        self.set_term(Term::Br(cond_bb));
+
+        self.position(end_bb);
+        let d = self.load(result, Ty::I1);
+        Ok((d, Ty::I1))
+    }
+
+    /// Membership `x in <bytes>` (#1355): an integer byte value (a scan) or a
+    /// `bytes` subsequence (`zap_str_contains`).
+    fn contains_bytes(&mut self, l: Value, lt: Ty, r: Value) -> Result<(Value, Ty), LowerError> {
+        if lt == Ty::Bytes {
+            let raw = self.new_value(Ty::I64);
+            self.emit(Inst::Call {
+                dest: Some(raw),
+                func: "zap_str_contains".to_string(),
+                args: vec![r, l],
+            });
+            let zero = self.iconst(Ty::I64, 0);
+            let d = self.new_value(Ty::I1);
+            self.emit(Inst::ICmp {
+                dest: d,
+                pred: CmpPred::Ne,
+                lhs: raw,
+                rhs: zero,
+            });
+            return Ok((d, Ty::I1));
+        }
+        if !matches!(
+            lt,
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
+        ) {
+            return Err(err(
+                "'in' on bytes expects an int (a byte value) or bytes (a subsequence) \
+                 on the left",
+            ));
+        }
+        let needle = self.coerce(l, lt, Ty::I64);
+        let result = self.alloca(Ty::I1);
+        let f = self.new_value(Ty::I1);
+        self.emit(Inst::BConst {
+            dest: f,
+            val: false,
+        });
+        self.store(result, f);
+        let idx = self.alloca(Ty::I64);
+        let zero = self.iconst(Ty::I64, 0);
+        self.store(idx, zero);
+
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let incr_bb = self.new_block();
+        let end_bb = self.new_block();
+
+        self.set_term(Term::Br(cond_bb));
+        self.position(cond_bb);
+        let cur = self.load(idx, Ty::I64);
+        let len = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(len),
+            func: "zap_str_len".to_string(),
+            args: vec![r],
+        });
+        let c = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: c,
+            pred: CmpPred::Lt,
+            lhs: cur,
+            rhs: len,
+        });
+        self.set_term(Term::BrIf {
+            cond: c,
+            then_bb: body_bb,
+            else_bb: end_bb,
+        });
+
+        self.position(body_bb);
+        let i = self.load(idx, Ty::I64);
+        let byte = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(byte),
+            func: "zap_bytes_index".to_string(),
+            args: vec![r, i],
+        });
+        let eq = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: eq,
+            pred: CmpPred::Eq,
+            lhs: byte,
+            rhs: needle,
+        });
+        let found_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: eq,
+            then_bb: found_bb,
+            else_bb: incr_bb,
+        });
+
+        self.position(found_bb);
+        let t = self.new_value(Ty::I1);
+        self.emit(Inst::BConst { dest: t, val: true });
+        self.store(result, t);
+        self.set_term(Term::Br(end_bb));
+
+        self.position(incr_bb);
+        let cur2 = self.load(idx, Ty::I64);
+        let one = self.iconst(Ty::I64, 1);
+        let next = self.new_value(Ty::I64);
+        self.emit(Inst::Bin {
+            dest: next,
+            op: BinOp::Add,
+            lhs: cur2,
+            rhs: one,
+        });
+        self.store(idx, next);
+        self.set_term(Term::Br(cond_bb));
+
+        self.position(end_bb);
+        let d = self.load(result, Ty::I1);
+        Ok((d, Ty::I1))
     }
 }

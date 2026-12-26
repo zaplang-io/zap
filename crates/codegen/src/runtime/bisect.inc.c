@@ -216,6 +216,35 @@ int64_t zap_range_len(void *range) {
     return (int64_t)r->len;
 }
 
+/* `x in range(...)` for an integer probe (#2641): O(1) arithmetic, like
+ * CPython, instead of a scan. `x_unsigned` marks a `uint64` probe passed as its
+ * bit pattern, so a value above INT64_MAX (negative here) is never a member. */
+int64_t zap_range_contains(void *range, int64_t x, int64_t x_unsigned) {
+    const ZapRange *r = range;
+    if (r->len == 0 || (x_unsigned && x < 0)) {
+        return 0;
+    }
+    uint64_t diff;
+    uint64_t step;
+    if (r->step > 0) {
+        if (x < r->start) {
+            return 0;
+        }
+        diff = (uint64_t)x - (uint64_t)r->start;
+        step = (uint64_t)r->step;
+    } else {
+        if (x > r->start) {
+            return 0;
+        }
+        diff = (uint64_t)r->start - (uint64_t)x;
+        step = 0 - (uint64_t)r->step;
+    }
+    if (diff % step != 0) {
+        return 0;
+    }
+    return diff / step < r->len ? 1 : 0;
+}
+
 int64_t zap_range_get(void *range, int64_t index) {
     const ZapRange *r = range;
     uint64_t i = index < 0 ? r->len + (uint64_t)index : (uint64_t)index;
