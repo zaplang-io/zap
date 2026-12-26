@@ -1716,6 +1716,28 @@ pub fn param(ty: Ty) -> ParamInfo {
     }
 }
 
+/// The binary operators a user type can overload through a dunder (D-0047):
+/// exactly those with a [`binary_op_dunder`], each of which also has a
+/// [`reflected_op_dunder`] and an [`inplace_op_dunder`]. This module's three
+/// tables are the single operator → dunder map for every compiler stage (#2640):
+/// sema, monomorphization and IR lowering all read them, so a new overloadable
+/// operator is added here once.
+pub const OVERLOADABLE_BINOPS: [BinOp; 13] = [
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::Div,
+    BinOp::FloorDiv,
+    BinOp::Mod,
+    BinOp::MatMul,
+    BinOp::Pow,
+    BinOp::BitAnd,
+    BinOp::BitOr,
+    BinOp::BitXor,
+    BinOp::Shl,
+    BinOp::Shr,
+];
+
 /// The compiler-known structural operator interfaces for arithmetic / bitwise /
 /// shift operators (D-0047): each maps to the dunder a user struct defines and
 /// the interface name that provides it. Comparison (`Eq`/`Ord`), membership
@@ -2062,39 +2084,17 @@ impl StructInfo {
 /// type** (#2270): the forward binary arithmetic/bitwise/shift/matmul dunders
 /// and their reflected forms, the operators with a right-operand type to
 /// dispatch on. Comparison (`__eq__`/`__cmp__`), index (`__getitem__`), unary
-/// (`__abs__`/`__neg__`), and every non-operator method stay single-definition
-/// — a second declaration of one of those is not an overload (a later one wins,
-/// the pre-#2270 behaviour), only these binary operators overload.
+/// (`__abs__`/`__neg__`), in-place (`__iadd__`, …), and every non-operator
+/// method stay single-definition — a second declaration of one of those is not
+/// an overload (a later one wins, the pre-#2270 behaviour), only these binary
+/// operators overload. Derived from [`binary_op_dunder`] and
+/// [`reflected_op_dunder`] over [`OVERLOADABLE_BINOPS`] (#2640), so the name set
+/// cannot drift from the dispatch tables.
 pub fn is_overloadable_operator_dunder(name: &str) -> bool {
-    matches!(
-        name,
-        "__add__"
-            | "__sub__"
-            | "__mul__"
-            | "__truediv__"
-            | "__floordiv__"
-            | "__mod__"
-            | "__matmul__"
-            | "__pow__"
-            | "__and__"
-            | "__or__"
-            | "__xor__"
-            | "__lshift__"
-            | "__rshift__"
-            | "__radd__"
-            | "__rsub__"
-            | "__rmul__"
-            | "__rtruediv__"
-            | "__rfloordiv__"
-            | "__rmod__"
-            | "__rmatmul__"
-            | "__rpow__"
-            | "__rand__"
-            | "__ror__"
-            | "__rxor__"
-            | "__rlshift__"
-            | "__rrshift__"
-    )
+    OVERLOADABLE_BINOPS.iter().any(|&op| {
+        binary_op_dunder(op).is_some_and(|(fwd, _)| fwd == name)
+            || reflected_op_dunder(op) == Some(name)
+    })
 }
 
 /// Operators that permit exact integer promotion to the prelude Decimal.
@@ -2384,6 +2384,235 @@ pub fn primitive_name(ty: &Ty) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every `BinOp` variant, in declaration order. The exhaustive `match` makes
+    /// adding a variant a compile error here, so the table test below must be
+    /// extended to say whether the new operator has dunders.
+    fn all_binops() -> Vec<BinOp> {
+        use BinOp::*;
+        let all = vec![
+            Add, Sub, Mul, Div, FloorDiv, Mod, MatMul, Pow, And, Or, BitAnd, BitOr, BitXor, Shl,
+            Shr, Eq, Ne, Lt, Le, Gt, Ge, In, NotIn, Is, IsNot, Send,
+        ];
+        for op in &all {
+            match op {
+                Add | Sub | Mul | Div | FloorDiv | Mod | MatMul | Pow | And | Or | BitAnd
+                | BitOr | BitXor | Shl | Shr | Eq | Ne | Lt | Le | Gt | Ge | In | NotIn | Is
+                | IsNot | Send => {}
+            }
+        }
+        all
+    }
+
+    /// The full operator → (forward dunder, interface, reflected dunder,
+    /// in-place dunder) table (#2640). Sema, mono and IR lowering all read these
+    /// three functions, so this pins what every stage dispatches to — Python's
+    /// data model names (`__truediv__` for `/`, `__and__` for `&`, …) plus
+    /// `@` (PEP 465), whose in-place `__imatmul__` was once missing from
+    /// lowering's private copy (#2646).
+    #[test]
+    fn operator_dunder_table_is_pinned_2640() {
+        use BinOp::*;
+        type Row = (
+            BinOp,
+            Option<(&'static str, &'static str)>,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let table: Vec<Row> = vec![
+            (
+                Add,
+                Some(("__add__", "Add")),
+                Some("__radd__"),
+                Some("__iadd__"),
+            ),
+            (
+                Sub,
+                Some(("__sub__", "Sub")),
+                Some("__rsub__"),
+                Some("__isub__"),
+            ),
+            (
+                Mul,
+                Some(("__mul__", "Mul")),
+                Some("__rmul__"),
+                Some("__imul__"),
+            ),
+            (
+                Div,
+                Some(("__truediv__", "TrueDiv")),
+                Some("__rtruediv__"),
+                Some("__itruediv__"),
+            ),
+            (
+                FloorDiv,
+                Some(("__floordiv__", "FloorDiv")),
+                Some("__rfloordiv__"),
+                Some("__ifloordiv__"),
+            ),
+            (
+                Mod,
+                Some(("__mod__", "Mod")),
+                Some("__rmod__"),
+                Some("__imod__"),
+            ),
+            (
+                MatMul,
+                Some(("__matmul__", "MatMul")),
+                Some("__rmatmul__"),
+                Some("__imatmul__"),
+            ),
+            (
+                Pow,
+                Some(("__pow__", "Pow")),
+                Some("__rpow__"),
+                Some("__ipow__"),
+            ),
+            (
+                BitAnd,
+                Some(("__and__", "BitAnd")),
+                Some("__rand__"),
+                Some("__iand__"),
+            ),
+            (
+                BitOr,
+                Some(("__or__", "BitOr")),
+                Some("__ror__"),
+                Some("__ior__"),
+            ),
+            (
+                BitXor,
+                Some(("__xor__", "BitXor")),
+                Some("__rxor__"),
+                Some("__ixor__"),
+            ),
+            (
+                Shl,
+                Some(("__lshift__", "LShift")),
+                Some("__rlshift__"),
+                Some("__ilshift__"),
+            ),
+            (
+                Shr,
+                Some(("__rshift__", "RShift")),
+                Some("__rrshift__"),
+                Some("__irshift__"),
+            ),
+            // The gaps: logical, comparison, membership, identity and channel
+            // send have no binary-operator dunder here. Equality/ordering go
+            // through `__eq__`/`__cmp__`, membership through `__contains__` on
+            // the RIGHT operand, `and`/`or` short-circuit on truthiness, and
+            // `is`/`<-` are not overloadable at all.
+            (And, None, None, None),
+            (Or, None, None, None),
+            (Eq, None, None, None),
+            (Ne, None, None, None),
+            (Lt, None, None, None),
+            (Le, None, None, None),
+            (Gt, None, None, None),
+            (Ge, None, None, None),
+            (In, None, None, None),
+            (NotIn, None, None, None),
+            (Is, None, None, None),
+            (IsNot, None, None, None),
+            (Send, None, None, None),
+        ];
+        let all = all_binops();
+        assert_eq!(table.len(), all.len(), "every BinOp has exactly one row");
+        for op in &all {
+            let rows: Vec<&Row> = table.iter().filter(|r| r.0 == *op).collect();
+            assert_eq!(rows.len(), 1, "{op:?} must appear exactly once");
+            let (_, fwd, refl, inplace) = rows[0];
+            assert_eq!(binary_op_dunder(*op), *fwd, "forward dunder of {op:?}");
+            assert_eq!(
+                reflected_op_dunder(*op),
+                *refl,
+                "reflected dunder of {op:?}"
+            );
+            assert_eq!(
+                inplace_op_dunder(*op),
+                *inplace,
+                "in-place dunder of {op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overloadable_binops_are_exactly_the_dunder_operators_2640() {
+        // An operator has a forward dunder iff it has a reflected one iff it has
+        // an in-place one iff it is in OVERLOADABLE_BINOPS: the three tables
+        // agree on which operators are overloadable.
+        for op in all_binops() {
+            let listed = OVERLOADABLE_BINOPS.contains(&op);
+            assert_eq!(binary_op_dunder(op).is_some(), listed, "{op:?}");
+            assert_eq!(reflected_op_dunder(op).is_some(), listed, "{op:?}");
+            assert_eq!(inplace_op_dunder(op).is_some(), listed, "{op:?}");
+        }
+        for (i, op) in OVERLOADABLE_BINOPS.iter().enumerate() {
+            assert!(
+                !OVERLOADABLE_BINOPS[i + 1..].contains(op),
+                "{op:?} listed twice"
+            );
+        }
+    }
+
+    #[test]
+    fn overloadable_operator_dunder_names_2640() {
+        // #2270's overload-by-operand-type set: forward + reflected binary
+        // dunders only, pinned by name.
+        for name in [
+            "__add__",
+            "__sub__",
+            "__mul__",
+            "__truediv__",
+            "__floordiv__",
+            "__mod__",
+            "__matmul__",
+            "__pow__",
+            "__and__",
+            "__or__",
+            "__xor__",
+            "__lshift__",
+            "__rshift__",
+            "__radd__",
+            "__rsub__",
+            "__rmul__",
+            "__rtruediv__",
+            "__rfloordiv__",
+            "__rmod__",
+            "__rmatmul__",
+            "__rpow__",
+            "__rand__",
+            "__ror__",
+            "__rxor__",
+            "__rlshift__",
+            "__rrshift__",
+        ] {
+            assert!(is_overloadable_operator_dunder(name), "{name}");
+        }
+        // In-place, comparison, unary, index and non-operator methods are not.
+        for name in [
+            "__iadd__",
+            "__imatmul__",
+            "__irshift__",
+            "__eq__",
+            "__cmp__",
+            "__lt__",
+            "__contains__",
+            "__neg__",
+            "__abs__",
+            "__invert__",
+            "__getitem__",
+            "__div__",
+            "__call__",
+            "add",
+            "",
+            "__add",
+            "Add",
+        ] {
+            assert!(!is_overloadable_operator_dunder(name), "{name}");
+        }
+    }
 
     #[test]
     fn is_narrowed_is_explicit_not_type_derived_2234() {

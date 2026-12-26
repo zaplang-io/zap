@@ -1207,33 +1207,6 @@ fn provides_dunder(
     methods.iter().any(|m| m.name == dunder) || derives_trait(decorators, derive_trait)
 }
 
-/// The forward and reflected operator dunders for a binary operator (D-0047,
-/// #1180), or `None` for an operator that is not dispatched to a dunder
-/// (logical / comparison / membership / identity / channel send). The names
-/// mirror `reflected_op_dunder` and the forward-dunder table in the IR crate's
-/// operator lowering (`crates/ir/src/lower/operators.rs`); they are duplicated
-/// here because the two crates do not share a map, and the IR table is the
-/// authority — any new overloadable operator must be added to both.
-fn op_dunders(op: BinOp) -> Option<(&'static str, &'static str)> {
-    use BinOp::*;
-    Some(match op {
-        Add => ("__add__", "__radd__"),
-        Sub => ("__sub__", "__rsub__"),
-        Mul => ("__mul__", "__rmul__"),
-        Div => ("__truediv__", "__rtruediv__"),
-        FloorDiv => ("__floordiv__", "__rfloordiv__"),
-        Mod => ("__mod__", "__rmod__"),
-        Pow => ("__pow__", "__rpow__"),
-        MatMul => ("__matmul__", "__rmatmul__"),
-        BitAnd => ("__and__", "__rand__"),
-        BitOr => ("__or__", "__ror__"),
-        BitXor => ("__xor__", "__rxor__"),
-        Shl => ("__lshift__", "__rlshift__"),
-        Shr => ("__rshift__", "__rrshift__"),
-        _ => return None,
-    })
-}
-
 /// Structural equality of two optional types, treating `None` (no annotation /
 /// no return) as the unit type so an absent return matches an absent return.
 fn opt_type_eq(a: Option<&Type>, b: Option<&Type>) -> bool {
@@ -5622,7 +5595,10 @@ impl Mono<'_> {
         lcty: &CTy,
         rcty: &CTy,
     ) -> Option<(bool, String, Vec<Type>, &'static str)> {
-        let (fwd, refl) = op_dunders(op)?;
+        // The shared operator → dunder tables (#2640): an operator has a
+        // forward dunder iff it has a reflected one.
+        let (fwd, _) = zapc_sema_types::binary_op_dunder(op)?;
+        let refl = zapc_sema_types::reflected_op_dunder(op)?;
         if let CTy::Ty(Type::Named { name, args, .. }) = lcty {
             if let Some(m) = self.find_method(name, fwd) {
                 // A declared forward dunder wins and suppresses the reflected
