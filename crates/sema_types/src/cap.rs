@@ -18,9 +18,10 @@
 //! passed in as a `bool`.
 //!
 //! Scope (decision 1 of #2637): type-shape rules only. Assignability, overload
-//! selection, narrowing and inference stay in code. CAP-1 covers `len` and
-//! `in` / `not in`; index (#2642), slice (#2643) and iteration / element
-//! support (#2644) add their own rows.
+//! selection, narrowing and inference stay in code. CAP-1 (#2641) covers
+//! `len` and `in` / `not in`; CAP-2 (#2642) subscript load, store and `del`,
+//! keyed by (container shape, [`IndexShape`]); slice (#2643) and iteration /
+//! element support (#2644) add their own rows.
 
 use zapc_diag::ErrorCode;
 
@@ -351,6 +352,438 @@ pub fn contains_cap(
             Cap::Reject(IN_NOT_CONTAINER)
         }
         Shape::Iface | Shape::Dynamic => Cap::Defer,
+    }
+}
+
+// --- subscript: load, store, del (CAP-2, #2642) ---------------------------
+
+/// The shape of a subscript's index operand. The index type's *assignability*
+/// to a dict key or a dunder parameter stays in code; the table only decides
+/// whether a container that takes an integer position (or an array subscript)
+/// can take this kind of index at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexShape {
+    /// An integer position: any fixed-width integer, an untyped integer
+    /// literal, `bool`, or a tier-1 enum (an unboxed integer, #2190).
+    Int,
+    /// An array-typed index: a boolean mask or an integer gather (#510).
+    Array,
+    /// A multi-axis subscript `m[i, j]` / `m[:, 1]` (#500): the index is a
+    /// tuple expression (or a bare slice spec).
+    Axes,
+    /// Any other single value: `str`, a float, `char`, `bigint`,
+    /// `Optional[int64]`, a struct, …
+    Other,
+    /// Not decidable from the shape (`py`, `Any`, a type variable, an earlier
+    /// error). Never rejected here; decided after specialization.
+    Dynamic,
+}
+
+impl IndexShape {
+    /// Every index shape, in declaration order. The generated grid iterates it.
+    pub const ALL: [IndexShape; 5] = [
+        IndexShape::Int,
+        IndexShape::Array,
+        IndexShape::Axes,
+        IndexShape::Other,
+        IndexShape::Dynamic,
+    ];
+}
+
+/// What a subscript strategy does with its index operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexPos {
+    /// An integer position (`list` / `tuple[T, ...]` / `deque` / `str` /
+    /// `bytes` / `bytearray` / `range`): negative counts from the end.
+    Integer,
+    /// A numeric array subscript (#500, #510): an integer, an array mask or
+    /// gather, or a multi-axis tuple.
+    ArrayAxes,
+    /// A dict key: any type, checked against `K` by assignability in code.
+    Key,
+    /// A fixed tuple's compile-time-constant field index (D-0049), checked in
+    /// code (ZAP4050 / ZAP4051).
+    ConstField,
+    /// A dunder argument (D-0047), checked against the parameter in code.
+    Dunder,
+}
+
+/// How lowering reads `c[i]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexGetStrategy {
+    /// `zap_list_get_<kind>` on a list or a variadic tuple's frozen buffer.
+    ListElem,
+    /// `zap_deque_get_<kind>` (#983).
+    DequeElem,
+    /// `zap_dict_index_<key>_<val>`: an absent key raises `KeyError` (#2174).
+    DictKey,
+    /// `zap_str_index`: the codepoint at a codepoint index, as a `char`.
+    StrCodepoint,
+    /// `zap_bytes_index`: the byte at a byte index, as an `int64` (I#337).
+    BytesByte,
+    /// `zap_bytearray_get` (#1385).
+    ByteArrayByte,
+    /// `zap_range_get`.
+    RangeElem,
+    /// A numeric array subscript: a scalar or a rank-reduced view (#500).
+    ArrayIndex,
+    /// A fixed tuple's field at a constant index (D-0049).
+    TupleField,
+    /// `c.__getitem__(i)` (D-0047). `JsonValue` probed with a `str` goes
+    /// through the prelude adapter `__json_index_key`.
+    Dunder,
+}
+
+impl IndexGetStrategy {
+    /// What this strategy does with the index.
+    pub fn index_pos(self) -> IndexPos {
+        use IndexGetStrategy::*;
+        match self {
+            ListElem | DequeElem | StrCodepoint | BytesByte | ByteArrayByte | RangeElem => {
+                IndexPos::Integer
+            }
+            ArrayIndex => IndexPos::ArrayAxes,
+            DictKey => IndexPos::Key,
+            TupleField => IndexPos::ConstField,
+            Dunder => IndexPos::Dunder,
+        }
+    }
+}
+
+/// How lowering writes `c[i] = v`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexSetStrategy {
+    /// `zap_list_set_<kind>`.
+    ListElem,
+    /// `zap_deque_set_<kind>`.
+    DequeElem,
+    /// `zap_dict_set_<key>_<val>`.
+    DictKey,
+    /// `zap_bytearray_set`: an `int` in 0..=255 (#1385).
+    ByteArrayByte,
+    /// A numeric array element store, or an advanced-index scatter (#510).
+    ArrayIndex,
+    /// `c.__setitem__(i, v)` (D-0047).
+    Dunder,
+}
+
+impl IndexSetStrategy {
+    /// What this strategy does with the index.
+    pub fn index_pos(self) -> IndexPos {
+        use IndexSetStrategy::*;
+        match self {
+            ListElem | DequeElem | ByteArrayByte => IndexPos::Integer,
+            ArrayIndex => IndexPos::ArrayAxes,
+            DictKey => IndexPos::Key,
+            Dunder => IndexPos::Dunder,
+        }
+    }
+}
+
+/// How lowering removes `del c[i]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexDelStrategy {
+    /// `zap_list_del_at`: an out-of-range index raises `IndexError` (#595).
+    ListElem,
+    /// `zap_deque_del`.
+    DequeElem,
+    /// `zap_dict_del_<key>` (a missing key is a no-op today, #595).
+    DictKey,
+    /// `c.__delitem__(i)` (D-0047).
+    Dunder,
+}
+
+impl IndexDelStrategy {
+    /// What this strategy does with the index.
+    pub fn index_pos(self) -> IndexPos {
+        use IndexDelStrategy::*;
+        match self {
+            ListElem | DequeElem => IndexPos::Integer,
+            DictKey => IndexPos::Key,
+            Dunder => IndexPos::Dunder,
+        }
+    }
+}
+
+const INDEX_OPTIONAL: Reject = Reject {
+    code: ErrorCode::ZAP4102,
+    template: "subscript of a possibly-None value of type {ty}: unwrap it first \
+               (`match`, `.unwrap()`, or narrow with `if x is not None:`)",
+};
+
+const INDEX_NO_GETITEM: Reject = Reject {
+    code: ErrorCode::ZAP4071,
+    template: "type '{ty}' does not support operator '[]': it must define \
+               '__getitem__' (the 'Index' operator interface, D-0047)",
+};
+
+const INDEX_NOT_SUBSCRIPTABLE: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a value of type {ty} is not subscriptable",
+};
+
+const INDEX_VIEW: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "indexing a {ty} is not supported yet: convert it first \
+               (`str(v)` / `bytes(v)`) (#2642)",
+};
+
+const SET_NO_SETITEM: Reject = Reject {
+    code: ErrorCode::ZAP4071,
+    template: "type '{ty}' does not support item assignment: it must define \
+               '__setitem__' (D-0047)",
+};
+
+const SET_IMMUTABLE: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a value of type {ty} is immutable and does not support item \
+               assignment (`x[i] = v`)",
+};
+
+const SET_UNSUPPORTED: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a value of type {ty} does not support item assignment (`x[i] = v`)",
+};
+
+const DEL_NO_DELITEM: Reject = Reject {
+    code: ErrorCode::ZAP4071,
+    template: "type '{ty}' does not support item deletion: it must define \
+               '__delitem__' (D-0047)",
+};
+
+const DEL_UNSUPPORTED: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a value of type {ty} does not support item deletion (`del x[i]`)",
+};
+
+/// The index operand of an integer-position container is not an integer.
+/// `{ty}` is the **index**'s source type; the location is the index.
+const INDEX_NOT_INT: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "indices must be integers, not {ty}",
+};
+
+/// The index operand of an array subscript is not an integer, an array, or a
+/// multi-axis tuple. `{ty}` is the index's source type.
+const INDEX_ARRAY_NOT_INT: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "array indices must be integers (or an array mask / gather), not {ty}",
+};
+
+/// The index-operand rule of a subscript cell: whether a strategy that treats
+/// its index as `pos` accepts an index of shape `idx`. A rejection is reported
+/// at the index with the index's source type name. Keys and dunder arguments
+/// are left to assignability in code.
+pub fn index_operand_cap(pos: IndexPos, idx: IndexShape) -> Option<Reject> {
+    match (pos, idx) {
+        (_, IndexShape::Dynamic) => None,
+        (IndexPos::Integer, IndexShape::Int) => None,
+        (IndexPos::Integer, _) => Some(INDEX_NOT_INT),
+        (IndexPos::ArrayAxes, IndexShape::Other) => Some(INDEX_ARRAY_NOT_INT),
+        (IndexPos::ArrayAxes, _) => None,
+        (IndexPos::Key | IndexPos::ConstField | IndexPos::Dunder, _) => None,
+    }
+}
+
+/// The container half of the subscript-load row. `has_getitem` is the stage's
+/// answer to "does this nominal type define `__getitem__`?" (read for
+/// [`Shape::Struct`] and [`Shape::Exception`]).
+pub fn index_get_container_cap(shape: Shape, has_getitem: bool) -> Cap<IndexGetStrategy> {
+    use IndexGetStrategy::*;
+    match shape {
+        // A variadic `tuple[T]` (#1461) reads back exactly like a list.
+        Shape::List | Shape::VarTuple => Cap::Lower(ListElem),
+        Shape::Deque => Cap::Lower(DequeElem),
+        Shape::Dict => Cap::Lower(DictKey),
+        Shape::Str => Cap::Lower(StrCodepoint),
+        Shape::Bytes => Cap::Lower(BytesByte),
+        Shape::ByteArray => Cap::Lower(ByteArrayByte),
+        Shape::Range => Cap::Lower(RangeElem),
+        Shape::Array => Cap::Lower(ArrayIndex),
+        Shape::Tuple => Cap::Lower(TupleField),
+        Shape::Struct | Shape::Exception if has_getitem => Cap::Lower(Dunder),
+        Shape::Struct | Shape::Exception => Cap::Reject(INDEX_NO_GETITEM),
+        Shape::Optional => Cap::Reject(INDEX_OPTIONAL),
+        // A view's layout is a tuple-like record; reading "field 0" of it was
+        // a silent miscompile (#2642).
+        Shape::StrView | Shape::BytesView => Cap::Reject(INDEX_VIEW),
+        Shape::Set
+        | Shape::OSet
+        | Shape::Heap
+        | Shape::Scalar
+        | Shape::Fn
+        | Shape::Chan
+        | Shape::Handle
+        | Shape::Other => Cap::Reject(INDEX_NOT_SUBSCRIPTABLE),
+        Shape::Iface | Shape::Dynamic => Cap::Defer,
+    }
+}
+
+/// The container half of the subscript-store row (`c[i] = v`, and the write
+/// of `c[i] OP= v`). `has_setitem` is read for a struct / exception.
+pub fn index_set_container_cap(shape: Shape, has_setitem: bool) -> Cap<IndexSetStrategy> {
+    use IndexSetStrategy::*;
+    match shape {
+        Shape::List => Cap::Lower(ListElem),
+        Shape::Deque => Cap::Lower(DequeElem),
+        Shape::Dict => Cap::Lower(DictKey),
+        Shape::ByteArray => Cap::Lower(ByteArrayByte),
+        Shape::Array => Cap::Lower(ArrayIndex),
+        Shape::Struct | Shape::Exception if has_setitem => Cap::Lower(Dunder),
+        Shape::Struct | Shape::Exception => Cap::Reject(SET_NO_SETITEM),
+        Shape::Optional => Cap::Reject(INDEX_OPTIONAL),
+        // Immutable sequences (D-0023/D-0025, #1461, #2059).
+        Shape::Str
+        | Shape::Bytes
+        | Shape::Tuple
+        | Shape::VarTuple
+        | Shape::Range
+        | Shape::StrView
+        | Shape::BytesView => Cap::Reject(SET_IMMUTABLE),
+        Shape::Set
+        | Shape::OSet
+        | Shape::Heap
+        | Shape::Scalar
+        | Shape::Fn
+        | Shape::Chan
+        | Shape::Handle
+        | Shape::Other => Cap::Reject(SET_UNSUPPORTED),
+        Shape::Iface | Shape::Dynamic => Cap::Defer,
+    }
+}
+
+/// The container half of the `del c[i]` row. `has_delitem` is read for a
+/// struct / exception.
+pub fn index_del_container_cap(shape: Shape, has_delitem: bool) -> Cap<IndexDelStrategy> {
+    use IndexDelStrategy::*;
+    match shape {
+        Shape::List => Cap::Lower(ListElem),
+        Shape::Deque => Cap::Lower(DequeElem),
+        Shape::Dict => Cap::Lower(DictKey),
+        Shape::Struct | Shape::Exception if has_delitem => Cap::Lower(Dunder),
+        Shape::Struct | Shape::Exception => Cap::Reject(DEL_NO_DELITEM),
+        Shape::Optional => Cap::Reject(INDEX_OPTIONAL),
+        // Immutable sequences, and containers without element removal by
+        // position (`bytearray` and `array` element deletion is not
+        // implemented; `set` has `discard`).
+        Shape::Str
+        | Shape::Bytes
+        | Shape::ByteArray
+        | Shape::Tuple
+        | Shape::VarTuple
+        | Shape::Range
+        | Shape::Array
+        | Shape::StrView
+        | Shape::BytesView
+        | Shape::Set
+        | Shape::OSet
+        | Shape::Heap
+        | Shape::Scalar
+        | Shape::Fn
+        | Shape::Chan
+        | Shape::Handle
+        | Shape::Other => Cap::Reject(DEL_UNSUPPORTED),
+        Shape::Iface | Shape::Dynamic => Cap::Defer,
+    }
+}
+
+/// Which side of a subscript a rejection is reported at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// The container (the subscript's base), named by the container's type.
+    Container,
+    /// The index operand, named by the index's type.
+    Index,
+}
+
+/// A full subscript cell keyed by (container shape, index shape): the
+/// container half, then the index-operand rule of the chosen strategy.
+pub type IndexCell<S> = Result<Cap<S>, (At, Reject)>;
+
+fn combine<S: Copy>(c: Cap<S>, idx: IndexShape, pos: impl Fn(S) -> IndexPos) -> IndexCell<S> {
+    match c {
+        Cap::Reject(r) => Err((At::Container, r)),
+        Cap::Defer => Ok(Cap::Defer),
+        Cap::Lower(s) => match index_operand_cap(pos(s), idx) {
+            Some(r) => Err((At::Index, r)),
+            None => Ok(Cap::Lower(s)),
+        },
+    }
+}
+
+/// The subscript-load row `c[i]`, keyed by (container shape, index shape).
+pub fn index_get_cap(
+    shape: Shape,
+    idx: IndexShape,
+    has_getitem: bool,
+) -> IndexCell<IndexGetStrategy> {
+    combine(
+        index_get_container_cap(shape, has_getitem),
+        idx,
+        IndexGetStrategy::index_pos,
+    )
+}
+
+/// The subscript-store row `c[i] = v`, keyed by (container shape, index shape).
+pub fn index_set_cap(
+    shape: Shape,
+    idx: IndexShape,
+    has_setitem: bool,
+) -> IndexCell<IndexSetStrategy> {
+    combine(
+        index_set_container_cap(shape, has_setitem),
+        idx,
+        IndexSetStrategy::index_pos,
+    )
+}
+
+/// The `del c[i]` row, keyed by (container shape, index shape).
+pub fn index_del_cap(
+    shape: Shape,
+    idx: IndexShape,
+    has_delitem: bool,
+) -> IndexCell<IndexDelStrategy> {
+    combine(
+        index_del_container_cap(shape, has_delitem),
+        idx,
+        IndexDelStrategy::index_pos,
+    )
+}
+
+/// The sema-side index shape of an index operand of source type `ty`.
+/// `axes` is true when the index expression is a tuple (or a bare slice spec):
+/// `m[i, j]`. `is_tier1_enum` decides a nominal name.
+pub fn sema_index_shape(
+    ty: &crate::Ty,
+    axes: bool,
+    is_tier1_enum: impl Fn(&str) -> Option<bool>,
+) -> IndexShape {
+    use crate::Ty as T;
+    if axes {
+        return IndexShape::Axes;
+    }
+    match ty {
+        T::Int64
+        | T::Int32
+        | T::Int16
+        | T::Int8
+        | T::Uint8
+        | T::Uint16
+        | T::Uint32
+        | T::Uint64
+        | T::Usize
+        | T::Bool
+        | T::UntypedInt => IndexShape::Int,
+        T::Array(..) => IndexShape::Array,
+        T::Unknown | T::Py | T::Any => IndexShape::Dynamic,
+        // `Some(true)`: a tier-1 enum; `Some(false)`: another known nominal
+        // type; `None`: a type variable (decided after specialization).
+        T::Named(n, _) => match is_tier1_enum(n) {
+            Some(true) => IndexShape::Int,
+            Some(false) => IndexShape::Other,
+            None => IndexShape::Dynamic,
+        },
+        _ => IndexShape::Other,
     }
 }
 

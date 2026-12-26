@@ -86,6 +86,8 @@ mod exceptions;
 /// Lowering's side of the capability table (`zapc_sema_types::cap`, #2641):
 /// `cap_shape`, the agreement assertion, `len`.
 mod capability;
+use capability::SubscriptRow;
+use zapc_sema_types::cap::{IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy};
 
 /// Interns anonymous tuple layouts (D-0049). A tuple is a by-value aggregate laid
 /// out like an anonymous struct (positional order), so it reuses the struct
@@ -22821,9 +22823,16 @@ impl<'a> FnLower<'a> {
             return Ok(res);
         }
         let (bv, bty) = self.expr(base)?;
+        // The load row of the capability table (#2642) on the container: a
+        // rejected or deferred container is a located error here, before any
+        // index is evaluated.
+        let strategy = self.index_get_strategy(bty, base)?;
         // Tuple element access `t[k]` (D-0049): `k` must be a compile-time
         // constant (a tuple is heterogeneous), and the result is that field.
-        if let Ty::Struct(sid) = bty {
+        if strategy == IndexGetStrategy::TupleField {
+            let Ty::Struct(sid) = bty else {
+                unreachable!("a tuple is a struct layout")
+            };
             if let Some(field_tys) = self.ctx.tuples.borrow().fields(sid) {
                 let k = const_int_value(index)
                     .ok_or_else(|| err("a tuple index must be a compile-time-constant integer"))?;
@@ -22854,11 +22863,13 @@ impl<'a> FnLower<'a> {
         if let Some(owner) = Self::builtin_ref_owner(&bty) {
             self.null_deref_guard(bv, NullDerefSite::IndexBase, None, Some(owner), span);
         }
-        match bty {
+        let load = SubscriptRow::Load;
+        match (strategy, bty) {
             // A variadic `tuple[T]` (#1461) reads back exactly like a list — its
             // buffer is a frozen `zap_list_*` object.
-            Ty::List(elem) | Ty::VarTuple(elem) => {
+            (IndexGetStrategy::ListElem, Ty::List(elem) | Ty::VarTuple(elem)) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(load, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 // --race (#684): a read of a shared heap list element, keyed on
                 // (list header, index).
@@ -22885,8 +22896,9 @@ impl<'a> FnLower<'a> {
             // `i` (0 == leftmost), the method-free form of `d.get(i)`. Out-of-
             // range raises a catchable `IndexError` (#1566), so it carries an
             // unwind edge to a `try` in the calling frame.
-            Ty::Deque(elem) => {
+            (IndexGetStrategy::DequeElem, Ty::Deque(elem)) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(load, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 let ety = self.elem_ty(elem);
                 let d = self.new_value(ety);
@@ -22897,7 +22909,7 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(self.narrow_read_elem(d, elem))
             }
-            Ty::Dict(kk, vk) => {
+            (IndexGetStrategy::DictKey, Ty::Dict(kk, vk)) => {
                 // Key type as expected context, so a bare `None` index
                 // (`d[None]` on a `dict[Optional[T], _]`) lowers to the tagged
                 // Optional `None` instead of the unsupported-expression path (#704).
@@ -22934,12 +22946,12 @@ impl<'a> FnLower<'a> {
                 );
                 Ok((d, vty))
             }
-            Ty::Array(d, ndim) => {
+            (IndexGetStrategy::ArrayIndex, Ty::Array(d, ndim)) => {
                 // N-D indexing (#500): a full index -> scalar, a partial index ->
                 // a rank-reduced view. `m[i, j]` arrives as an `Expr::Tuple`.
                 self.lower_array_index_get(bv, d, ndim, index)
             }
-            Ty::Struct(sid) => {
+            (IndexGetStrategy::Dunder, Ty::Struct(sid)) => {
                 // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
                 let (iv, it) = self.dunder_arg_expr(sid, "__getitem__", 1, index)?;
                 if it == Ty::Ptr
@@ -22955,8 +22967,9 @@ impl<'a> FnLower<'a> {
             // `bytes` indexing (I#337): `b[i]` yields the byte at byte index `i`
             // as an `int64` in 0..=255. Negative indices count from the end;
             // out-of-range faults. Distinct from `str`'s codepoint indexing.
-            Ty::Bytes => {
+            (IndexGetStrategy::BytesByte, Ty::Bytes) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(load, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 let d = self.new_value(Ty::I64);
                 // Out-of-range indexing raises a catchable `IndexError` (#1566),
@@ -22964,17 +22977,19 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(Some(d), "zap_bytes_index", vec![bv, iv]);
                 Ok((d, Ty::I64))
             }
-            // `bytearray` indexing (#1385): `a[i]` yields the byte at index `i` as
-            // an `int64` in 0..=255. Out-of-range raises a catchable `IndexError`.
-            Ty::Range => {
+            (IndexGetStrategy::RangeElem, Ty::Range) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(load, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 let dest = self.new_value(Ty::I64);
                 self.throwing_call(Some(dest), "zap_range_get", vec![bv, iv]);
                 Ok((dest, Ty::I64))
             }
-            Ty::ByteArray => {
+            // `bytearray` indexing (#1385): `a[i]` yields the byte at index `i` as
+            // an `int64` in 0..=255. Out-of-range raises a catchable `IndexError`.
+            (IndexGetStrategy::ByteArrayByte, Ty::ByteArray) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(load, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 let d = self.new_value(Ty::I64);
                 self.throwing_call(Some(d), "zap_bytearray_get", vec![bv, iv]);
@@ -22983,8 +22998,9 @@ impl<'a> FnLower<'a> {
             // `str` lowers to `Ptr`; `s[i]` yields the codepoint at codepoint
             // index `i` as a `char` (a distinct IR type over i32, #709), Python
             // semantics (D-0025).
-            Ty::Ptr => {
+            (IndexGetStrategy::StrCodepoint, Ty::Ptr) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(load, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 let d = self.new_value(Ty::Char);
                 // Out-of-range raises a catchable Zap exception (#383); use an
@@ -22992,9 +23008,7 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(Some(d), "zap_str_index", vec![bv, iv]);
                 Ok((d, Ty::Char))
             }
-            _ => Err(err(
-                "indexing is only supported on str, list, dict, and array values",
-            )),
+            (s, t) => unreachable!("the subscript load cell {s:?} does not match {t:?}"),
         }
     }
 
@@ -23240,12 +23254,16 @@ impl<'a> FnLower<'a> {
         span: Span,
     ) -> Result<(), LowerError> {
         let (bv, bty) = self.expr(base)?;
-        match bty {
+        // The store row of the capability table (#2642) on the container.
+        let strategy = self.index_set_strategy(bty, base)?;
+        let store = SubscriptRow::Store;
+        match (strategy, bty) {
             // `bytearray` in-place indexed set (#1385): `a[i] = v`. The value is an
             // `int`; out-of-range index -> `IndexError`, a value outside 0..=255
             // -> `ValueError` (both raised by the runtime).
-            Ty::ByteArray => {
+            (IndexSetStrategy::ByteArrayByte, Ty::ByteArray) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(store, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 let (v, vt) = self.expr(value)?;
                 if vt.int_width().is_none() {
@@ -23256,8 +23274,9 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(None, "zap_bytearray_set", vec![bv, iv, v]);
                 Ok(())
             }
-            Ty::List(elem) => {
+            (IndexSetStrategy::ListElem, Ty::List(elem)) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(store, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 let (v, vt) = self.expr_collection_context(value, self.elem_ty(elem))?;
                 self.check_index_value(vt, elem, true)
@@ -23274,7 +23293,7 @@ impl<'a> FnLower<'a> {
                 });
                 Ok(())
             }
-            Ty::Dict(kk, vk) => {
+            (IndexSetStrategy::DictKey, Ty::Dict(kk, vk)) => {
                 // Lower the key with the dict's key type as expected context, so
                 // a bare `None` key (`d[None] = v` on a `dict[Optional[T], _]`)
                 // lowers to the tagged Optional `None` rather than hitting the
@@ -23303,7 +23322,7 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
-            Ty::Array(d, ndim) => {
+            (IndexSetStrategy::ArrayIndex, Ty::Array(d, ndim)) => {
                 // Advanced-index assignment `a[mask] = ...` / `a[idx] = ...`
                 // (#510, D-0175): a single array subscript scatters into the
                 // target's storage. Detected by lowering the lone subscript once;
@@ -23316,6 +23335,7 @@ impl<'a> FnLower<'a> {
                     if let Ty::Array(idt, ind) = it {
                         return self.lower_array_advanced_assign(bv, d, ndim, iv, idt, ind, value);
                     }
+                    self.cap_check_index(store, IndexPos::ArrayAxes, it, index)?;
                     if it.int_width().is_none() {
                         return Err(err("array indices must be integers"));
                     }
@@ -23353,9 +23373,10 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
-            Ty::Deque(elem) => {
-                let (index, ty) = self.expr(index)?;
-                let index = self.coerce_index(index, ty);
+            (IndexSetStrategy::DequeElem, Ty::Deque(elem)) => {
+                let (iv, ty) = self.expr(index)?;
+                self.cap_check_index(store, IndexPos::Integer, ty, index)?;
+                let index = self.coerce_index(iv, ty);
                 let word = self.lower_deque_item(value, elem)?;
                 self.throwing_call(
                     None,
@@ -23364,26 +23385,17 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
-            Ty::Struct(sid) => {
-                // A fixed tuple is immutable (#2059): `t[i] = v` is rejected
-                // cleanly rather than dispatching to a non-existent `__setitem__`
-                // and indexing `ctx.names[sid]` out of bounds. CPython raises
-                // `TypeError: 'tuple' object does not support item assignment`.
-                if self.ctx.tuples.borrow().is_tuple(sid) {
-                    return Err(err(
-                        "a tuple is immutable and does not support item assignment (`t[i] = v`)",
-                    ));
-                }
-                // Indexed-assignment overloading (D-0047):
-                // `a[i] = v` -> `a.__setitem__(i, v)`.
+            // Indexed-assignment overloading (D-0047): `a[i] = v` ->
+            // `a.__setitem__(i, v)`. A fixed tuple is immutable (#2059): the
+            // table rejects it before it could reach a non-existent
+            // `__setitem__`.
+            (IndexSetStrategy::Dunder, Ty::Struct(sid)) => {
                 let (iv, it) = self.dunder_arg_expr(sid, "__setitem__", 1, index)?;
                 let (v, vt) = self.dunder_arg_expr(sid, "__setitem__", 2, value)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (v, vt)])?;
                 Ok(())
             }
-            _ => Err(err(
-                "indexed assignment is only supported on list, dict, and array values",
-            )),
+            (s, t) => unreachable!("the subscript store cell {s:?} does not match {t:?}"),
         }
     }
 
@@ -23489,9 +23501,15 @@ impl<'a> FnLower<'a> {
         span: Span,
     ) -> Result<(), LowerError> {
         let (bv, bty) = self.expr(base)?;
-        match bty {
-            Ty::List(elem) => {
+        // `c[i] OP= v` reads, then writes, the same element: both the load and
+        // the store rows of the capability table (#2642) must lower it.
+        let get = self.index_get_strategy(bty, base)?;
+        let set = self.index_set_strategy(bty, base)?;
+        let aug = SubscriptRow::Store;
+        match (get, set, bty) {
+            (IndexGetStrategy::ListElem, IndexSetStrategy::ListElem, Ty::List(elem)) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(aug, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 let ety = self.elem_ty(elem);
                 // Read the current element — out-of-range raises, exactly like a
@@ -23517,7 +23535,7 @@ impl<'a> FnLower<'a> {
                 });
                 Ok(())
             }
-            Ty::Dict(kk, vk) => {
+            (IndexGetStrategy::DictKey, IndexSetStrategy::DictKey, Ty::Dict(kk, vk)) => {
                 // The key is evaluated once: transiently for the read, boxed for
                 // the write-back. An interface key (`dict[Hashable, _]`, #2300) is
                 // heap-boxed to its one-word `{data, itable}` cell up-front and the
@@ -23564,7 +23582,7 @@ impl<'a> FnLower<'a> {
                 });
                 Ok(())
             }
-            Ty::Array(d, ndim) => {
+            (IndexGetStrategy::ArrayIndex, IndexSetStrategy::ArrayIndex, Ty::Array(d, ndim)) => {
                 // The index (and any row folds) is resolved once to a scalar
                 // slot, then read-modified-written through that rank-1 view.
                 let (view, last) = self.array_scalar_slot(bv, ndim, index)?;
@@ -23589,7 +23607,7 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
-            Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
+            (IndexGetStrategy::Dunder, IndexSetStrategy::Dunder, Ty::Struct(sid)) => {
                 let (iv, it) = self.dunder_arg_expr(sid, "__getitem__", 1, index)?;
                 let (cur, ty) = self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])?;
                 let (rhs, rt) = self.expr(value)?;
@@ -23597,9 +23615,55 @@ impl<'a> FnLower<'a> {
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (res, rty)])?;
                 Ok(())
             }
-            _ => Err(err(
-                "augmented subscript assignment requires a mutable collection or index dunders",
-            )),
+            // `q[i] OP= v` (#2642): read with the same `IndexError` as `q[i]`,
+            // combine, then store the result word back into the same slot.
+            (IndexGetStrategy::DequeElem, IndexSetStrategy::DequeElem, Ty::Deque(elem)) => {
+                let (iv, it) = self.expr(index)?;
+                self.cap_check_index(aug, IndexPos::Integer, it, index)?;
+                let iv = self.coerce_index(iv, it);
+                let ety = self.elem_ty(elem);
+                let raw = self.new_value(ety);
+                self.throwing_call(
+                    Some(raw),
+                    &format!("zap_deque_get_{}", elem.val_suffix()),
+                    vec![bv, iv],
+                );
+                let (cur, cty) = self.narrow_read_elem(raw, elem);
+                let (rhs, rt) = self.expr(value)?;
+                let (res, rty) = self.aug_combine(op, cur, cty, rhs, rt)?;
+                self.check_index_value(rty, elem, true)
+                    .map_err(|e| locate(e, span))?;
+                let expected = self.elem_read_ty(elem);
+                let res = self.coerce(res, rty, expected);
+                let word = self.deque_item_word(res, expected, elem);
+                self.throwing_call(
+                    None,
+                    &format!("zap_deque_set_{}", elem.val_suffix()),
+                    vec![bv, iv, word],
+                );
+                Ok(())
+            }
+            // `b[i] OP= v` on a `bytearray` (#2642): the byte reads as an
+            // `int64`; the combined value is stored back with the runtime's
+            // 0..=255 check (a catchable `ValueError`).
+            (IndexGetStrategy::ByteArrayByte, IndexSetStrategy::ByteArrayByte, Ty::ByteArray) => {
+                let (iv, it) = self.expr(index)?;
+                self.cap_check_index(aug, IndexPos::Integer, it, index)?;
+                let iv = self.coerce_index(iv, it);
+                self.emit_race_elem(bv, iv, "bytearray element", false, span);
+                let cur = self.new_value(Ty::I64);
+                self.throwing_call(Some(cur), "zap_bytearray_get", vec![bv, iv]);
+                let (rhs, rt) = self.expr(value)?;
+                let (res, rty) = self.aug_combine(op, cur, Ty::I64, rhs, rt)?;
+                if rty.int_width().is_none() {
+                    return Err(err("a bytearray element assignment requires an int value"));
+                }
+                let res = self.coerce(res, rty, Ty::I64);
+                self.emit_race_elem(bv, iv, "bytearray element", true, span);
+                self.throwing_call(None, "zap_bytearray_set", vec![bv, iv, res]);
+                Ok(())
+            }
+            (g, s, t) => unreachable!("the subscript cells {g:?} / {s:?} do not match {t:?}"),
         }
     }
 
@@ -23763,9 +23827,13 @@ impl<'a> FnLower<'a> {
         span: Span,
     ) -> Result<(), LowerError> {
         let (bv, bty) = self.expr(base)?;
-        match bty {
-            Ty::List(elem) => {
+        // The store row of the capability table (#2642) on the container.
+        let strategy = self.index_set_strategy(bty, base)?;
+        let store = SubscriptRow::Store;
+        match (strategy, bty) {
+            (IndexSetStrategy::ListElem, Ty::List(elem)) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(store, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 self.check_index_value(vt, elem, true)
                     .map_err(|e| locate(e, span))?;
@@ -23780,7 +23848,7 @@ impl<'a> FnLower<'a> {
                 });
                 Ok(())
             }
-            Ty::Dict(kk, vk) => {
+            (IndexSetStrategy::DictKey, Ty::Dict(kk, vk)) => {
                 let (kv, kt) = self.expr(index)?;
                 let kv = self.coerce(kv, kt, kk.ty());
                 // `box_elem_for_store` heap-boxes an interface key (#2300); for a
@@ -23804,7 +23872,7 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
-            Ty::Array(d, ndim) => {
+            (IndexSetStrategy::ArrayIndex, Ty::Array(d, ndim)) => {
                 let (view, last) = self.array_scalar_slot(bv, ndim, index)?;
                 if vt.int_width().is_none() && !vt.is_float() {
                     return Err(err("array element assignment requires a numeric scalar"));
@@ -23818,9 +23886,10 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
-            Ty::Deque(elem) => {
-                let (index, ty) = self.expr(index)?;
-                let index = self.coerce_index(index, ty);
+            (IndexSetStrategy::DequeElem, Ty::Deque(elem)) => {
+                let (iv, ty) = self.expr(index)?;
+                self.cap_check_index(store, IndexPos::Integer, ty, index)?;
+                let index = self.coerce_index(iv, ty);
                 self.check_index_value(vt, elem, true)
                     .map_err(|e| locate(e, span))?;
                 let expected = self.elem_read_ty(elem);
@@ -23833,14 +23902,26 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
-            Ty::Struct(sid) => {
+            (IndexSetStrategy::Dunder, Ty::Struct(sid)) => {
                 let (iv, it) = self.dunder_arg_expr(sid, "__setitem__", 1, index)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (v, vt)])?;
                 Ok(())
             }
-            _ => Err(err(
-                "indexed assignment is only supported on list, dict, and array values",
-            )),
+            // A `bytearray` byte store from an already-evaluated value: the
+            // same rule and runtime call as the single-target store.
+            (IndexSetStrategy::ByteArrayByte, Ty::ByteArray) => {
+                let (iv, it) = self.expr(index)?;
+                self.cap_check_index(store, IndexPos::Integer, it, index)?;
+                let iv = self.coerce_index(iv, it);
+                if vt.int_width().is_none() {
+                    return Err(err("a bytearray element assignment requires an int value"));
+                }
+                let v = self.coerce(v, vt, Ty::I64);
+                self.emit_race_elem(bv, iv, "bytearray element", true, span);
+                self.throwing_call(None, "zap_bytearray_set", vec![bv, iv, v]);
+                Ok(())
+            }
+            (s, t) => unreachable!("the subscript store cell {s:?} does not match {t:?}"),
         }
     }
 
@@ -23856,9 +23937,13 @@ impl<'a> FnLower<'a> {
     ///     a separate follow-up — the removal stays a silent no-op here.)
     fn lower_index_del(&mut self, base: &Expr, index: &Expr) -> Result<(), LowerError> {
         let (bv, bty) = self.expr(base)?;
-        match bty {
-            Ty::List(_) => {
+        // The `del` row of the capability table (#2642) on the container.
+        let strategy = self.index_del_strategy(bty, base)?;
+        let del = SubscriptRow::Del;
+        match (strategy, bty) {
+            (IndexDelStrategy::ListElem, Ty::List(_)) => {
                 let (iv, it) = self.expr(index)?;
+                self.cap_check_index(del, IndexPos::Integer, it, index)?;
                 let iv = self.coerce_index(iv, it);
                 // An out-of-range index raises a catchable IndexError (#383), the
                 // same as a read `xs[i]`, so this must be an `invoke` inside a
@@ -23866,7 +23951,7 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(None, "zap_list_del_at", vec![bv, iv]);
                 Ok(())
             }
-            Ty::Dict(kk, _) => {
+            (IndexDelStrategy::DictKey, Ty::Dict(kk, _)) => {
                 let (kv, kt) = self.expr(index)?;
                 // A bare `K` against an `Optional[K]` key is wrapped (#2496).
                 let (kv, kt) = self.lift_optional_member(kv, kt, kk);
@@ -23884,20 +23969,19 @@ impl<'a> FnLower<'a> {
                 self.key_rt_call(None, format!("zap_dict_del_{}", kk.key_suffix()), cargs, kk);
                 Ok(())
             }
-            Ty::Deque(_) => {
-                let (index, ty) = self.expr(index)?;
-                let index = self.coerce_index(index, ty);
+            (IndexDelStrategy::DequeElem, Ty::Deque(_)) => {
+                let (iv, ty) = self.expr(index)?;
+                self.cap_check_index(del, IndexPos::Integer, ty, index)?;
+                let index = self.coerce_index(iv, ty);
                 self.throwing_call(None, "zap_deque_del", vec![bv, index]);
                 Ok(())
             }
-            Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
+            (IndexDelStrategy::Dunder, Ty::Struct(sid)) => {
                 let (key, key_ty) = self.dunder_arg_expr(sid, "__delitem__", 1, index)?;
                 self.call_dunder(sid, "__delitem__", vec![(bv, bty), (key, key_ty)])?;
                 Ok(())
             }
-            _ => Err(err(
-                "del is only supported on dict and list subscripts (`del d[k]` / `del xs[i]`)",
-            )),
+            (s, t) => unreachable!("the subscript del cell {s:?} does not match {t:?}"),
         }
     }
 
