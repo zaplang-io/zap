@@ -84,6 +84,20 @@ limits bound type growth in the worklists and the number of lowering rounds.
   `src/lower/operators.rs`) all call them; a new overloadable operator is added
   there once. Comparison (`__eq__`/`__cmp__`/`__lt__`) and unary dunders are
   still mapped where they are used.
+- One capability table for protocol operations (#2641, epic #2645,
+  `decisions/lang/2637-capability-table.md`): `crates/sema_types/src/cap.rs`
+  maps an operand `Shape` (a flat vocabulary both type models reach) to
+  `Cap::Lower(strategy)`, `Cap::Reject { code, template }` or `Cap::Defer` for
+  `len` (`len_cap`) and `in` / `not in` (`contains_cap`); index, slice and
+  iteration rows follow (#2642-#2644). Sema reads the cell on the source type
+  (`cap::sema_shape`, `Checker::cap_shape`); lowering repeats the lookup on its
+  concrete ZIR type (`crates/ir/src/lower/capability.rs`: `cap_shape`,
+  `lower_len`; `lower_contains` in `src/lower/operators.rs`) and emits the
+  strategy. Nothing is recorded in the `TypeMap`. In debug builds lowering
+  asserts its shape agrees with sema's recorded type for the operand whenever
+  sema's cell was decided (through `backstop()`), skipping operands the
+  compiler synthesized (rooted at a `$` name). The generated grid in
+  `crates/sema_types/src/cap/tests.rs` pins every `(row, Shape)` cell.
 - The module linker retains stdlib imports for alias resolution and prelude
   discovery. This also covers a module used only in an f-string replacement
   field, which sema and lowering parse from the literal's contents (#2445).
@@ -118,7 +132,7 @@ Workspace members and build gating are in [`Cargo.toml`](../Cargo.toml).
 | Crate (`name`) | Owns | Start here |
 |---|---|---|
 | `syntax` (`zapc_syntax`) | Lexer, parser, AST, source spans, comment/trivia model, `cfg` conditional compilation, generator analysis | `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` |
-| `sema_types` (`zapc_sema_types`) | Source-level type model: the `Ty` the checker infers, enum/struct/interface `*Info` records, pure type ops (`assignable`/`join`/operator dunders) | `src/lib.rs` |
+| `sema_types` (`zapc_sema_types`) | Source-level type model: the `Ty` the checker infers, enum/struct/interface `*Info` records, pure type ops (`assignable`/`join`/operator dunders), the capability table (`cap`, #2641) | `src/lib.rs`, `src/cap.rs` |
 | `sema` (`zapc_sema`) | The type checker: name resolution, local inference (`auto`), declared-type checks; the sema facet of the stdlib module seam | `src/lib.rs`, `src/modules/` |
 | `analysis` (`zapc_analysis`) | Queryable front-end for tooling — runs lex→parse→type-check over one document and exposes it (foundation of the LSP) | `src/lib.rs` |
 | `mono` (`zapc_mono`) | Monomorphization: erases user generics into concrete code before lowering | `src/lib.rs` |

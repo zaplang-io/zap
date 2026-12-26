@@ -19,6 +19,8 @@ path = "src/lib.rs"
 
 [dependencies]
 zapc_syntax = { path = "../syntax" }
+# `ErrorCode` for the capability table's rejection cells (`cap`, #2641). A leaf.
+zapc_diag = { path = "../diag" }
 # The closed numeric-array element dtype (`Dtype`) is shared with the ZIR, so
 # the first-class `array[dtype]` sema type (#2291, RFC #2290) reuses it rather
 # than duplicating the enum. `ir_core` is a dependency-free leaf crate, so this

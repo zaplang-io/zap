@@ -21,6 +21,8 @@ use zapc_syntax::span::Span;
 /// [`Ty::List`]). Downstream names it as `zapc_sema_types::Dtype`.
 pub use zapc_ir_core::Dtype;
 
+pub mod cap;
+
 /// The distinct families of opaque streaming-crypto contexts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CryptoCtxKind {

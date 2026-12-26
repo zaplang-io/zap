@@ -83,6 +83,10 @@ mod arrays;
 // First-class exception values (#2070).
 mod exceptions;
 
+/// Lowering's side of the capability table (`zapc_sema_types::cap`, #2641):
+/// `cap_shape`, the agreement assertion, `len`.
+mod capability;
+
 /// Interns anonymous tuple layouts (D-0049). A tuple is a by-value aggregate laid
 /// out like an anonymous struct (positional order), so it reuses the struct
 /// machinery: each distinct element-type sequence gets one [`Ty::Struct`] id,
@@ -11805,6 +11809,9 @@ impl<'a> FnLower<'a> {
                         // at the probed value (#2558); any other operator
                         // error at the expression.
                         let at = if matches!(op, AstBin::In | AstBin::NotIn) {
+                            // The container itself is checked against the
+                            // capability table at the right operand (#2641).
+                            self.cap_check_contains(lt, rt, rhs)?;
                             expr_span(lhs)
                         } else {
                             *span
@@ -11858,6 +11865,9 @@ impl<'a> FnLower<'a> {
                 if rest.len() == 1 {
                     let (lv, lt) = self.expr(first)?;
                     let (rv, rt) = self.expr(&rest[0].1)?;
+                    if matches!(rest[0].0, AstBin::In | AstBin::NotIn) {
+                        self.cap_check_contains(lt, rt, &rest[0].1)?;
+                    }
                     if matches!(lt, Ty::Array(..)) || matches!(rt, Ty::Array(..)) {
                         return self.binop(rest[0].0, lv, lt, rv, rt).map_err(locate);
                     }
@@ -11871,6 +11881,9 @@ impl<'a> FnLower<'a> {
                 let last = rest.len() - 1;
                 for (i, (op, rhs)) in rest.iter().enumerate() {
                     let (rv, rt) = self.expr(rhs)?;
+                    if matches!(op, AstBin::In | AstBin::NotIn) {
+                        self.cap_check_contains(prev_t, rt, rhs)?;
+                    }
                     let (cv, ct) = self.binop(*op, prev_v, prev_t, rv, rt).map_err(locate)?;
                     let cb = self.truthy(cv, ct);
                     self.store(slot, cb);
@@ -13406,11 +13419,20 @@ impl<'a> FnLower<'a> {
                 return Ok((self.iconst(NONE_TY, 0), NONE_TY));
             }
             if fname == "len" {
-                if args.len() != 1 {
-                    return Err(err("len() takes exactly one argument"));
+                // Sema checks the arity (`cap::LEN_ARITY`, #2622); this is
+                // the backstop.
+                if args.len() != zapc_sema_types::cap::LEN_ARITY {
+                    return Err(backstop(
+                        "len() arity",
+                        err("len() takes exactly one argument"),
+                    ));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                return self.lower_len(v, vt, expr_span(&args[0].value));
+                // A `len(x)` the compiler synthesized (`key=len` ->
+                // `len($heap_key_item)`) carries an unrelated source span: no
+                // agreement check.
+                let source = !capability::is_synthesized_operand(&args[0].value);
+                return self.lower_len(v, vt, expr_span(&args[0].value), source);
             }
             // hash_combine(acc, h) -> int (#1064): fold one field hash into an
             // accumulator for a hand-written `__hash__`, via the same
@@ -22783,99 +22805,6 @@ impl<'a> FnLower<'a> {
             return (v, phys);
         }
         (self.coerce(v, phys, read), read)
-    }
-
-    fn lower_len(&mut self, v: Value, vt: Ty, span: Span) -> Result<(Value, Ty), LowerError> {
-        // `len(e)` on an exception value (#2070) is the length of its message.
-        if self.exc_view_class(vt).is_some() {
-            let m = self.exc_message(v);
-            return self.lower_len(m, Ty::Ptr, span);
-        }
-        // `len(n)` on a null built-in reference (a non-`Optional`
-        // `str`/`list`/`dict`/… field left unset) raises a located
-        // `NullReferenceError` instead of a SIGSEGV (#1489/#1493): `len`
-        // dereferences the object header to read its length. The strview
-        // / user-`__len__` (`Ty::Struct`) cases below are not built-in
-        // references, so `builtin_ref_owner` returns `None` for them.
-        if let Some(owner) = Self::builtin_ref_owner(&vt) {
-            self.null_deref_guard(v, NullDerefSite::BuiltinLen, None, Some(owner), span);
-        }
-        // `len(v)` on a borrowed `strview` (#1082): the codepoint count of
-        // the borrowed range, with no owned allocation. Intercepted before
-        // the struct `__len__` path (a strview has no user dunders).
-        if let Ty::Struct(sid) = vt {
-            if self.is_strview_sid(sid) {
-                // `len(strview)` = codepoint count of the borrowed range.
-                let (base, off, len) = self.strview_fields(v);
-                let d = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(d),
-                    func: "zap_strview_cp_count".to_string(),
-                    args: vec![base, off, len],
-                });
-                return Ok((d, Ty::I64));
-            }
-            if self.is_bytesview_sid(sid) {
-                // `len(bytesview)` = byte count = the length field (I#337).
-                let (_base, _off, len) = self.view_fields(v, sid);
-                return Ok((len, Ty::I64));
-            }
-        }
-        // `len((a, b, c))` is the tuple's static arity (#2172): a fixed
-        // tuple is a statically-sized aggregate, so its length is a
-        // compile-time constant. Recognized before the generic struct
-        // `__len__` dispatch below — a tuple has no `__len__` and no
-        // `ctx.names` entry, so that path would panic.
-        if let Ty::Struct(sid) = vt {
-            if let Some(fields) = self.plain_tuple_fields(sid) {
-                return Ok((self.iconst(Ty::I64, fields.len() as i64), Ty::I64));
-            }
-        }
-        // Size overloading (D-0047): `len(a)` -> `a.__len__()`.
-        if let Ty::Struct(sid) = vt {
-            return self.call_dunder(sid, "__len__", vec![(v, vt)]);
-        }
-        let func = match vt {
-            Ty::List(_) => "zap_list_len",
-            // A variadic `tuple[T]` (#1461) is a frozen list buffer.
-            Ty::VarTuple(_) => "zap_list_len",
-            Ty::Dict(..) => "zap_dict_len",
-            Ty::Set(_) => "zap_set_len",
-            Ty::Heap(_) => "zap_heap_len",
-            Ty::Deque(_) => "zap_deque_len",
-            Ty::OSet(_) => "zap_oset_len",
-            Ty::Array(..) => "zap_array_len",
-            // `len(str)` is the Unicode **codepoint** count (D-0025,
-            // #284/#374/B6), consistent with codepoint indexing/slicing/
-            // iteration — so `len("héllo") == 5`, not the byte length.
-            // `str` is the sema-level `Ty::Ptr` here; `bytes` is the
-            // distinct `Ty::Bytes` arm below and stays a byte count.
-            Ty::Ptr => "zap_str_len_cp",
-            // `bytes`: byte count (I#337). `zap_str_len` returns the
-            // ZapStr length, which is the byte count for a `bytes`.
-            Ty::Bytes => "zap_str_len",
-            // `bytearray`: byte count (#1385).
-            Ty::ByteArray => "zap_bytearray_len",
-            Ty::Range => "zap_range_len",
-            _ => {
-                return Err(err(
-                    "len() expects a list, dict, set, heap, deque, oset, array, str, \
-                     bytes, bytearray, or range",
-                ))
-            }
-        };
-        if vt == Ty::Range {
-            let d = self.new_value(Ty::I64);
-            self.throwing_call(Some(d), func, vec![v]);
-            return Ok((d, Ty::I64));
-        }
-        let d = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(d),
-            func: func.to_string(),
-            args: vec![v],
-        });
-        Ok((d, Ty::I64))
     }
 
     fn lower_index_get(

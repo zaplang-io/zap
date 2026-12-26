@@ -1610,13 +1610,16 @@ def main():
     }
 
     #[test]
-    fn len_diagnostic_lists_range() {
-        let errors = lower_errs("def main():\n    print(len(42))\n");
+    fn len_diagnostic_comes_from_the_capability_table() {
+        // `len` of a scalar is the table's Reject cell (#2641): located at the
+        // operand, named with a source type even without sema.
+        let errors =
+            crate::without_backstop_assertions(|| lower_errs("def main():\n    print(len(42))\n"));
         assert!(
             errors
                 .iter()
-                .any(|error| error.message.contains("or range")),
-            "expected range in the len diagnostic: {errors:?}"
+                .any(|error| error.message == "int64 has no len()" && error.span.is_some()),
+            "expected the located table diagnostic: {errors:?}"
         );
     }
 

@@ -693,6 +693,52 @@ def c13_main():
     print(http.body(resp))
     print(len(http.redirects(resp)))
 
+# === case: http_redirect_chain ===
+# Golden fixture: http.redirects() is a list[str] (#2638). Three hops on one
+# ephemeral port: /a -> 302 /b -> 302 /c -> 200. The redirect chain holds the
+# two resolved targets in order; it is iterated, indexed, measured and probed
+# with `in` as a real list (it used to lower as a str, so iteration and
+# indexing ran string code on the list). Only the paths are printed, so the
+# ephemeral port never appears.
+
+def c86_serve(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c1 = net.accept(l)
+    http.read_request(c1)
+    http.respond(c1, 302, "", {"Location": "/b"})
+    net.close_conn(c1)
+    auto c2 = net.accept(l)
+    http.read_request(c2)
+    http.respond(c2, 302, "", {"Location": "/c"})
+    net.close_conn(c2)
+    auto c3 = net.accept(l)
+    http.read_request(c3)
+    http.respond(c3, 200, "end")
+    net.close_conn(c3)
+    net.close_listener(l)
+
+def c86_main():
+    auto portch = channel[int64]()
+    spawn c86_serve(portch)
+    auto port = <-portch
+    auto resp = http.get(http.url("127.0.0.1", port, "/a"))
+    print(http.status(resp))
+    print(http.body(resp))
+    list[str] chain = http.redirects(resp)
+    print(len(chain))
+    print(len(http.redirects(resp)))
+    for u in chain:
+        print(u.endswith("/b"), u.endswith("/c"))
+    print(chain[0].endswith("/b"))
+    print(chain[1].endswith("/c"))
+    print(chain[-1].endswith("/c"))
+    print(chain[0] in chain, "nope" in chain, "nope" not in chain)
+    int64 n = 0
+    for u in http.redirects(resp):
+        n += len(u)
+    print(n == len(chain[0]) + len(chain[1]))
+
 # === case: http_redirect_credential_scope ===
 # Golden fixture: sensitive request headers (Authorization / Cookie) are dropped
 # when a redirect crosses origins, and kept when it does not (#1976).
@@ -3047,6 +3093,8 @@ def main():
     c66_main()
     print("== case: http_redirect ==")
     c13_main()
+    print("== case: http_redirect_chain ==")
+    c86_main()
     print("== case: http_redirect_credential_scope ==")
     c14_main()
     print("== case: http_req_header_multi ==")

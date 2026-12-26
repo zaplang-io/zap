@@ -188,6 +188,18 @@ direct-/direct
 200
 arrived
 1
+== case: http_redirect_chain ==
+200
+end
+2
+2
+True False
+False True
+True
+True
+True
+True False True
+True
 == case: http_redirect_credential_scope ==
 cross-origin
 first-hop auth=[Bearer SECRET] cookie=[sid=1]

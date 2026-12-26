@@ -263,7 +263,8 @@ fn lower(
         ),
         // redirect-following accessors (#987): pure reads on the response handle.
         "final_url" => call_ret(lowerer, "zap_http_final_url", a, Ty::Ptr, false),
-        "redirects" => call_ret(lowerer, "zap_http_redirects", a, Ty::Ptr, false),
+        // redirects(resp) -> list[str] (#2638): the runtime ZapList of hop URLs.
+        "redirects" => call_ret(lowerer, "zap_http_redirects", a, Ty::List(Elem::Ptr), false),
         // Builds a bounded URL buffer; raises a catchable `MemoryError` on
         // allocation failure (#1581), so it needs an unwind edge inside a `try`.
         "url" => call_ret(lowerer, "zap_http_url", a, Ty::Ptr, true),

@@ -373,7 +373,7 @@ fn lower_search(
     });
 
     lowerer.position(length);
-    let (len, _) = lowerer.lower_len(seq.value, seq.ty, seq.arg.span)?;
+    let (len, _) = lowerer.lower_len(seq.value, seq.ty, seq.arg.span, false)?;
     call_void(lowerer, "zap_bisect_validate_length", vec![len], true);
     lowerer.store(high_slot, len);
     lowerer.set_term(Term::Br(test));

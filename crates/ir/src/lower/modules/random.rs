@@ -698,7 +698,7 @@ impl Population {
     }
 
     pub(super) fn len(&self, lowerer: &mut FnLower) -> Result<Value, LowerError> {
-        Ok(lowerer.lower_len(self.value, self.ty, self.span)?.0)
+        Ok(lowerer.lower_len(self.value, self.ty, self.span, false)?.0)
     }
 
     pub(super) fn get(&self, lowerer: &mut FnLower, index: Value) -> Result<Value, LowerError> {

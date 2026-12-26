@@ -23,6 +23,12 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     cg.declare_rt("zap_range_len", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_range_get", &[p.into(), i.into()], Some(i.into()));
+    // `x in range(...)` for an integer probe (#2641).
+    cg.declare_rt(
+        "zap_range_contains",
+        &[p.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
     for (suffix, value) in [
         ("i64", i.into()),
         ("ptr", p.into()),
