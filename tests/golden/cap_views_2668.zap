@@ -164,7 +164,7 @@ def c4_main():
     print(v[None:None:-1], v[::3], v[::100], v[100::-1], len(v[4:1:2]))
     int64 k = -2
     print(v[::k], v[::-k], v[1:6:k], v[6:1:k])
-    print(v[::2].upper(), v[::-1][0], len(v[::2]), v[::2] == "él ö")
+    print(v[::2] + "!", v[::-1][0], len(v[::2]), v[::2] == "él ö")
     strview unit = v[1:3:1]
     print(unit.to_str(), v[::None].to_str(), v[2:].view(1).to_str())
     str emoji = "a😀b€c"
