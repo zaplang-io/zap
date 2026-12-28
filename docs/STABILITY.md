@@ -281,9 +281,11 @@ not supported — it may change in **any** release, including a PATCH:
   `decisions/lang/1082-borrowed-bytes-strview.md`) — **Experimental**. A non-owning
   view over an existing `str`'s or `bytes`'s storage for read-only consumers
   (`dict.get`/`in`, hash, `==`, `startswith`/`endswith`/`contains`, `len`,
-  `to_str`/`to_bytes`), created with `s.view()` / `s.view(lo, hi)` (codepoint
+  `to_str`/`to_bytes`; and, with the owning type's rules, `v[i]`, iteration,
+  `int in bytesview`, and `str(v)` / `bytes(v)`, #2668, #2676–#2678), created with `s.view()` / `s.view(lo, hi)` (codepoint
   bounds) or `b.view()` / `b.view(lo, hi)` (byte bounds, I#337) and sub-viewed with
-  `v.view(...)`. It allocates nothing and copies nothing, and is affine: a view may
+  `v.view(...)` or `v[lo:hi]`. A stepped slice `v[a:b:k]` is an owned copy
+  (#2670); otherwise it allocates nothing and copies nothing, and is affine: a view may
   not be a struct field, module global, collection element, or function return type
   (`ZAP5135`). **Adding the types reserves the keywords `strview` and `bytesview`**
   (previously ordinary identifiers; pre-1.0 this needs no deprecation window, §2).

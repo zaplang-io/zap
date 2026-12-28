@@ -14,7 +14,9 @@ superseded-by:
 **Status:** Accepted (Discussion #2637, epic #2645). CAP-1 (#2641) lands the
 module and the `len` / `in` rows; CAP-2 (#2642) the subscript load / store /
 `del` rows; CAP-3 (#2643) the slice load / store rows; CAP-4 (#2644) the
-iteration and collection element support rows.
+iteration and collection element support rows. The borrowed-view cells were
+amended by decisions/lang/2668-view-index-slice-iter.md (#2668, #2670, #2676,
+#2677).
 
 ## Decision
 
@@ -59,7 +61,7 @@ exception or interface (a generic type variable) is `Dynamic`.
 | `Str` | `zap_str_len_cp` (codepoints) | substring search |
 | `Bytes` | `zap_str_len` (bytes) | int byte value or `bytes` subsequence |
 | `ByteArray` | `zap_bytearray_len` | int byte value (new) |
-| `StrView` / `BytesView` | codepoint count / length field | substring over the borrowed bytes (new) |
+| `StrView` / `BytesView` | codepoint count / length field | substring over the borrowed bytes (new); a `bytesview` also takes an int byte value, like `bytes` (#2677) |
 | `List` | `zap_list_len` | `==` scan |
 | `VarTuple` | `zap_list_len` | `==` scan of the frozen buffer (new) |
 | `Tuple` | static arity | per-field `==` |
@@ -110,7 +112,7 @@ constant index and a dunder argument are left to assignability in code.
 | `Tuple` | constant field (ZAP4050 / ZAP4051 in code) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
 | `Struct` / `Exception` | `__getitem__`, else **Reject** ZAP4071 | `__setitem__`, else **Reject** ZAP4071 | `__delitem__`, else **Reject** ZAP4071 |
 | `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 | **Reject** ZAP4102 |
-| `StrView` / `BytesView` | **Reject** ZAP4024 (not supported yet, #2655) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
+| `StrView` / `BytesView` | the window's codepoint `char` / byte `int64`, read in place (#2668) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
 | `Set` / `OSet` / `Heap` / `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4024 | **Reject** ZAP4024 | **Reject** ZAP4024 |
 | `Iface` / `Dynamic` | `Defer` | `Defer` | `Defer` |
 
@@ -148,7 +150,7 @@ table.
 | `VarTuple` | `zap_list_slice`, relabelled `tuple[T, ...]` | **Reject** ZAP4024 (immutable) |
 | `Array` | a view: `zap_array_slice` (1-D unit) or `zap_array_slice_axis` | **Reject** ZAP4024 (not supported yet) |
 | `Tuple` | the kept fields, chosen at compile time (constant bounds, ZAP4051) | **Reject** ZAP4024 (immutable) |
-| `StrView` / `BytesView` | `Unit`: a sub-view (`v.view(lo, hi)`); `Stepped`: **Reject** ZAP4024 | **Reject** ZAP4024 (immutable) |
+| `StrView` / `BytesView` | `Unit`: a sub-view (`v.view(lo, hi)`); `Stepped`: an owned `str` / `bytes` copy (#2670) | **Reject** ZAP4024 (immutable) |
 | `Range` | **Reject** ZAP4024 (not supported yet, #2662) | **Reject** ZAP4024 (immutable) |
 | `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 |
 | `Struct` / `Exception` | **Reject** ZAP4071 (no slice objects, #1391) | **Reject** ZAP4071 |
@@ -190,7 +192,7 @@ defines `__iter__`, or `__next__` itself (D-0048), or it is an `Iterator[T]` /
 | `Tuple` | fields materialized into a list | the shared field type (a mixed tuple is ZAP4070, #2172) |
 | `Struct` / `Iface` | `__iter__` + `__next__` if iterable, else **Reject** ZAP4070 | `__next__`'s `T` |
 | `Optional` | **Reject** ZAP4070 (unwrap first) | |
-| `StrView` / `BytesView` | **Reject** ZAP4070 (convert first) | |
+| `StrView` / `BytesView` | the window, walked in place (#2676) | `char` / `int64` |
 | `Exception` | **Reject** ZAP4070 (not a container, #2664) | |
 | `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4070 | |
 | `Array` | `Defer`: **undecided** (#2627); sema accepts with an `Unknown` element, lowering reports it | |

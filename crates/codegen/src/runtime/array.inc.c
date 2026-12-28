@@ -6619,6 +6619,116 @@ int64_t zap_bytesview_sub_len(void *bp, int64_t voff, int64_t vlen, int64_t noff
     return end > noff ? end - noff : 0;
 }
 
+/* ---- reading a view's window (#2668, #2670, #2677) ----------------------- */
+/* A view reads its window `[off, off+len)` of the backing with the OWNING    */
+/* type's rules: a `strview` by codepoint like `str`, a `bytesview` by byte   */
+/* like `bytes`. Indexing and the byte probe read in place; a stepped slice   */
+/* copies the selected elements into a fresh owned value (a view has no       */
+/* stride). Each entry point re-reads `backing->data` after any allocation.  */
+
+/* v[i] on a strview -> char. Negative indices count from the window's end;
+ * out of range raises a catchable IndexError, the `str` message. */
+int32_t zap_strview_index(void *bp, int64_t off, int64_t len, int64_t idx) {
+    int64_t count = zap_strview_cp_count(bp, off, len);
+    if (idx < 0) {
+        idx += count;
+    }
+    if (idx < 0 || idx >= count) {
+        zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new("string index out of range", 25));
+    }
+    const unsigned char *d = (const unsigned char *)((const ZapStr *)bp)->data + off;
+    int64_t i = 0;
+    for (int64_t k = 0; k < idx; k++) {
+        i += zap_utf8_width(d[i]);
+    }
+    return zap_utf8_decode(d, i, zap_utf8_width(d[i]));
+}
+
+/* v[i] on a bytesview -> the byte as an int64 in 0..=255. Negative indices
+ * count from the window's end; out of range raises a catchable IndexError,
+ * the `bytes` message. */
+int64_t zap_bytesview_index(void *bp, int64_t off, int64_t len, int64_t idx) {
+    if (idx < 0) {
+        idx += len;
+    }
+    if (idx < 0 || idx >= len) {
+        const char *m = "bytes index out of range";
+        zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    return (int64_t)(unsigned char)((const ZapStr *)bp)->data[off + idx];
+}
+
+/* `x in v` for an integer `x` on a bytesview: does the byte value occur in the
+ * window? A value outside 0..=255 never does (the `int in bytes` rule). */
+int64_t zap_bytesview_has_byte(void *bp, int64_t off, int64_t len, int64_t byte) {
+    if (byte < 0 || byte > 255 || len <= 0) {
+        return 0;
+    }
+    const char *d = ((const ZapStr *)bp)->data + off;
+    return memchr(d, (int)byte, (size_t)len) != NULL ? 1 : 0;
+}
+
+/* The (start, stop, step) of a Python slice over `n` elements, `zap_str_slice`
+ * rules: a zero step raises a catchable ValueError; an omitted bound defaults
+ * by the step's sign. */
+static int64_t zap_view_slice_bounds(int64_t n, int64_t lo, int64_t hi, int64_t step,
+                                     int64_t has_lo, int64_t has_hi, int64_t has_step,
+                                     int64_t *start, int64_t *stop) {
+    int64_t st = has_step ? step : 1;
+    if (st == 0) {
+        const char *m = "slice step cannot be zero";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    if (st > 0) {
+        *start = has_lo ? zap_slice_pos(lo, n) : 0;
+        *stop = has_hi ? zap_slice_pos(hi, n) : n;
+    } else {
+        *start = has_lo ? zap_slice_neg(lo, n) : n - 1;
+        *stop = has_hi ? zap_slice_neg(hi, n) : -1;
+    }
+    return st;
+}
+
+/* v[lo:hi:step] on a strview -> an owned str of the selected codepoints of
+ * the window (the `str` slice rules by codepoint). */
+void *zap_strview_slice(void *bp, int64_t off, int64_t len, int64_t lo, int64_t hi, int64_t step,
+                        int64_t has_lo, int64_t has_hi, int64_t has_step) {
+    int64_t n = zap_strview_cp_count(bp, off, len);
+    int64_t start, stop;
+    int64_t st = zap_view_slice_bounds(n, lo, hi, step, has_lo, has_hi, has_step, &start, &stop);
+    /* The selection never exceeds the window's bytes. Allocate first, then
+     * read the backing. */
+    char *buf = (char *)zap_buf(len > 0 ? len : 1);
+    const unsigned char *d = (const unsigned char *)((const ZapStr *)bp)->data + off;
+    int64_t outlen = 0;
+    for (int64_t k = start; (st > 0) ? (k < stop) : (k > stop); k += st) {
+        int64_t i = 0;
+        for (int64_t j = 0; j < k; j++) {
+            i += zap_utf8_width(d[i]);
+        }
+        int w = zap_utf8_width(d[i]);
+        memcpy(buf + outlen, d + i, (size_t)w);
+        outlen += w;
+    }
+    return zap_str_adopt(buf, outlen);
+}
+
+/* v[lo:hi:step] on a bytesview -> owned bytes of the selected bytes of the
+ * window (the `bytes` slice rules). */
+void *zap_bytesview_slice(void *bp, int64_t off, int64_t len, int64_t lo, int64_t hi,
+                          int64_t step, int64_t has_lo, int64_t has_hi, int64_t has_step) {
+    int64_t start, stop;
+    int64_t st =
+        zap_view_slice_bounds(len, lo, hi, step, has_lo, has_hi, has_step, &start, &stop);
+    char *buf = (char *)zap_buf(len > 0 ? len : 1);
+    const char *d = ((const ZapStr *)bp)->data + off;
+    int64_t outlen = 0;
+    for (int64_t k = start; (st > 0) ? (k < stop) : (k > stop); k += st) {
+        buf[outlen++] = d[k];
+    }
+    return zap_str_adopt(buf, outlen);
+}
+
 /* find(sub): codepoint index of the first match, or -1. */
 int64_t zap_str_find(void *sp, void *subp) {
     const ZapStr *s = (const ZapStr *)sp;

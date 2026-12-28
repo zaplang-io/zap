@@ -3150,6 +3150,41 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 &[p.into(), i.into(), i.into()],
                 Some(p.into()),
             );
+            // Reading a view's window in place (#2668, #2677) and copying a
+            // stepped slice of it out (#2670). The index and slice entry points
+            // raise (IndexError / ValueError), so lowering `invoke`s them.
+            self.declare_rt(
+                "zap_strview_index",
+                &[p.into(), i.into(), i.into(), i.into()],
+                Some(c.into()),
+            );
+            self.declare_rt(
+                "zap_bytesview_index",
+                &[p.into(), i.into(), i.into(), i.into()],
+                Some(i.into()),
+            );
+            self.declare_rt(
+                "zap_bytesview_has_byte",
+                &[p.into(), i.into(), i.into(), i.into()],
+                Some(i.into()),
+            );
+            for f in ["zap_strview_slice", "zap_bytesview_slice"] {
+                self.declare_rt(
+                    f,
+                    &[
+                        p.into(),
+                        i.into(),
+                        i.into(),
+                        i.into(),
+                        i.into(),
+                        i.into(),
+                        i.into(),
+                        i.into(),
+                        i.into(),
+                    ],
+                    Some(p.into()),
+                );
+            }
             self.declare_rt(
                 "zap_strview_hash",
                 &[p.into(), i.into(), i.into()],

@@ -268,8 +268,13 @@ pub enum ContainsStrategy {
     /// Substring search `zap_str_contains` (#284). A `char` probe is first
     /// normalized to its one-codepoint `str` (#2541).
     Substring,
-    /// Substring search over a borrowed view, `zap_strview_contains` (#2641).
+    /// Substring search over a borrowed `strview`, `zap_strview_contains`
+    /// (#2641).
     ViewSubstring,
+    /// `bytesview`: a byte-value scan of the window for an integer probe,
+    /// `zap_bytesview_has_byte` (#2677); `zap_strview_contains` for a `bytes`
+    /// / `bytesview` subsequence probe. The `bytes` rule over a window.
+    BytesViewProbe,
     /// `bytes`: a byte-value scan for an integer probe, `zap_str_contains`
     /// for a `bytes` subsequence probe (#1355).
     BytesProbe,
@@ -338,7 +343,8 @@ pub fn contains_cap(
     use ContainsStrategy::*;
     match shape {
         Shape::Str => Cap::Lower(Substring),
-        Shape::StrView | Shape::BytesView => Cap::Lower(ViewSubstring),
+        Shape::StrView => Cap::Lower(ViewSubstring),
+        Shape::BytesView => Cap::Lower(BytesViewProbe),
         Shape::Bytes => Cap::Lower(BytesProbe),
         Shape::ByteArray => Cap::Lower(ByteArrayScan),
         Shape::Range => Cap::Lower(RangeProbe),
@@ -429,6 +435,12 @@ pub enum IndexGetStrategy {
     StrCodepoint,
     /// `zap_bytes_index`: the byte at a byte index, as an `int64` (I#337).
     BytesByte,
+    /// `zap_strview_index`: the `char` at a codepoint index of a `strview`'s
+    /// window, read in place (#2668).
+    StrViewCodepoint,
+    /// `zap_bytesview_index`: the byte at a byte index of a `bytesview`'s
+    /// window, as an `int64`, read in place (#2668).
+    BytesViewByte,
     /// `zap_bytearray_get` (#1385).
     ByteArrayByte,
     /// `zap_range_get`.
@@ -447,9 +459,8 @@ impl IndexGetStrategy {
     pub fn index_pos(self) -> IndexPos {
         use IndexGetStrategy::*;
         match self {
-            ListElem | DequeElem | StrCodepoint | BytesByte | ByteArrayByte | RangeElem => {
-                IndexPos::Integer
-            }
+            ListElem | DequeElem | StrCodepoint | BytesByte | StrViewCodepoint | BytesViewByte
+            | ByteArrayByte | RangeElem => IndexPos::Integer,
             ArrayIndex => IndexPos::ArrayAxes,
             DictKey => IndexPos::Key,
             TupleField => IndexPos::ConstField,
@@ -530,12 +541,6 @@ const INDEX_NOT_SUBSCRIPTABLE: Reject = Reject {
     template: "a value of type {ty} is not subscriptable",
 };
 
-const INDEX_VIEW: Reject = Reject {
-    code: ErrorCode::ZAP4024,
-    template: "indexing a {ty} is not supported yet: convert it first \
-               (`str(v)` / `bytes(v)`) (#2642)",
-};
-
 const SET_NO_SETITEM: Reject = Reject {
     code: ErrorCode::ZAP4071,
     template: "type '{ty}' does not support item assignment: it must define \
@@ -612,9 +617,11 @@ pub fn index_get_container_cap(shape: Shape, has_getitem: bool) -> Cap<IndexGetS
         Shape::Struct | Shape::Exception if has_getitem => Cap::Lower(Dunder),
         Shape::Struct | Shape::Exception => Cap::Reject(INDEX_NO_GETITEM),
         Shape::Optional => Cap::Reject(INDEX_OPTIONAL),
-        // A view's layout is a tuple-like record; reading "field 0" of it was
-        // a silent miscompile (#2642).
-        Shape::StrView | Shape::BytesView => Cap::Reject(INDEX_VIEW),
+        // A view reads its window in place, with the owning type's element
+        // (#2668). (Its layout is a tuple-like record: reading "field 0" of it
+        // was the #2655 miscompile, so a view never falls to `TupleField`.)
+        Shape::StrView => Cap::Lower(StrViewCodepoint),
+        Shape::BytesView => Cap::Lower(BytesViewByte),
         Shape::Set
         | Shape::OSet
         | Shape::Heap
@@ -854,6 +861,12 @@ pub enum SliceGetStrategy {
     StrViewSub,
     /// A narrower `bytesview` over the same backing, by byte (#337).
     BytesViewSub,
+    /// `zap_strview_slice`: a stepped slice of a `strview`'s window, an owned
+    /// `str` copy by codepoint (#2670). A view has no stride.
+    StrViewCopy,
+    /// `zap_bytesview_slice`: a stepped slice of a `bytesview`'s window, an
+    /// owned `bytes` copy by byte (#2670).
+    BytesViewCopy,
 }
 
 impl SliceGetStrategy {
@@ -907,13 +920,6 @@ const SLICE_RANGE: Reject = Reject {
                (`list(r)[a:b]`) (#2662)",
 };
 
-const SLICE_VIEW_STEP: Reject = Reject {
-    code: ErrorCode::ZAP4024,
-    template: "a stepped slice of a {ty} is not supported: a view is a contiguous \
-               window of its backing; materialize it first (`v.to_str()[a:b:k]` / \
-               `v.to_bytes()[a:b:k]`)",
-};
-
 const SLICE_SET_IMMUTABLE: Reject = Reject {
     code: ErrorCode::ZAP4024,
     template: "a value of type {ty} is immutable and does not support slice \
@@ -964,7 +970,10 @@ pub fn slice_get_container_cap(shape: Shape, form: SliceForm) -> Cap<SliceGetStr
         Shape::Tuple => Cap::Lower(TupleStatic),
         Shape::StrView if form == SliceForm::Unit => Cap::Lower(StrViewSub),
         Shape::BytesView if form == SliceForm::Unit => Cap::Lower(BytesViewSub),
-        Shape::StrView | Shape::BytesView => Cap::Reject(SLICE_VIEW_STEP),
+        // A view is one contiguous window with no stride, so a stepped slice
+        // copies the selected elements out (#2670).
+        Shape::StrView => Cap::Lower(StrViewCopy),
+        Shape::BytesView => Cap::Lower(BytesViewCopy),
         Shape::Optional => Cap::Reject(SLICE_OPTIONAL),
         Shape::Struct | Shape::Exception => Cap::Reject(SLICE_STRUCT),
         Shape::Range => Cap::Reject(SLICE_RANGE),
@@ -1137,6 +1146,12 @@ pub enum IterStrategy {
     StrCodepoints,
     /// `bytes` iterates its bytes as `int64`s in 0..=255 (#1349).
     BytesBytes,
+    /// A `strview` iterates the `char`s of its window, walking the backing's
+    /// UTF-8 in place from the window's start to its end (#2676).
+    StrViewCodepoints,
+    /// A `bytesview` iterates the bytes of its window as `int64`s, in place
+    /// (#2676).
+    BytesViewBytes,
     /// `bytearray` iterates its bytes as `int64`s in 0..=255 (#1385).
     ByteArrayBytes,
     /// A `range` value: `zap_range_len` / `zap_range_get` by index.
@@ -1179,8 +1194,8 @@ impl IterStrategy {
             ListIndexed | VarTupleIndexed | SetSnapshot | HeapSnapshot | DequeSnapshot
             | OSetSnapshot => IterElem::Payload,
             DictKeys => IterElem::DictKey,
-            BytesBytes | ByteArrayBytes | RangeIndexed => IterElem::Int64,
-            StrCodepoints => IterElem::Char,
+            BytesBytes | BytesViewBytes | ByteArrayBytes | RangeIndexed => IterElem::Int64,
+            StrCodepoints | StrViewCodepoints => IterElem::Char,
             TupleFields => IterElem::Fields,
             Protocol => IterElem::Next,
         }
@@ -1197,12 +1212,6 @@ const ITER_OPTIONAL: Reject = Reject {
     code: ErrorCode::ZAP4070,
     template: "type '{ty}' is not iterable: the value may be None, so unwrap it \
                first (`match`, `.unwrap()`, or narrow with `if x is not None:`)",
-};
-
-const ITER_VIEW: Reject = Reject {
-    code: ErrorCode::ZAP4070,
-    template: "type '{ty}' is not iterable yet: convert it first (`v.to_str()` / \
-               `v.to_bytes()`) (#2644)",
 };
 
 const ITER_EXCEPTION: Reject = Reject {
@@ -1245,8 +1254,9 @@ pub fn iter_cap(shape: Shape, iterable: bool) -> Cap<IterStrategy> {
         Shape::Struct | Shape::Iface if iterable => Cap::Lower(Protocol),
         Shape::Struct | Shape::Iface => Cap::Reject(ITER_NOT_ITERABLE),
         Shape::Optional => Cap::Reject(ITER_OPTIONAL),
-        // A view's layout is a tuple-like record with no iterator (#2644).
-        Shape::StrView | Shape::BytesView => Cap::Reject(ITER_VIEW),
+        // A view iterates its window in place, like its owning type (#2676).
+        Shape::StrView => Cap::Lower(StrViewCodepoints),
+        Shape::BytesView => Cap::Lower(BytesViewBytes),
         // An exception value's layout is a tuple-table record, not a struct
         // with an iterator: before the table, lowering indexed past the end of
         // its struct names and panicked (#2664).

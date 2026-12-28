@@ -22,7 +22,8 @@ fn expected_iter(shape: Shape, iterable: bool) -> Cap<IterStrategy> {
         Shape::Str => Cap::Lower(StrCodepoints),
         Shape::Bytes => Cap::Lower(BytesBytes),
         Shape::ByteArray => Cap::Lower(ByteArrayBytes),
-        Shape::StrView | Shape::BytesView => Cap::Reject(ITER_VIEW),
+        Shape::StrView => Cap::Lower(StrViewCodepoints),
+        Shape::BytesView => Cap::Lower(BytesViewBytes),
         Shape::List => Cap::Lower(ListIndexed),
         Shape::VarTuple => Cap::Lower(VarTupleIndexed),
         Shape::Tuple => Cap::Lower(TupleFields),
@@ -122,6 +123,8 @@ fn every_iteration_strategy_names_its_element() {
         (DictKeys, IterElem::DictKey),
         (StrCodepoints, IterElem::Char),
         (BytesBytes, IterElem::Int64),
+        (StrViewCodepoints, IterElem::Char),
+        (BytesViewBytes, IterElem::Int64),
         (ByteArrayBytes, IterElem::Int64),
         (RangeIndexed, IterElem::Int64),
         (TupleFields, IterElem::Fields),
@@ -175,11 +178,6 @@ fn iteration_reject_messages_are_pinned() {
         ITER_OPTIONAL.render("Optional[list[int64]]"),
         "type 'Optional[list[int64]]' is not iterable: the value may be None, so \
          unwrap it first (`match`, `.unwrap()`, or narrow with `if x is not None:`)"
-    );
-    assert_eq!(
-        ITER_VIEW.render("strview"),
-        "type 'strview' is not iterable yet: convert it first (`v.to_str()` / \
-         `v.to_bytes()`) (#2644)"
     );
     assert_eq!(
         ITER_EXCEPTION.render("ValueError"),

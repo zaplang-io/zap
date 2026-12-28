@@ -582,7 +582,8 @@ fn in_bytesview_needs_a_bytes_probe() {
         &src,
         "ZAP4021",
         "\"e\" in v",
-        &["'in <bytesview>' requires bytes"],
+        // An int probe is a byte value since #2677 (see cap_table_views_2668).
+        &["'in <bytesview>' requires an int (a byte value) or bytes"],
     );
 }
 

@@ -656,6 +656,41 @@ impl<'a> FnLower<'a> {
         (base, off, len)
     }
 
+    /// An owned copy of a borrowed view's window, `zap_strview_to_str`: a
+    /// `str` (`Ptr`) for a `strview`, `bytes` for a `bytesview` (the copy keeps
+    /// the backing's kind). Shared by `print(v)`, `str(v)` and `bytes(v)`
+    /// (#1082, #2678).
+    pub(super) fn view_to_owned(&mut self, v: Value, sid: u32) -> (Value, Ty) {
+        let out_ty = if self.is_bytesview_sid(sid) {
+            Ty::Bytes
+        } else {
+            Ty::Ptr
+        };
+        let (base, off, len) = self.view_fields(v, sid);
+        let d = self.new_value(out_ty);
+        self.emit(Inst::Call {
+            dest: Some(d),
+            func: "zap_strview_to_str".to_string(),
+            args: vec![base, off, len],
+        });
+        (d, out_ty)
+    }
+
+    /// A borrowed view's backing and its window as the byte range
+    /// `[start, end)` of that backing: `(base, off, off + len)`. The loops that
+    /// walk a view in place (#2676) iterate exactly this range.
+    pub(super) fn view_window(&mut self, v: Value, sid: u32) -> (Value, Value, Value) {
+        let (base, off, len) = self.view_fields(v, sid);
+        let end = self.new_value(Ty::I64);
+        self.emit(Inst::Bin {
+            dest: end,
+            op: BinOp::Add,
+            lhs: off,
+            rhs: len,
+        });
+        (base, off, end)
+    }
+
     /// Lower a method call on a borrowed `strview` receiver (#1082). Sema has
     /// already restricted the name/arity to the read-only consumer subset. Each
     /// method extracts the `(base, off, len)` triple and calls a `_view` runtime

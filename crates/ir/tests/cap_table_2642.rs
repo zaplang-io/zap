@@ -248,12 +248,16 @@ fn load_struct_without_getitem_is_a_located_error() {
 }
 
 #[test]
-fn load_views_are_rejected_not_miscompiled() {
-    // `v[0]` read field 0 of the view's layout (the whole backing string).
+fn load_views_read_their_window_not_field_0() {
+    // `v[0]` read field 0 of the view's layout (the whole backing string);
+    // since #2668 it reads the window (cap_table_views_2668 covers it).
     let sv = main_of("str s = \"abc\"\nstrview v = s.view()", "print(v[0])");
-    assert_err(&sv, &["not supported yet"]);
     let bv = main_of("bytes b = b\"abc\"\nbytesview v = b.view()", "print(v[0])");
-    assert_err(&bv, &["not supported yet"]);
+    for (src, rt) in [(sv, "zap_strview_index"), (bv, "zap_bytesview_index")] {
+        let m = lower_ok(&src);
+        let got = calls(func(&m, "main"));
+        assert!(got.iter().any(|(c, i)| c == rt && *i), "{got:?}");
+    }
 }
 
 #[test]
