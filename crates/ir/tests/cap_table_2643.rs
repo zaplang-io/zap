@@ -358,17 +358,17 @@ fn view_slice_emits_what_view_method_emits() {
 }
 
 #[test]
-fn stepped_view_slice_is_a_located_error() {
-    for (decl, ty) in [
-        ("str b = \"abc\"\nstrview v = b.view()", "strview"),
-        ("bytes b = b\"abc\"\nbytesview v = b.view()", "bytesview"),
+fn stepped_view_slice_copies_out() {
+    // A located error until #2670; now an owned copy through an invoke.
+    for (decl, rt) in [
+        ("str b = \"abc\"\nstrview v = b.view()", "zap_strview_slice"),
+        (
+            "bytes b = b\"abc\"\nbytesview v = b.view()",
+            "zap_bytesview_slice",
+        ),
     ] {
         for form in ["[::2]", "[::-1]", "[None::-1]"] {
-            let e = assert_err(
-                &main_of(decl, &format!("print(len(v{form}))")),
-                &["stepped slice", ty],
-            );
-            assert!(e.span.is_some(), "{e:?}");
+            assert_call(&main_of(decl, &format!("print(len(v{form}))")), rt, true);
         }
     }
 }

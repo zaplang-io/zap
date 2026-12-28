@@ -519,6 +519,20 @@ behave as follows:
   such as `uint64(int64(-1))` is a pure bit reinterpret (`18446744073709551615`),
   because there is no "true value" to range-check — only a `bigint` carries one.
 
+### `strview` / `bytesview` and `memoryview` (#2668, #2670)
+
+A `bytesview` is the read-only byte window that a Python `memoryview` over
+`bytes` gives you, and a `strview` is the same window over a `str` (Python has
+no text view). Both read like the type they window: `v[i]` is a `char` for a
+`strview` (like `"abc"[0]`, but a `char`, see the `char` row above) and an
+`int` byte for a `bytesview` (like `memoryview(b"abc")[0] == 97`); iteration,
+`len`, `in` and `str(v)` / `bytes(v)` likewise. **Divergence:** a stepped slice
+`v[::2]` is an owned `str` / `bytes` copy, where `memoryview(b)[::2]` is a
+strided `memoryview`; Zap views have no stride
+(decisions/lang/2668-view-index-slice-iter.md). An integer probe outside
+0..=255 (`256 in v`) is `False`, where CPython raises `ValueError` (#2679, as
+for `bytes`).
+
 ### `str.translate` key form (#1034, D-0214; #1637)
 
 Zap's `str.translate(table)` takes a `dict[str, str]` keyed by **1-character

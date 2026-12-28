@@ -159,7 +159,8 @@ const UNIT_FORMS: &[&str] = &[
     "[int32(1):uint8(2)]",
 ];
 
-/// Stepped forms: every strategy but a borrowed view lowers them.
+/// Stepped forms: every strategy lowers them; a borrowed view's is an owned
+/// copy since #2670 (its result type is pinned below).
 const STEPPED_FORMS: &[&str] = &["[::2]", "[::-1]", "[3:0:-1]", "[-1::-2]", "[None::-1]"];
 
 // --- load: positive guards (every Lower cell) --------------------------------
@@ -177,8 +178,15 @@ fn load_every_sequence_in_every_unit_form() {
 }
 
 #[test]
-fn load_every_non_view_sequence_in_every_stepped_form() {
-    for (decl, base, ty) in SLICEABLE.iter().filter(|(_, _, t)| !t.ends_with("view")) {
+fn load_every_sequence_in_every_stepped_form() {
+    for (decl, base, ty) in SLICEABLE {
+        // A stepped view slice copies out: `strview` -> `str`,
+        // `bytesview` -> `bytes` (#2670).
+        let ty = match *ty {
+            "strview" => "str",
+            "bytesview" => "bytes",
+            t => t,
+        };
         for form in STEPPED_FORMS {
             assert_ok(&prog(
                 decl,
@@ -212,8 +220,8 @@ fn load_runtime_integer_bounds_of_every_width() {
 }
 
 #[test]
-fn load_a_runtime_step_lowers_except_on_a_view() {
-    for (decl, base, _) in SLICEABLE.iter().filter(|(_, _, t)| !t.ends_with("view")) {
+fn load_a_runtime_step_lowers_on_every_sequence() {
+    for (decl, base, _) in SLICEABLE {
         assert_ok(&prog(
             &format!("{decl}\nint64 k = 0"),
             &format!("print(len({base}[::k]))"),
@@ -460,17 +468,19 @@ fn load_non_sequences_are_zap4024() {
 }
 
 #[test]
-fn load_stepped_view_is_rejected() {
-    for (decl, ty) in [
-        ("str b = \"abc\"\nstrview vw = b.view()", "strview"),
-        ("bytes b = b\"abc\"\nbytesview vw = b.view()", "bytesview"),
+fn load_stepped_view_is_an_owned_copy() {
+    // Rejected until #2670; now a copy of the window's selected elements.
+    for (decl, owned) in [
+        ("str b = \"abc\"\nstrview vw = b.view()", "str"),
+        ("bytes b = b\"abc\"\nbytesview vw = b.view()", "bytes"),
     ] {
         for form in STEPPED_FORMS {
-            let src = prog(decl, &format!("print(len(vw{form}))"));
-            assert_one(&src, "ZAP4024", "vw", &[ty, "stepped slice"]);
+            assert_ok(&prog(decl, &format!("{owned} r = vw{form}")));
         }
-        let src = prog(&format!("{decl}\nint64 k = 1"), "print(len(vw[::k]))");
-        assert_one(&src, "ZAP4024", "vw", &[ty, "stepped slice"]);
+        assert_ok(&prog(
+            &format!("{decl}\nint64 k = 1"),
+            &format!("{owned} r = vw[::k]"),
+        ));
     }
 }
 

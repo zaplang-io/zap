@@ -12962,18 +12962,7 @@ impl<'a> FnLower<'a> {
                             s
                         } else if matches!(vt, Ty::Struct(sid) if self.is_any_view_sid(sid)) {
                             let Ty::Struct(sid) = vt else { unreachable!() };
-                            let out_ty = if self.is_bytesview_sid(sid) {
-                                Ty::Bytes
-                            } else {
-                                Ty::Ptr
-                            };
-                            let (base, off, len) = self.view_fields(v, sid);
-                            let m = self.new_value(out_ty);
-                            self.emit(Inst::Call {
-                                dest: Some(m),
-                                func: "zap_strview_to_str".to_string(),
-                                args: vec![base, off, len],
-                            });
+                            let (m, out_ty) = self.view_to_owned(v, sid);
                             self.render_str(m, out_ty)?
                         } else {
                             self.render_str(v, vt)?
@@ -13084,18 +13073,7 @@ impl<'a> FnLower<'a> {
                         // backing's kind). A true zero-alloc write-to-output borrow
                         // is a deferred optimization; correctness first.
                         let Ty::Struct(sid) = vt else { unreachable!() };
-                        let out_ty = if self.is_bytesview_sid(sid) {
-                            Ty::Bytes
-                        } else {
-                            Ty::Ptr
-                        };
-                        let (base, off, len) = self.view_fields(v, sid);
-                        let s = self.new_value(out_ty);
-                        self.emit(Inst::Call {
-                            dest: Some(s),
-                            func: "zap_strview_to_str".to_string(),
-                            args: vec![base, off, len],
-                        });
+                        let (s, out_ty) = self.view_to_owned(v, sid);
                         // A materialized `strview` stays an unquoted string on the
                         // raw path (`render_str` is a passthrough for `Ty::Ptr` in
                         // `Str` mode); a materialized `bytesview` renders its
@@ -14173,6 +14151,13 @@ impl<'a> FnLower<'a> {
                     return Ok((d, Ty::Ptr));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                // `str(view)` (#2678): the view's window as `print` shows it —
+                // a `strview` its text, a `bytesview` the `b'…'` form of
+                // `str(bytes)`.
+                let (v, vt) = match vt {
+                    Ty::Struct(sid) if self.is_any_view_sid(sid) => self.view_to_owned(v, sid),
+                    _ => (v, vt),
+                };
                 return Ok((self.render_str(v, vt)?, Ty::Ptr));
             }
             if fname == "repr" {
@@ -14288,6 +14273,13 @@ impl<'a> FnLower<'a> {
                 return match vt {
                     // str / bytes share the ZapStr repr — relabel, no copy.
                     Ty::Ptr | Ty::Bytes => Ok((v, Ty::Bytes)),
+                    // bytes(view) (#2678): an owned copy of the view's window
+                    // (a `strview`'s window is its UTF-8 bytes).
+                    Ty::Struct(sid) if self.is_any_view_sid(sid) => {
+                        let (m, _) = self.view_to_owned(v, sid);
+                        self.func.value_types[m as usize] = Ty::Bytes;
+                        Ok((m, Ty::Bytes))
+                    }
                     // bytes(bytearray) -> a fresh immutable copy (#1385); never
                     // aliases the source buffer.
                     Ty::ByteArray => {
@@ -23048,6 +23040,28 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(Some(d), "zap_str_index", vec![bv, iv]);
                 Ok((d, Ty::Char))
             }
+            // A borrowed view reads its window in place (#2668): a `strview`
+            // yields the `char` at a codepoint index, a `bytesview` the byte at
+            // a byte index as an `int64`, with the owning type's rules
+            // (negatives from the window's end; out of range raises a
+            // catchable `IndexError`, hence the `invoke`). No copy is made.
+            (
+                IndexGetStrategy::StrViewCodepoint | IndexGetStrategy::BytesViewByte,
+                Ty::Struct(sid),
+            ) => {
+                let (iv, it) = self.expr(index)?;
+                self.cap_check_index(load, IndexPos::Integer, it, index)?;
+                let iv = self.coerce_index(iv, it);
+                let (base, off, len) = self.view_fields(bv, sid);
+                let (func, out) = if strategy == IndexGetStrategy::StrViewCodepoint {
+                    ("zap_strview_index", Ty::Char)
+                } else {
+                    ("zap_bytesview_index", Ty::I64)
+                };
+                let d = self.new_value(out);
+                self.throwing_call(Some(d), func, vec![base, off, len, iv]);
+                Ok((d, out))
+            }
             (s, t) => unreachable!("the subscript load cell {s:?} does not match {t:?}"),
         }
     }
@@ -23203,6 +23217,28 @@ impl<'a> FnLower<'a> {
                 // A unit step (`None` / `1`) is not evaluated: it is a constant.
                 let bytes = strategy == SliceGetStrategy::BytesViewSub;
                 Ok(self.emit_view_sub(bv, sid, bytes, (lo_v, has_lo), (hi_v, has_hi)))
+            }
+            // A stepped slice of a borrowed view (#2670): a view has no stride,
+            // so the selected elements of the window are copied out into an
+            // owned `str` (by codepoint) / `bytes` (by byte), with the owning
+            // type's slice rules. A zero step raises a catchable `ValueError`.
+            (SliceGetStrategy::StrViewCopy | SliceGetStrategy::BytesViewCopy, Ty::Struct(sid)) => {
+                let (lo_v, has_lo) = self.slice_bound(lo, row)?;
+                let (hi_v, has_hi) = self.slice_bound(hi, row)?;
+                let (st_v, has_st) = self.slice_bound(step, row)?;
+                let (base, off, len) = self.view_fields(bv, sid);
+                let (func, out) = if strategy == SliceGetStrategy::StrViewCopy {
+                    ("zap_strview_slice", Ty::Ptr)
+                } else {
+                    ("zap_bytesview_slice", Ty::Bytes)
+                };
+                let d = self.new_value(out);
+                self.throwing_call(
+                    Some(d),
+                    func,
+                    vec![base, off, len, lo_v, hi_v, st_v, has_lo, has_hi, has_st],
+                );
+                Ok((d, out))
             }
             // A fixed tuple's slice (#2643): the bounds are compile-time
             // constants (sema checked), so the kept fields are chosen here by

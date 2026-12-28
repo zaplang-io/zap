@@ -2498,6 +2498,26 @@ impl<'a> FnLower<'a> {
                 };
                 self.view_contains(r, rt, l, lt)
             }
+            // `x in <bytesview>` (#2677): the `bytes` rule over the window. A
+            // `bytes` / `bytesview` probe is a subsequence search of the
+            // borrowed bytes; an integer probe is a byte-value scan of the
+            // window, `zap_bytesview_has_byte` (no copy).
+            C::BytesViewProbe => {
+                let probe_is_text =
+                    lt == Ty::Bytes || matches!(lt, Ty::Struct(sid) if self.is_bytesview_sid(sid));
+                if probe_is_text {
+                    return self.view_contains(r, rt, l, lt);
+                }
+                let needle = self.byte_probe(l, lt, "bytesview")?;
+                let (base, off, len) = self.text_triple(r, rt);
+                let raw = self.new_value(Ty::I64);
+                self.emit(Inst::Call {
+                    dest: Some(raw),
+                    func: "zap_bytesview_has_byte".to_string(),
+                    args: vec![base, off, len, needle],
+                });
+                Ok((self.nonzero(raw), Ty::I1))
+            }
             // Key membership: `k in <dict>` -> `zap_dict_contains_*`,
             // normalized to a bool (ticket #299). The key kind selects the
             // entry point; a struct key passes its `__hash__`/`__eq__` as the

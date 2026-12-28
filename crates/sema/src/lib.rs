@@ -13896,15 +13896,15 @@ impl Checker {
                 r.display(),
                 l.display()
             ))),
-            C::ViewSubstring if matches!(r, Ty::StrView) && !text(l) => Some(probe_err(&format!(
+            C::ViewSubstring if !text(l) => Some(probe_err(&format!(
                 "'in <strview>' requires a str, char or strview on the left, found {}",
                 l.display()
             ))),
-            C::ViewSubstring
-                if matches!(r, Ty::BytesView) && !matches!(l, Ty::Bytes | Ty::BytesView) =>
-            {
+            // `bytesview`: the `bytes` rule over the window (#2677).
+            C::BytesViewProbe if !byte_int(l) && !matches!(l, Ty::Bytes | Ty::BytesView) => {
                 Some(probe_err(&format!(
-                    "'in <bytesview>' requires bytes or a bytesview on the left, found {}",
+                    "'in <bytesview>' requires an int (a byte value) or bytes / a bytesview \
+                     (a subsequence) on the left, found {}",
                     l.display()
                 )))
             }
@@ -14089,6 +14089,10 @@ impl Checker {
             // A sub-view borrows the same backing (#1082 / #337).
             (Some(G::StrViewSub), _) => Ty::StrView,
             (Some(G::BytesViewSub), _) => Ty::BytesView,
+            // A stepped slice of a view is an owned copy (#2670): a view has
+            // no stride, so the result type follows the slice's form.
+            (Some(G::StrViewCopy), _) => Ty::Str,
+            (Some(G::BytesViewCopy), _) => Ty::Bytes,
             // A basic (single-axis) `array` slice `a[i:j]` / `a[::k]` is a
             // view of the parent that PRESERVES RANK (#2293): basic slicing
             // never adds or drops an axis. The dtype still decays (shape and
@@ -14350,6 +14354,9 @@ impl Checker {
             // `bytes` indexing yields the byte value as an `int64` (0..=255),
             // not a char (I#337).
             Ty::Bytes => Ty::Int64,
+            // A borrowed view reads its window like its owning type (#2668).
+            Ty::StrView => Ty::Char,
+            Ty::BytesView => Ty::Int64,
             // `bytearray` indexing likewise yields the byte as an `int64`
             // (0..=255); unlike `bytes`, `a[i] = v` is also assignable (#1385).
             Ty::ByteArray => Ty::Int64,
@@ -18265,11 +18272,14 @@ impl Checker {
                         // structural form (#706), or the default field-wise /
                         // container form. An interface value (also `Named`) renders
                         // by dynamic dispatch to its concrete type's renderer
-                        // (#707).
+                        // (#707). A view renders its window, as `print` shows
+                        // it (#2678).
                         if !matches!(
                             at,
                             Ty::Str
                                 | Ty::Bytes
+                                | Ty::StrView
+                                | Ty::BytesView
                                 | Ty::Char
                                 | Ty::Bool
                                 | Ty::Unknown
@@ -18448,17 +18458,24 @@ impl Checker {
                     }
                     for a in args {
                         let at = self.infer(&a.value);
-                        // `bytes(bytearray)` makes an immutable copy (#1385).
+                        // `bytes(bytearray)` makes an immutable copy (#1385);
+                        // `bytes(view)` copies the view's window (#2678).
                         let ok = matches!(
                             at,
-                            Ty::Str | Ty::Bytes | Ty::ByteArray | Ty::Unknown | Ty::Py
+                            Ty::Str
+                                | Ty::Bytes
+                                | Ty::StrView
+                                | Ty::BytesView
+                                | Ty::ByteArray
+                                | Ty::Unknown
+                                | Ty::Py
                         ) || (at.is_int() && !matches!(at, Ty::Bigint))
                             || matches!(&at, Ty::List(e) if e.is_int() || matches!(**e, Ty::Unknown));
                         if !ok {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!(
-                                    "bytes() expects an int count, a str, bytes/bytearray, or a list of integers, found {}",
+                                    "bytes() expects an int count, a str, bytes/bytearray, a view, or a list of integers, found {}",
                                     at.display()
                                 ),
                                 expr_span(&a.value),

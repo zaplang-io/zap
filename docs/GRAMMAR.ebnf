@@ -1013,6 +1013,11 @@ index_elem    ::= func_type                       (* a function type as a generi
                      arguments — names, generic instantiations, tuples — already
                      round-trip through `expr`. sema/mono classify a subscript as
                      type-args vs a value `__getitem__` from the head, #1488. *)
+                  (* On a `strview` / `bytesview` (#2668, #2670): `v[i]` reads
+                     the window like the owning `str` / `bytes` (a `char` / an
+                     `int64` byte); a unit slice `v[a:b]` is a sub-view, and a
+                     slice with any other written step `v[a:b:k]` is an owned
+                     `str` / `bytes` copy, decided from the slice's form. *)
 
 arg_list      ::= gen_exp                         (* bare generator expression as the SOLE argument, #596 *)
                 | arg { "," arg } ;

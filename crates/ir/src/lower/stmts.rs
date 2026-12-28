@@ -3224,6 +3224,9 @@ impl<'a> FnLower<'a> {
             _ => (v, vt),
         };
         let elem_ty = match vt {
+            // `sum(bytesview)` reduces the window's bytes as `int64`s (#2676),
+            // read in place.
+            Ty::Struct(sid) if self.is_bytesview_sid(sid) => Ty::I64,
             Ty::Struct(sid) => match self.next_form(sid)? {
                 NextForm::CommaOk { elem, .. } => elem,
                 NextForm::StopIter { elem } => elem,
@@ -3297,6 +3300,10 @@ impl<'a> FnLower<'a> {
             Ok(())
         };
         match vt {
+            Ty::Struct(sid) if self.is_bytesview_sid(sid) => {
+                let (base, start, end) = self.view_window(v, sid);
+                self.iterate_i64_window(base, Ty::Bytes, Some((start, end)), add)?
+            }
             Ty::Struct(sid) => self.drive_iteration(v, sid, add)?,
             Ty::List(e) => self.iterate_list(v, e, add)?,
             Ty::Bytes => self.iterate_bytes(v, add)?,
@@ -3722,13 +3729,25 @@ impl<'a> FnLower<'a> {
             // A `str` (a pointer handle in ZIR) iterates its codepoints as
             // `char`s (D-0025), walking the UTF-8 buffer once — so comprehensions
             // and `set(...)`/`set[T](...)` accept a string operand.
-            (S::StrCodepoints, Ty::Ptr) => self.iterate_str(val, body),
+            (S::StrCodepoints, Ty::Ptr) => self.iterate_str(val, None, body),
+            // A `strview` walks its window of the backing in place (#2676):
+            // the same UTF-8 cursor loop, from the window's first byte to its
+            // end. No copy is made.
+            (S::StrViewCodepoints, Ty::Struct(sid)) => {
+                let (base, start, end) = self.view_window(val, sid);
+                self.iterate_str(base, Some((start, end)), body)
+            }
             // `bytes` iterates its raw bytes as unsigned `int64`s in 0..=255
             // (#1349), byte-wise — so comprehensions, `sum(...)`, the
             // `set(...)`/`list(...)` constructors, and `*bytes` splats accept a
             // `bytes` operand, matching the statement-`for` path
             // (`lower_for_bytes`). Distinct from `str`'s codepoint iteration.
             (S::BytesBytes, Ty::Bytes) => self.iterate_bytes(val, body),
+            // A `bytesview` reads each byte of its window in place (#2676).
+            (S::BytesViewBytes, Ty::Struct(sid)) => {
+                let (base, start, end) = self.view_window(val, sid);
+                self.iterate_i64_window(base, Ty::Bytes, Some((start, end)), body)
+            }
             // `bytearray` iterates its bytes as unsigned `int64`s (#1385), byte-
             // wise like `bytes`.
             (S::ByteArrayBytes, Ty::ByteArray) => self.iterate_bytearray(val, body),
@@ -3753,15 +3772,22 @@ impl<'a> FnLower<'a> {
     /// UTF-8 buffer by byte cursor, re-reading the length each step. Used by the
     /// general iteration protocol ([`Self::iterate`]) for comprehensions and the
     /// `set` constructors over a string.
+    ///
+    /// With `window = Some((start, end))` it walks only the byte range
+    /// `[start, end)` of `s` — a `strview`'s window over its backing (#2676).
     fn iterate_str(
         &mut self,
         s: Value,
+        window: Option<(Value, Value)>,
         mut body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
     ) -> Result<(), LowerError> {
         self.push_scope();
         let off = self.alloca(Ty::I64);
-        let zero = self.iconst(Ty::I64, 0);
-        self.store(off, zero);
+        let first = match window {
+            Some((start, _)) => start,
+            None => self.iconst(Ty::I64, 0),
+        };
+        self.store(off, first);
         let cond_bb = self.new_block();
         let body_bb = self.new_block();
         let incr_bb = self.new_block();
@@ -3769,12 +3795,18 @@ impl<'a> FnLower<'a> {
         self.set_term(Term::Br(cond_bb));
         self.position(cond_bb);
         let cur = self.load(off, Ty::I64);
-        let nbytes = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(nbytes),
-            func: "zap_str_len".to_string(),
-            args: vec![s],
-        });
+        let nbytes = match window {
+            Some((_, end)) => end,
+            None => {
+                let nbytes = self.new_value(Ty::I64);
+                self.emit(Inst::Call {
+                    dest: Some(nbytes),
+                    func: "zap_str_len".to_string(),
+                    args: vec![s],
+                });
+                nbytes
+            }
+        };
         let c = self.new_value(Ty::I1);
         self.emit(Inst::ICmp {
             dest: c,
@@ -3835,6 +3867,19 @@ impl<'a> FnLower<'a> {
         &mut self,
         data: Value,
         ty: Ty,
+        body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
+    ) -> Result<(), LowerError> {
+        self.iterate_i64_window(data, ty, None, body)
+    }
+
+    /// [`Self::iterate_i64_indexed`] over the index range `[start, end)` when
+    /// `window` is given: a `bytesview`'s window of its backing `bytes`
+    /// (#2676), read in place with `zap_bytes_index`.
+    fn iterate_i64_window(
+        &mut self,
+        data: Value,
+        ty: Ty,
+        window: Option<(Value, Value)>,
         mut body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
     ) -> Result<(), LowerError> {
         let index_fn = if ty == Ty::Range {
@@ -3844,8 +3889,11 @@ impl<'a> FnLower<'a> {
         };
         self.push_scope();
         let idx = self.alloca(Ty::I64);
-        let zero = self.iconst(Ty::I64, 0);
-        self.store(idx, zero);
+        let first = match window {
+            Some((start, _)) => start,
+            None => self.iconst(Ty::I64, 0),
+        };
+        self.store(idx, first);
         let cond_bb = self.new_block();
         let body_bb = self.new_block();
         let incr_bb = self.new_block();
@@ -3853,16 +3901,22 @@ impl<'a> FnLower<'a> {
         self.set_term(Term::Br(cond_bb));
         self.position(cond_bb);
         let cur = self.load(idx, Ty::I64);
-        let len = self.new_value(Ty::I64);
-        if ty == Ty::Range {
-            self.throwing_call(Some(len), "zap_range_len", vec![data]);
-        } else {
-            self.emit(Inst::Call {
-                dest: Some(len),
-                func: "zap_str_len".to_string(),
-                args: vec![data],
-            });
-        }
+        let len = match window {
+            Some((_, end)) => end,
+            None => {
+                let len = self.new_value(Ty::I64);
+                if ty == Ty::Range {
+                    self.throwing_call(Some(len), "zap_range_len", vec![data]);
+                } else {
+                    self.emit(Inst::Call {
+                        dest: Some(len),
+                        func: "zap_str_len".to_string(),
+                        args: vec![data],
+                    });
+                }
+                len
+            }
+        };
         let c = self.new_value(Ty::I1);
         self.emit(Inst::ICmp {
             dest: c,
@@ -4467,147 +4521,166 @@ impl<'a> FnLower<'a> {
         iter: &Expr,
         body: &ast::Block,
     ) -> Result<(), LowerError> {
-        let (start, stop, step, dynamic) = match iter {
-            Expr::Call { callee, args, .. } if is_name(callee, "range") => {
-                let mut vs = Vec::new();
-                for a in args {
-                    let (v, t) = self.expr(&a.value)?;
-                    vs.push(self.coerce(v, t, Ty::I64));
-                }
-                match vs.len() {
-                    1 => (
-                        self.iconst(Ty::I64, 0),
-                        vs[0],
-                        self.iconst(Ty::I64, 1),
-                        false,
-                    ),
-                    2 => (vs[0], vs[1], self.iconst(Ty::I64, 1), false),
-                    3 => (vs[0], vs[1], vs[2], true),
-                    n => return Err(err(format!("range() takes 1-3 arguments, got {n}"))),
-                }
-            }
-            _ => {
-                // `for i, x in enumerate(xs)` / `for a, b in zip(p, q)` (#1302):
-                // special-cased here (like `range`) so no intermediate list of
-                // tuples is materialized.
-                if let Expr::Call { callee, args, .. } = iter {
-                    if is_name(callee, "enumerate") {
-                        return self.lower_for_enumerate(target, args, body);
+        let (start, stop, step, dynamic) =
+            match iter {
+                Expr::Call { callee, args, .. } if is_name(callee, "range") => {
+                    let mut vs = Vec::new();
+                    for a in args {
+                        let (v, t) = self.expr(&a.value)?;
+                        vs.push(self.coerce(v, t, Ty::I64));
                     }
-                    if is_name(callee, "zip") {
-                        return self.lower_for_zip(target, args, body);
+                    match vs.len() {
+                        1 => (
+                            self.iconst(Ty::I64, 0),
+                            vs[0],
+                            self.iconst(Ty::I64, 1),
+                            false,
+                        ),
+                        2 => (vs[0], vs[1], self.iconst(Ty::I64, 1), false),
+                        3 => (vs[0], vs[1], vs[2], true),
+                        n => return Err(err(format!("range() takes 1-3 arguments, got {n}"))),
                     }
                 }
-                if let Expr::Name(n, _) = iter {
-                    if let Some(info) = self.ctx.enums.get(n).cloned() {
-                        if !info.is_sum {
-                            return self.lower_for_enum(target, &info, body);
+                _ => {
+                    // `for i, x in enumerate(xs)` / `for a, b in zip(p, q)` (#1302):
+                    // special-cased here (like `range`) so no intermediate list of
+                    // tuples is materialized.
+                    if let Expr::Call { callee, args, .. } = iter {
+                        if is_name(callee, "enumerate") {
+                            return self.lower_for_enumerate(target, args, body);
+                        }
+                        if is_name(callee, "zip") {
+                            return self.lower_for_zip(target, args, body);
                         }
                     }
-                }
-                // `for x in <list>` — iterate by index over the list's length.
-                let (lst, lty) = self.expr(iter)?;
-                // Iterating a null built-in reference (a non-`Optional`
-                // `list`/`str`/`dict`/… field left unset, then looped over)
-                // raises a located `NullReferenceError` instead of a SIGSEGV
-                // (#1489/#1493). The guard is on the iterable value, before the
-                // per-type iteration setup. A user iterable's `__iter__` receiver
-                // (`Ty::Struct`) is excluded — the method-receiver follow-up.
-                if let Some(owner) = Self::builtin_ref_owner(&lty) {
-                    self.null_deref_guard(
-                        lst,
-                        NullDerefSite::IterBase,
-                        None,
-                        Some(owner),
-                        expr_span(iter),
-                    );
-                }
-                // The iteration row of the capability table (#2644): the same
-                // strategy the comprehension dispatcher (`iterate_with`) takes,
-                // emitted here as a statement loop.
-                let strategy = self.iter_strategy(lty, Some(iter), true)?;
-                return match (strategy, lty) {
-                    (IterStrategy::ListIndexed, Ty::List(elem)) => {
-                        self.lower_for_list(target, lst, elem, body)
+                    if let Expr::Name(n, _) = iter {
+                        if let Some(info) = self.ctx.enums.get(n).cloned() {
+                            if !info.is_sum {
+                                return self.lower_for_enum(target, &info, body);
+                            }
+                        }
                     }
-                    // A variadic `tuple[T]` (#1461) is a frozen list buffer: the
-                    // statement `for x in t` walks it exactly like a list.
-                    (IterStrategy::VarTupleIndexed, Ty::VarTuple(elem)) => {
-                        self.lower_for_list(target, lst, elem, body)
+                    // `for x in <list>` — iterate by index over the list's length.
+                    let (lst, lty) = self.expr(iter)?;
+                    // Iterating a null built-in reference (a non-`Optional`
+                    // `list`/`str`/`dict`/… field left unset, then looped over)
+                    // raises a located `NullReferenceError` instead of a SIGSEGV
+                    // (#1489/#1493). The guard is on the iterable value, before the
+                    // per-type iteration setup. A user iterable's `__iter__` receiver
+                    // (`Ty::Struct`) is excluded — the method-receiver follow-up.
+                    if let Some(owner) = Self::builtin_ref_owner(&lty) {
+                        self.null_deref_guard(
+                            lst,
+                            NullDerefSite::IterBase,
+                            None,
+                            Some(owner),
+                            expr_span(iter),
+                        );
                     }
-                    (IterStrategy::SetSnapshot, Ty::Set(elem)) => {
-                        self.lower_for_set(target, lst, elem, body)
-                    }
-                    (IterStrategy::DictKeys, Ty::Dict(kk, _vk)) => {
-                        self.lower_for_dict(target, lst, kk, body)
-                    }
-                    (IterStrategy::HeapSnapshot, Ty::Heap(elem)) => {
-                        self.lower_for_heap(target, lst, elem, body)
-                    }
-                    (IterStrategy::DequeSnapshot, Ty::Deque(elem)) => {
-                        self.lower_for_deque(target, lst, elem, body)
-                    }
-                    (IterStrategy::OSetSnapshot, Ty::OSet(elem)) => {
-                        self.lower_for_oset(target, lst, elem, body)
-                    }
-                    // `for c in s` where `s : str` — iterate codepoints (`char`),
-                    // walking the UTF-8 buffer once (D-0025).
-                    (IterStrategy::StrCodepoints, Ty::Ptr) => self.lower_for_str(target, lst, body),
-                    // `for b in data` where `data : bytes` — iterate the raw bytes
-                    // by index, binding each as an unsigned `int64` in 0..=255
-                    // (#1349): byte-wise, not UTF-8-decoded.
-                    (IterStrategy::BytesBytes, Ty::Bytes) => {
-                        self.lower_for_bytes(target, lst, body)
-                    }
-                    (IterStrategy::RangeIndexed, Ty::Range) => self.lower_for_i64_indexed(
-                        target,
-                        lst,
-                        body,
-                        "zap_range_len",
-                        "zap_range_get",
-                        Ty::Range,
-                    ),
-                    // `for b in a` where `a : bytearray` — byte-wise, binding each
-                    // byte as an unsigned `int64` in 0..=255 (#1385).
-                    (IterStrategy::ByteArrayBytes, Ty::ByteArray) => {
-                        self.lower_for_bytearray(target, lst, body)
-                    }
-                    // `for x in (a, b, c)` — a fixed tuple iterates its fields in
-                    // order (#2172), when homogeneous. Materialize into a
-                    // `list[T]` and reuse the list statement-`for` (so `break` /
-                    // `continue` and a tuple-unpacking target work).
-                    (IterStrategy::TupleFields, Ty::Struct(sid)) => {
-                        let (list, elem) = self.tuple_to_iter_list(lst, sid)?;
-                        self.lower_for_list(target, list, elem, body)
-                    }
-                    // `for x in <user iterable>` — the general D-0048 protocol.
-                    (IterStrategy::Protocol, Ty::Struct(sid)) => {
-                        self.drive_iteration(lst, sid, |s, value, ty| {
-                            match target {
-                                Expr::Name(name, _) => {
-                                    let slot = s.alloca(ty);
-                                    s.store(slot, value);
-                                    s.declare(name, slot, ty);
-                                }
-                                Expr::Tuple(elems, _) => {
-                                    s.bind_tuple_loop_target(elems, value, ty)?
-                                }
-                                _ => {
-                                    return Err(err(
+                    // The iteration row of the capability table (#2644): the same
+                    // strategy the comprehension dispatcher (`iterate_with`) takes,
+                    // emitted here as a statement loop.
+                    let strategy = self.iter_strategy(lty, Some(iter), true)?;
+                    return match (strategy, lty) {
+                        (IterStrategy::ListIndexed, Ty::List(elem)) => {
+                            self.lower_for_list(target, lst, elem, body)
+                        }
+                        // A variadic `tuple[T]` (#1461) is a frozen list buffer: the
+                        // statement `for x in t` walks it exactly like a list.
+                        (IterStrategy::VarTupleIndexed, Ty::VarTuple(elem)) => {
+                            self.lower_for_list(target, lst, elem, body)
+                        }
+                        (IterStrategy::SetSnapshot, Ty::Set(elem)) => {
+                            self.lower_for_set(target, lst, elem, body)
+                        }
+                        (IterStrategy::DictKeys, Ty::Dict(kk, _vk)) => {
+                            self.lower_for_dict(target, lst, kk, body)
+                        }
+                        (IterStrategy::HeapSnapshot, Ty::Heap(elem)) => {
+                            self.lower_for_heap(target, lst, elem, body)
+                        }
+                        (IterStrategy::DequeSnapshot, Ty::Deque(elem)) => {
+                            self.lower_for_deque(target, lst, elem, body)
+                        }
+                        (IterStrategy::OSetSnapshot, Ty::OSet(elem)) => {
+                            self.lower_for_oset(target, lst, elem, body)
+                        }
+                        // `for c in s` where `s : str` — iterate codepoints (`char`),
+                        // walking the UTF-8 buffer once (D-0025).
+                        (IterStrategy::StrCodepoints, Ty::Ptr) => {
+                            self.lower_for_str(target, lst, None, body)
+                        }
+                        // `for c in v` where `v : strview` — the codepoints of the
+                        // window, walking the backing in place (#2676).
+                        (IterStrategy::StrViewCodepoints, Ty::Struct(sid)) => {
+                            let (base, start, end) = self.view_window(lst, sid);
+                            self.lower_for_str(target, base, Some((start, end)), body)
+                        }
+                        // `for b in v` where `v : bytesview` — the bytes of the
+                        // window as `int64`s, read in place (#2676).
+                        (IterStrategy::BytesViewBytes, Ty::Struct(sid)) => {
+                            let (base, start, end) = self.view_window(lst, sid);
+                            self.lower_for_i64_window(
+                                target,
+                                base,
+                                body,
+                                ("zap_str_len", "zap_bytes_index", Ty::Bytes),
+                                Some((start, end)),
+                            )
+                        }
+                        // `for b in data` where `data : bytes` — iterate the raw bytes
+                        // by index, binding each as an unsigned `int64` in 0..=255
+                        // (#1349): byte-wise, not UTF-8-decoded.
+                        (IterStrategy::BytesBytes, Ty::Bytes) => {
+                            self.lower_for_bytes(target, lst, body)
+                        }
+                        (IterStrategy::RangeIndexed, Ty::Range) => self.lower_for_i64_indexed(
+                            target,
+                            lst,
+                            body,
+                            "zap_range_len",
+                            "zap_range_get",
+                            Ty::Range,
+                        ),
+                        // `for b in a` where `a : bytearray` — byte-wise, binding each
+                        // byte as an unsigned `int64` in 0..=255 (#1385).
+                        (IterStrategy::ByteArrayBytes, Ty::ByteArray) => {
+                            self.lower_for_bytearray(target, lst, body)
+                        }
+                        // `for x in (a, b, c)` — a fixed tuple iterates its fields in
+                        // order (#2172), when homogeneous. Materialize into a
+                        // `list[T]` and reuse the list statement-`for` (so `break` /
+                        // `continue` and a tuple-unpacking target work).
+                        (IterStrategy::TupleFields, Ty::Struct(sid)) => {
+                            let (list, elem) = self.tuple_to_iter_list(lst, sid)?;
+                            self.lower_for_list(target, list, elem, body)
+                        }
+                        // `for x in <user iterable>` — the general D-0048 protocol.
+                        (IterStrategy::Protocol, Ty::Struct(sid)) => {
+                            self.drive_iteration(lst, sid, |s, value, ty| {
+                                match target {
+                                    Expr::Name(name, _) => {
+                                        let slot = s.alloca(ty);
+                                        s.store(slot, value);
+                                        s.declare(name, slot, ty);
+                                    }
+                                    Expr::Tuple(elems, _) => {
+                                        s.bind_tuple_loop_target(elems, value, ty)?
+                                    }
+                                    _ => return Err(err(
                                         "a struct iterator requires a name or tuple loop target",
-                                    ))
+                                    )),
                                 }
-                            }
-                            for st in &body.stmts {
-                                s.stmt(st)?;
-                            }
-                            Ok(())
-                        })
-                    }
-                    (s, t) => unreachable!("iteration strategy {s:?} for {t:?} (#2644)"),
-                };
-            }
-        };
+                                for st in &body.stmts {
+                                    s.stmt(st)?;
+                                }
+                                Ok(())
+                            })
+                        }
+                        (s, t) => unreachable!("iteration strategy {s:?} for {t:?} (#2644)"),
+                    };
+                }
+            };
         let name = match target {
             Expr::Name(n, _) => n.clone(),
             _ => {
@@ -5378,10 +5451,14 @@ impl<'a> FnLower<'a> {
     /// `for c in s` where `s : str` (lowered to `Ptr`). Walks the UTF-8 buffer
     /// by byte offset, yielding each codepoint as a `char` (`i32`) — one pass,
     /// O(n) regardless of the ASCII flag (D-0025).
+    ///
+    /// With `window = Some((start, end))` the loop walks only the byte range
+    /// `[start, end)` of `s`: a `strview`'s window over its backing (#2676).
     fn lower_for_str(
         &mut self,
         target: &Expr,
         s: Value,
+        window: Option<(Value, Value)>,
         body: &ast::Block,
     ) -> Result<(), LowerError> {
         let name = match target {
@@ -5400,14 +5477,20 @@ impl<'a> FnLower<'a> {
         // length are spilled and reloaded (I#453); outside a generator the
         // cursor is a plain alloca and both stay SSA.
         let off = self.for_control_slot(Ty::I64);
-        let zero = self.iconst(Ty::I64, 0);
-        self.store(off, zero);
-        let nbytes = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(nbytes),
-            func: "zap_str_len".to_string(),
-            args: vec![s],
-        });
+        let (first, nbytes) = match window {
+            Some(w) => w,
+            None => {
+                let zero = self.iconst(Ty::I64, 0);
+                let nbytes = self.new_value(Ty::I64);
+                self.emit(Inst::Call {
+                    dest: Some(nbytes),
+                    func: "zap_str_len".to_string(),
+                    args: vec![s],
+                });
+                (zero, nbytes)
+            }
+        };
+        self.store(off, first);
         let nbytes_slot = self.spill_invariant(nbytes, Ty::I64);
         let s_slot = self.spill_invariant(s, Ty::Ptr);
         // Iterating a string binds each codepoint as a `char` (#709).
@@ -5527,6 +5610,20 @@ impl<'a> FnLower<'a> {
         index_fn: &str,
         buf_ty: Ty,
     ) -> Result<(), LowerError> {
+        self.lower_for_i64_window(target, data, body, (len_fn, index_fn, buf_ty), None)
+    }
+
+    /// [`Self::lower_for_i64_indexed`] over the index range `[start, end)`
+    /// when `window` is given (`len_fn` is then unused): a `bytesview`'s
+    /// window of its backing `bytes` (#2676).
+    fn lower_for_i64_window(
+        &mut self,
+        target: &Expr,
+        data: Value,
+        body: &ast::Block,
+        (len_fn, index_fn, buf_ty): (&str, &str, Ty),
+        window: Option<(Value, Value)>,
+    ) -> Result<(), LowerError> {
         let name = match target {
             Expr::Name(n, _) => n.clone(),
             _ => {
@@ -5543,18 +5640,24 @@ impl<'a> FnLower<'a> {
         // length are spilled and reloaded (I#453); outside a generator the
         // index is a plain alloca and both stay SSA. (Mirrors `lower_for_str`.)
         let idx = self.for_control_slot(Ty::I64);
-        let zero = self.iconst(Ty::I64, 0);
-        self.store(idx, zero);
-        let nbytes = self.new_value(Ty::I64);
-        if buf_ty == Ty::Range {
-            self.throwing_call(Some(nbytes), len_fn, vec![data]);
-        } else {
-            self.emit(Inst::Call {
-                dest: Some(nbytes),
-                func: len_fn.to_string(),
-                args: vec![data],
-            });
-        }
+        let (first, nbytes) = match window {
+            Some(w) => w,
+            None => {
+                let zero = self.iconst(Ty::I64, 0);
+                let nbytes = self.new_value(Ty::I64);
+                if buf_ty == Ty::Range {
+                    self.throwing_call(Some(nbytes), len_fn, vec![data]);
+                } else {
+                    self.emit(Inst::Call {
+                        dest: Some(nbytes),
+                        func: len_fn.to_string(),
+                        args: vec![data],
+                    });
+                }
+                (zero, nbytes)
+            }
+        };
+        self.store(idx, first);
         let nbytes_slot = self.spill_invariant(nbytes, Ty::I64);
         let data_slot = self.spill_invariant(data, buf_ty);
         // Each byte binds as an unsigned `int64` in 0..=255 (#1349).

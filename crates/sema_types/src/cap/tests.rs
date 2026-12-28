@@ -148,7 +148,7 @@ fn expected_contains(shape: Shape, dunder: bool, iterable: bool) -> Cap<Contains
         Shape::Bytes => Cap::Lower(BytesProbe),
         Shape::ByteArray => Cap::Lower(ByteArrayScan),
         Shape::StrView => Cap::Lower(ViewSubstring),
-        Shape::BytesView => Cap::Lower(ViewSubstring),
+        Shape::BytesView => Cap::Lower(BytesViewProbe),
         Shape::List => Cap::Lower(ListScan),
         Shape::VarTuple => Cap::Lower(VarTupleScan),
         Shape::Tuple => Cap::Lower(TupleFields),
@@ -498,8 +498,8 @@ fn expected_get(shape: Shape, idx: IndexShape, dunder: bool) -> IndexCell<IndexG
         Shape::Str => int(StrCodepoint),
         Shape::Bytes => int(BytesByte),
         Shape::ByteArray => int(ByteArrayByte),
-        Shape::StrView => cont(INDEX_VIEW),
-        Shape::BytesView => cont(INDEX_VIEW),
+        Shape::StrView => int(StrViewCodepoint),
+        Shape::BytesView => int(BytesViewByte),
         Shape::List => int(ListElem),
         Shape::VarTuple => int(ListElem),
         // A fixed tuple's constant index is checked in code (ZAP4050/4051).
@@ -785,6 +785,8 @@ fn subscript_rejects_name_a_source_type_and_pin_their_codes() {
                     s,
                     Shape::Str
                         | Shape::Bytes
+                        | Shape::StrView
+                        | Shape::BytesView
                         | Shape::ByteArray
                         | Shape::List
                         | Shape::VarTuple
@@ -958,9 +960,9 @@ fn expected_slice_get(
         Shape::Bytes => ok(BytesBytes),
         Shape::ByteArray => ok(ByteArrayBytes),
         Shape::StrView if unit => ok(StrViewSub),
-        Shape::StrView => cont(SLICE_VIEW_STEP),
+        Shape::StrView => ok(StrViewCopy),
         Shape::BytesView if unit => ok(BytesViewSub),
-        Shape::BytesView => cont(SLICE_VIEW_STEP),
+        Shape::BytesView => ok(BytesViewCopy),
         Shape::List => ok(ListCopy),
         Shape::VarTuple => ok(VarTupleCopy),
         Shape::Tuple => ok(TupleStatic),
@@ -1056,7 +1058,10 @@ fn the_slice_form_only_matters_for_a_view() {
         for bound in IndexShape::ALL {
             let same_get = slice_get_cap(shape, SliceForm::Unit, bound)
                 == slice_get_cap(shape, SliceForm::Stepped, bound);
-            assert_eq!(same_get, !view, "{shape:?}[{bound:?}]");
+            // A view's unit slice is a sub-view and its stepped slice a copy
+            // (#2670); a rejected bound is rejected the same in both forms.
+            let differs = view && expected_bound(bound).is_none();
+            assert_eq!(same_get, !differs, "{shape:?}[{bound:?}]");
             // A stepped list store is an extended-slice assignment, lowered
             // by the same runtime call; no store cell reads the form.
             assert_eq!(
@@ -1094,6 +1099,8 @@ fn slice_strategy_bound_positions_are_pinned() {
         (G::TupleStatic, SliceBoundPos::ConstInteger),
         (G::StrViewSub, SliceBoundPos::Integer),
         (G::BytesViewSub, SliceBoundPos::Integer),
+        (G::StrViewCopy, SliceBoundPos::Integer),
+        (G::BytesViewCopy, SliceBoundPos::Integer),
     ] {
         assert_eq!(s.bound_pos(), p, "{s:?}");
     }
@@ -1120,10 +1127,10 @@ fn slice_store_is_a_subset_of_slice_load() {
 }
 
 #[test]
-fn slice_load_lowers_exactly_where_index_load_lowers_by_position_or_view() {
-    // Every shape that slices is a sequence: it either reads an element by
-    // position, is a fixed tuple, or is a borrowed view (whose indexing is
-    // the open #2655). Nothing slices that is not a sequence.
+fn slice_load_lowers_exactly_where_index_load_lowers_by_position() {
+    // Every shape that slices is a sequence: it reads an element by position
+    // (a borrowed view too, since #2668) or is a fixed tuple. Nothing slices
+    // that is not a sequence.
     for shape in Shape::ALL {
         if matches!(
             slice_get_cap(shape, SliceForm::Unit, IndexShape::Int),
@@ -1134,8 +1141,7 @@ fn slice_load_lowers_exactly_where_index_load_lowers_by_position_or_view() {
                 Cap::Lower(s) if matches!(s.index_pos(), IndexPos::Integer
                     | IndexPos::ArrayAxes | IndexPos::ConstField)
             );
-            let view = matches!(shape, Shape::StrView | Shape::BytesView);
-            assert!(by_pos || view, "{shape:?} slices but is not a sequence");
+            assert!(by_pos, "{shape:?} slices but is not a sequence");
         }
     }
 }
@@ -1251,9 +1257,72 @@ fn slice_reject_messages_render() {
         SLICE_SET_NOT_YET.render("bytearray"),
         "slice assignment to a bytearray is not supported yet (`x[a:b] = ys`)"
     );
-    assert!(SLICE_VIEW_STEP
-        .render("strview")
-        .starts_with("a stepped slice of a strview"));
+}
+
+#[test]
+fn a_view_reads_like_its_owning_type() {
+    // #2668 / #2670 / #2676 / #2677: on every read row a `strview` takes the
+    // `str` cell's view twin and a `bytesview` the `bytes` cell's, with the
+    // same index position, bound position and element type. Writes stay
+    // rejected (a view is read-only).
+    use IndexGetStrategy as I;
+    use IterStrategy as It;
+    use SliceGetStrategy as G;
+    for (view, owner, idx, it) in [
+        (
+            Shape::StrView,
+            Shape::Str,
+            I::StrViewCodepoint,
+            It::StrViewCodepoints,
+        ),
+        (
+            Shape::BytesView,
+            Shape::Bytes,
+            I::BytesViewByte,
+            It::BytesViewBytes,
+        ),
+    ] {
+        let Cap::Lower(owner_idx) = index_get_container_cap(owner, false) else {
+            panic!("{owner:?} indexes")
+        };
+        assert_eq!(index_get_container_cap(view, false), Cap::Lower(idx));
+        assert_eq!(idx.index_pos(), owner_idx.index_pos(), "{view:?}");
+        for i in IndexShape::ALL {
+            assert_eq!(
+                index_get_cap(view, i, false).map(|c| matches!(c, Cap::Lower(_))),
+                index_get_cap(owner, i, false).map(|c| matches!(c, Cap::Lower(_))),
+                "{view:?}[{i:?}]"
+            );
+        }
+        let Cap::Lower(owner_it) = iter_cap(owner, false) else {
+            panic!("{owner:?} iterates")
+        };
+        assert_eq!(iter_cap(view, false), Cap::Lower(it));
+        assert_eq!(it.elem(), owner_it.elem(), "{view:?}");
+        let copy = if view == Shape::StrView {
+            G::StrViewCopy
+        } else {
+            G::BytesViewCopy
+        };
+        assert_eq!(
+            slice_get_container_cap(view, SliceForm::Stepped),
+            Cap::Lower(copy)
+        );
+        for form in SliceForm::ALL {
+            assert!(matches!(
+                slice_set_container_cap(view, form),
+                Cap::Reject(_)
+            ));
+        }
+        assert!(matches!(
+            index_set_container_cap(view, false),
+            Cap::Reject(_)
+        ));
+        assert!(matches!(
+            index_del_container_cap(view, false),
+            Cap::Reject(_)
+        ));
+    }
 }
 
 // --- static tuple slices --------------------------------------------------

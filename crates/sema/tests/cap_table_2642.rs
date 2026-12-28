@@ -351,13 +351,18 @@ fn load_non_subscriptable_shapes_are_zap4024() {
 }
 
 #[test]
-fn load_views_are_rejected_until_supported() {
+fn load_views_index_their_window() {
     // Reading "field 0" of a view's layout was a silent miscompile (#2642):
-    // `v[0]` printed the whole backing string.
-    let sv = prog("str s = \"abc\"\nstrview v = s.view()", "print(v[0])");
-    assert_one(&sv, "ZAP4024", "v", &["strview", "not supported yet"]);
-    let bv = prog("bytes b = b\"abc\"\nbytesview v = b.view()", "print(v[0])");
-    assert_one(&bv, "ZAP4024", "v", &["bytesview", "not supported yet"]);
+    // `v[0]` printed the whole backing string. Since #2668 a view indexes its
+    // window like its owning type (cap_table_views_2668 covers it in full).
+    assert_ok(&prog(
+        "str s = \"abc\"\nstrview v = s.view()",
+        "char c = v[0]",
+    ));
+    assert_ok(&prog(
+        "bytes b = b\"abc\"\nbytesview v = b.view()",
+        "int64 x = v[0]",
+    ));
 }
 
 #[test]

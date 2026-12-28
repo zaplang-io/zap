@@ -273,13 +273,12 @@ fn an_exception_is_a_located_rejection_not_a_panic() {
 }
 
 #[test]
-fn a_view_is_a_located_rejection() {
-    assert_rejected(
-        "",
-        "str s = \"hello\"\n    auto v = s.view(1, 3)",
-        "v",
-        &["'strview' is not iterable yet"],
-    );
+fn a_view_iterates_in_place() {
+    // A located rejection until #2676 (cap_table_views_2668 covers it).
+    let src = "def main():\n    str s = \"hello\"\n    auto v = s.view(1, 3)\n    \
+               for c in v:\n        print(c)\n";
+    let (_, errs) = lower_module(&parse(src));
+    assert!(errs.is_empty(), "{errs:?}");
 }
 
 #[test]

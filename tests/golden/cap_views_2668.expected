@@ -1,0 +1,72 @@
+== case: view_conversions_2678 ==
+éllo wö 7 True
+lo wö é True
+9 True
+b'llo wor' 7 True
+b'llo wor' b'llo wor' b''
+6c6f True
+== case: view_in_int_2677 ==
+True False False True
+True False
+False False False False
+True True True
+True False True True
+False True True
+True True True False
+== case: view_index_2668 ==
+é l ö é 7
+ö w l
+o ö l   w
+o ö   ö
+True é! True
+😀 b € € 4
+108 108 114 108 7
+32 114 111 114 108
+119 114 109
+0 128 255 255
+strview index 7 out of range
+bytesview index 7 out of range
+strview index -8 out of range
+bytesview index -8 out of range
+strview index 100 out of range
+bytesview index 100 out of range
+strview index -100 out of range
+bytesview index -100 out of range
+empty strview
+empty bytesview
+== case: view_iter_2676 ==
+é|l|l|o| |w|ö|
+['é', 'l', 'l', 'o', ' ', 'w', 'ö'] 7
+['é', 'o', ' ', 'w', 'ö']
+['l', 'l', 'o', 'é'] 6
+0 w
+1 ö
+é,o, ,
+h
+é
+['r', 'l', 'd']
+[] []
+108 108 111 32 119 111 114 
+[108, 108, 111, 32, 119, 111, 114] 703 119 32
+[76, 76, 79, 87, 79, 82] [108, 108, 111]
+True 5
+0 119
+1 111
+2 114
+100
+[] 0
+== case: view_stepped_slice_2670 ==
+él ö öw ollé low ö lé w ol
+öw ollé éoö é öw ollé 0
+ö lé él ö  ö l
+ÉL Ö ö 4 True
+ll éllo wö o wö
+😀€ c€b😀 bc 4
+b'lowr' b'row oll' b'l o' b'rwol' b'ow o'
+b'row oll' b'l r' b'l' 0
+b'rwol' b'lowr' b'' 108 726f77206f6c6c
+b'' b''
+b'o ' b'llo wor'
+strview step 0
+bytesview step 0
+strview step 0 with bounds

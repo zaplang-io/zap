@@ -237,12 +237,13 @@ fn a_channel_is_rejected() {
 }
 
 #[test]
-fn a_view_is_rejected_until_it_is_converted() {
-    assert_not_iterable(
+fn a_view_iterates_its_window() {
+    // Since #2676 (cap_table_views_2668 covers it in full).
+    assert_ok(&prog(
+        "",
         "str s = \"hello\"\nauto v = s.view(1, 3)",
-        "v",
-        &["type 'strview' is not iterable yet", "v.to_str()"],
-    );
+        "for c in v:\n    char d = c",
+    ));
     assert_ok(&prog(
         "",
         "str s = \"hello\"\nauto v = s.view(1, 3)",
