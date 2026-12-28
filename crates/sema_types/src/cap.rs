@@ -20,8 +20,9 @@
 //! Scope (decision 1 of #2637): type-shape rules only. Assignability, overload
 //! selection, narrowing and inference stay in code. CAP-1 (#2641) covers
 //! `len` and `in` / `not in`; CAP-2 (#2642) subscript load, store and `del`,
-//! keyed by (container shape, [`IndexShape`]); slice (#2643) and iteration /
-//! element support (#2644) add their own rows.
+//! keyed by (container shape, [`IndexShape`]); CAP-3 (#2643) slice load and
+//! store, keyed by (container shape, [`SliceForm`], bound [`IndexShape`]);
+//! iteration / element support (#2644) adds its own rows.
 
 use zapc_diag::ErrorCode;
 
@@ -785,6 +786,316 @@ pub fn sema_index_shape(
         },
         _ => IndexShape::Other,
     }
+}
+
+// --- slice: load and store (CAP-3, #2643) ---------------------------------
+
+/// Whether a slice is a contiguous window or a stepped one. A step that is
+/// absent, the literal `None`, or the literal `1` is [`SliceForm::Unit`];
+/// any other written step (a negative or non-unit constant, or a runtime
+/// value) is [`SliceForm::Stepped`]. Only a borrowed view tells the two apart:
+/// it is a contiguous window of its backing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SliceForm {
+    /// `c[lo:hi]`, `c[lo:hi:1]`, `c[lo:hi:None]`.
+    Unit,
+    /// `c[lo:hi:k]` for any other `k`.
+    Stepped,
+}
+
+impl SliceForm {
+    /// Every slice form, in declaration order. The generated grid iterates it.
+    pub const ALL: [SliceForm; 2] = [SliceForm::Unit, SliceForm::Stepped];
+}
+
+/// What a slice strategy does with its bounds (`lo`, `hi`, `step`). Each
+/// written bound is keyed by its [`IndexShape`]; an absent bound and the
+/// literal `None` are "omitted" and never reach the table (Python's
+/// `s[None:2]` is `s[:2]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceBoundPos {
+    /// A runtime integer, clamped Python-style by the runtime (negatives count
+    /// from the end; a zero step raises a catchable `ValueError`).
+    Integer,
+    /// A compile-time-constant integer (a fixed tuple's slice, whose result
+    /// type depends on the bounds). Constness is checked in code (ZAP4051).
+    ConstInteger,
+}
+
+/// How lowering reads `c[lo:hi:step]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceGetStrategy {
+    /// `zap_str_slice`: a fresh `str`, by codepoint (D-0025).
+    StrCodepoints,
+    /// `zap_bytes_slice`: a fresh `bytes`, by byte (I#337).
+    BytesBytes,
+    /// `zap_bytearray_slice`: a fresh `bytearray` (#1385).
+    ByteArrayBytes,
+    /// `zap_list_slice`: a new list, a copy (D-0030).
+    ListCopy,
+    /// `zap_list_slice` over a variadic tuple's frozen buffer, relabelled as a
+    /// `tuple[T, ...]` (#1475).
+    VarTupleCopy,
+    /// A view sharing the buffer (D-0030, #502): `zap_array_slice` for a 1-D
+    /// unit slice, else the rank-preserving `zap_array_slice_axis`.
+    ArrayView,
+    /// A fixed tuple's slice with constant bounds: a new tuple of the
+    /// selected fields, chosen at compile time ([`static_slice_indices`]).
+    TupleStatic,
+    /// A narrower `strview` over the same backing, by codepoint (#1082):
+    /// `v[lo:hi]` is `v.view(lo, hi)`.
+    StrViewSub,
+    /// A narrower `bytesview` over the same backing, by byte (#337).
+    BytesViewSub,
+}
+
+impl SliceGetStrategy {
+    /// What this strategy does with its bounds.
+    pub fn bound_pos(self) -> SliceBoundPos {
+        match self {
+            SliceGetStrategy::TupleStatic => SliceBoundPos::ConstInteger,
+            _ => SliceBoundPos::Integer,
+        }
+    }
+}
+
+/// How lowering writes `c[lo:hi:step] = ys` (#1005).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceSetStrategy {
+    /// `zap_list_set_slice`: a unit slice splices (grow / shrink); an
+    /// extended slice needs a same-length right-hand list (a catchable
+    /// `ValueError` at run time).
+    ListSplice,
+}
+
+impl SliceSetStrategy {
+    /// What this strategy does with its bounds.
+    pub fn bound_pos(self) -> SliceBoundPos {
+        SliceBoundPos::Integer
+    }
+}
+
+const SLICE_OPTIONAL: Reject = Reject {
+    code: ErrorCode::ZAP4102,
+    template: "slice of a possibly-None value of type {ty}: unwrap it first \
+               (`match`, `.unwrap()`, or narrow with `if x is not None:`)",
+};
+
+/// A user struct or an exception, with or without `__getitem__`: a dunder
+/// takes an index value, and there is no slice object to pass it yet (#1391).
+const SLICE_STRUCT: Reject = Reject {
+    code: ErrorCode::ZAP4071,
+    template: "type '{ty}' does not support slicing: a slice cannot be passed to \
+               '__getitem__' / '__setitem__' yet (no slice objects, #1391)",
+};
+
+const SLICE_NOT_SLICEABLE: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a value of type {ty} cannot be sliced",
+};
+
+const SLICE_RANGE: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "slicing a {ty} is not supported yet: build a list first \
+               (`list(r)[a:b]`) (#2662)",
+};
+
+const SLICE_VIEW_STEP: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a stepped slice of a {ty} is not supported: a view is a contiguous \
+               window of its backing; materialize it first (`v.to_str()[a:b:k]` / \
+               `v.to_bytes()[a:b:k]`)",
+};
+
+const SLICE_SET_IMMUTABLE: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a value of type {ty} is immutable and does not support slice \
+               assignment (`x[a:b] = ys`)",
+};
+
+const SLICE_SET_NOT_YET: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "slice assignment to a {ty} is not supported yet (`x[a:b] = ys`)",
+};
+
+const SLICE_SET_UNSUPPORTED: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a value of type {ty} does not support slice assignment (`x[a:b] = ys`)",
+};
+
+/// A written slice bound that is not an integer. `{ty}` is the bound's source
+/// type; the location is the bound.
+const SLICE_BOUND_NOT_INT: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "slice indices must be integers or None, not {ty}",
+};
+
+/// The bound rule of a slice cell: whether a strategy that treats its bounds
+/// as `pos` accepts a written bound of shape `bound`. Every strategy takes
+/// integer bounds (a `bool` and a tier-1 enum are integers); a dynamic bound is
+/// decided after specialization. A rejection is reported at the bound.
+pub fn slice_bound_cap(pos: SliceBoundPos, bound: IndexShape) -> Option<Reject> {
+    match (pos, bound) {
+        (_, IndexShape::Int | IndexShape::Dynamic) => None,
+        (
+            SliceBoundPos::Integer | SliceBoundPos::ConstInteger,
+            IndexShape::Array | IndexShape::Axes | IndexShape::Other,
+        ) => Some(SLICE_BOUND_NOT_INT),
+    }
+}
+
+/// The container half of the slice-load row `c[lo:hi:step]`.
+pub fn slice_get_container_cap(shape: Shape, form: SliceForm) -> Cap<SliceGetStrategy> {
+    use SliceGetStrategy::*;
+    match shape {
+        Shape::Str => Cap::Lower(StrCodepoints),
+        Shape::Bytes => Cap::Lower(BytesBytes),
+        Shape::ByteArray => Cap::Lower(ByteArrayBytes),
+        Shape::List => Cap::Lower(ListCopy),
+        Shape::VarTuple => Cap::Lower(VarTupleCopy),
+        Shape::Array => Cap::Lower(ArrayView),
+        Shape::Tuple => Cap::Lower(TupleStatic),
+        Shape::StrView if form == SliceForm::Unit => Cap::Lower(StrViewSub),
+        Shape::BytesView if form == SliceForm::Unit => Cap::Lower(BytesViewSub),
+        Shape::StrView | Shape::BytesView => Cap::Reject(SLICE_VIEW_STEP),
+        Shape::Optional => Cap::Reject(SLICE_OPTIONAL),
+        Shape::Struct | Shape::Exception => Cap::Reject(SLICE_STRUCT),
+        Shape::Range => Cap::Reject(SLICE_RANGE),
+        // Python does not slice a deque, a dict or a set either.
+        Shape::Deque
+        | Shape::Dict
+        | Shape::Set
+        | Shape::OSet
+        | Shape::Heap
+        | Shape::Scalar
+        | Shape::Fn
+        | Shape::Chan
+        | Shape::Handle
+        | Shape::Other => Cap::Reject(SLICE_NOT_SLICEABLE),
+        Shape::Iface | Shape::Dynamic => Cap::Defer,
+    }
+}
+
+/// The container half of the slice-store row `c[lo:hi:step] = ys`.
+pub fn slice_set_container_cap(shape: Shape, _form: SliceForm) -> Cap<SliceSetStrategy> {
+    match shape {
+        Shape::List => Cap::Lower(SliceSetStrategy::ListSplice),
+        Shape::Optional => Cap::Reject(SLICE_OPTIONAL),
+        Shape::Struct | Shape::Exception => Cap::Reject(SLICE_STRUCT),
+        // Immutable sequences (D-0023/D-0025, #1461, #2059).
+        Shape::Str
+        | Shape::Bytes
+        | Shape::Tuple
+        | Shape::VarTuple
+        | Shape::Range
+        | Shape::StrView
+        | Shape::BytesView => Cap::Reject(SLICE_SET_IMMUTABLE),
+        // Python supports these; Zap does not lower them yet.
+        Shape::ByteArray | Shape::Array => Cap::Reject(SLICE_SET_NOT_YET),
+        Shape::Deque
+        | Shape::Dict
+        | Shape::Set
+        | Shape::OSet
+        | Shape::Heap
+        | Shape::Scalar
+        | Shape::Fn
+        | Shape::Chan
+        | Shape::Handle
+        | Shape::Other => Cap::Reject(SLICE_SET_UNSUPPORTED),
+        Shape::Iface | Shape::Dynamic => Cap::Defer,
+    }
+}
+
+fn combine_slice<S: Copy>(
+    c: Cap<S>,
+    bound: IndexShape,
+    pos: impl Fn(S) -> SliceBoundPos,
+) -> IndexCell<S> {
+    match c {
+        Cap::Reject(r) => Err((At::Container, r)),
+        Cap::Defer => Ok(Cap::Defer),
+        Cap::Lower(s) => match slice_bound_cap(pos(s), bound) {
+            Some(r) => Err((At::Index, r)),
+            None => Ok(Cap::Lower(s)),
+        },
+    }
+}
+
+/// The slice-load row, keyed by (container shape, slice form, the shape of
+/// one written bound). A slice with several written bounds checks each; one
+/// with none checks `IndexShape::Int` (an omitted bound is always accepted).
+pub fn slice_get_cap(
+    shape: Shape,
+    form: SliceForm,
+    bound: IndexShape,
+) -> IndexCell<SliceGetStrategy> {
+    combine_slice(
+        slice_get_container_cap(shape, form),
+        bound,
+        SliceGetStrategy::bound_pos,
+    )
+}
+
+/// The slice-store row, keyed like [`slice_get_cap`].
+pub fn slice_set_cap(
+    shape: Shape,
+    form: SliceForm,
+    bound: IndexShape,
+) -> IndexCell<SliceSetStrategy> {
+    combine_slice(
+        slice_set_container_cap(shape, form),
+        bound,
+        SliceSetStrategy::bound_pos,
+    )
+}
+
+/// The field positions a fixed tuple of `len` fields keeps for the constant
+/// slice `[lo:hi:step]` (`None` = omitted), with Python's slice semantics:
+/// negative bounds count from the end, bounds clamp, and the defaults depend
+/// on the step's sign. `None` for a zero step (Python's `ValueError: slice
+/// step cannot be zero`). Sema types the result from it and lowering builds
+/// the same fields from it, so the two stages cannot disagree.
+pub fn static_slice_indices(
+    len: usize,
+    lo: Option<i64>,
+    hi: Option<i64>,
+    step: Option<i64>,
+) -> Option<Vec<usize>> {
+    let n = len as i64;
+    let step = step.unwrap_or(1);
+    if step == 0 {
+        return None;
+    }
+    // `PySlice_AdjustIndices`: clamp into [0, n] for a positive step and
+    // [-1, n - 1] for a negative one.
+    let adjust = |b: Option<i64>, default: i64| -> i64 {
+        match b {
+            None => default,
+            Some(v) => {
+                let v = if v < 0 { v.saturating_add(n) } else { v };
+                if step > 0 {
+                    v.clamp(0, n)
+                } else {
+                    v.clamp(-1, n - 1)
+                }
+            }
+        }
+    };
+    let (start, stop) = if step > 0 {
+        (adjust(lo, 0), adjust(hi, n))
+    } else {
+        (adjust(lo, n - 1), adjust(hi, -1))
+    };
+    let mut out = Vec::new();
+    let mut i = start;
+    while (step > 0 && i < stop) || (step < 0 && i > stop) {
+        out.push(i as usize);
+        i = match i.checked_add(step) {
+            Some(v) => v,
+            None => break,
+        };
+    }
+    Some(out)
 }
 
 // --- sema-side shape ------------------------------------------------------

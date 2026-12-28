@@ -747,33 +747,8 @@ impl<'a> FnLower<'a> {
                     Some(a) => (self.expr(&a.value)?.0, self.iconst(Ty::I64, 1)),
                     None => (self.iconst(Ty::I64, 0), self.iconst(Ty::I64, 0)),
                 };
-                // Sub-view byte offset within the backing, then a length, both
-                // relative to the original backing — reuse the creation helpers
-                // with the view's own byte window as the base window.
-                let noff = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(noff),
-                    func: "zap_strview_sub_off".to_string(),
-                    args: vec![base, off, len, lo, has_lo],
-                });
-                let nlen = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(nlen),
-                    func: "zap_strview_sub_len".to_string(),
-                    args: vec![base, off, len, noff, hi, has_hi],
-                });
                 let sid = self.strview_sid();
-                let dest = self.new_value(Ty::Struct(sid));
-                self.emit(Inst::StructNew { dest, sid });
-                for (idx, v) in [base, noff, nlen].into_iter().enumerate() {
-                    self.emit(Inst::FieldSet {
-                        base: dest,
-                        sid,
-                        idx: idx as u32,
-                        val: v,
-                    });
-                }
-                Ok((dest, Ty::Struct(sid)))
+                Ok(self.view_sub_fields((base, off, len), sid, false, (lo, has_lo), (hi, has_hi)))
             }
             // Materialize an owned `str` copy — the one allocating method, the
             // escape hatch out of the borrow.
@@ -788,6 +763,62 @@ impl<'a> FnLower<'a> {
             }
             _ => Err(err(format!("strview has no method '{name}'"))),
         }
+    }
+
+    /// Build a narrower view over the parent view `(base, off, len)` of
+    /// layout `sid` (#1082): the sub-view's byte offset within the backing,
+    /// then its byte length, both computed inside the parent's window — by
+    /// codepoint for a `strview`, by byte for a `bytesview` (`bytes`). Shared
+    /// by `v.view(lo, hi)` and the slice `v[lo:hi]` (#2643).
+    pub(super) fn view_sub_fields(
+        &mut self,
+        (base, off, len): (Value, Value, Value),
+        sid: u32,
+        bytes: bool,
+        (lo, has_lo): (Value, Value),
+        (hi, has_hi): (Value, Value),
+    ) -> (Value, Ty) {
+        let (off_fn, len_fn) = if bytes {
+            ("zap_bytesview_sub_off", "zap_bytesview_sub_len")
+        } else {
+            ("zap_strview_sub_off", "zap_strview_sub_len")
+        };
+        let noff = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(noff),
+            func: off_fn.to_string(),
+            args: vec![base, off, len, lo, has_lo],
+        });
+        let nlen = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(nlen),
+            func: len_fn.to_string(),
+            args: vec![base, off, len, noff, hi, has_hi],
+        });
+        let dest = self.new_value(Ty::Struct(sid));
+        self.emit(Inst::StructNew { dest, sid });
+        for (idx, v) in [base, noff, nlen].into_iter().enumerate() {
+            self.emit(Inst::FieldSet {
+                base: dest,
+                sid,
+                idx: idx as u32,
+                val: v,
+            });
+        }
+        (dest, Ty::Struct(sid))
+    }
+
+    /// `v[lo:hi]` on a borrowed view value `v` of layout `sid` (#2643).
+    pub(super) fn emit_view_sub(
+        &mut self,
+        v: Value,
+        sid: u32,
+        bytes: bool,
+        lo: (Value, Value),
+        hi: (Value, Value),
+    ) -> (Value, Ty) {
+        let fields = self.view_fields(v, sid);
+        self.view_sub_fields(fields, sid, bytes, lo, hi)
     }
 
     /// Lower a method call on a borrowed `bytesview` receiver (#1082 follow-up).
@@ -870,29 +901,7 @@ impl<'a> FnLower<'a> {
                     Some(a) => (self.expr(&a.value)?.0, self.iconst(Ty::I64, 1)),
                     None => (self.iconst(Ty::I64, 0), self.iconst(Ty::I64, 0)),
                 };
-                let noff = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(noff),
-                    func: "zap_bytesview_sub_off".to_string(),
-                    args: vec![base, off, len, lo, has_lo],
-                });
-                let nlen = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(nlen),
-                    func: "zap_bytesview_sub_len".to_string(),
-                    args: vec![base, off, len, noff, hi, has_hi],
-                });
-                let dest = self.new_value(Ty::Struct(bvsid));
-                self.emit(Inst::StructNew { dest, sid: bvsid });
-                for (idx, v) in [base, noff, nlen].into_iter().enumerate() {
-                    self.emit(Inst::FieldSet {
-                        base: dest,
-                        sid: bvsid,
-                        idx: idx as u32,
-                        val: v,
-                    });
-                }
-                Ok((dest, Ty::Struct(bvsid)))
+                Ok(self.view_sub_fields((base, off, len), bvsid, true, (lo, has_lo), (hi, has_hi)))
             }
             // Materialize an owned `bytes` copy (one contiguous ZapStr, typed
             // `bytes`) — the escape hatch out of the borrow.

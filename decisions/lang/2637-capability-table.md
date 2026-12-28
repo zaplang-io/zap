@@ -13,7 +13,8 @@ superseded-by:
 
 **Status:** Accepted (Discussion #2637, epic #2645). CAP-1 (#2641) lands the
 module and the `len` / `in` rows; CAP-2 (#2642) the subscript load / store /
-`del` rows; slice (#2643) and iteration / element support (#2644) follow.
+`del` rows; CAP-3 (#2643) the slice load / store rows; iteration / element
+support (#2644) follows.
 
 ## Decision
 
@@ -123,6 +124,48 @@ cannot be indexed"). `JsonValue` reads through its prelude adapters and has no
 `Defer`, as for `len` / `in` (#2639). Sema learns the operation from the
 statement (`Stmt::Assign` / `AssignChain` / `AugAssign` / `Del`) through a
 one-shot `SubscriptOp`, which only the outermost subscript of the target takes.
+
+### The slice rows (CAP-3)
+
+Slice load `c[lo:hi:step]` and store `c[lo:hi:step] = ys` share one key:
+(container `Shape`, `SliceForm`, the `IndexShape` of each written bound). They
+reuse CAP-2's index-shape vocabulary for the bounds. `SliceForm` is `Unit`
+when the step is absent, the literal `None` or the constant `1`, and
+`Stepped` otherwise. Only a borrowed view reads it. A cell is the container
+half (`slice_{get,set}_container_cap`), then `slice_bound_cap` on every
+written bound. Every strategy takes integer bounds: `Int` and `Dynamic` pass,
+and an `Array`, `Axes` or `Other` bound is ZAP4024 at the bound ("slice
+indices must be integers or None, not float64"). A literal `None` bound is an
+omitted bound, as in Python (`s[None:2]` is `s[:2]`), and never reaches the
+table.
+
+| Shape | load | store |
+|---|---|---|
+| `Str` | `zap_str_slice`, by codepoint | **Reject** ZAP4024 (immutable) |
+| `Bytes` | `zap_bytes_slice` | **Reject** ZAP4024 (immutable) |
+| `ByteArray` | `zap_bytearray_slice` | **Reject** ZAP4024 (not supported yet) |
+| `List` | `zap_list_slice` (a copy) | `zap_list_set_slice` (splice / extended) |
+| `VarTuple` | `zap_list_slice`, relabelled `tuple[T, ...]` | **Reject** ZAP4024 (immutable) |
+| `Array` | a view: `zap_array_slice` (1-D unit) or `zap_array_slice_axis` | **Reject** ZAP4024 (not supported yet) |
+| `Tuple` | the kept fields, chosen at compile time (constant bounds, ZAP4051) | **Reject** ZAP4024 (immutable) |
+| `StrView` / `BytesView` | `Unit`: a sub-view (`v.view(lo, hi)`); `Stepped`: **Reject** ZAP4024 | **Reject** ZAP4024 (immutable) |
+| `Range` | **Reject** ZAP4024 (not supported yet, #2662) | **Reject** ZAP4024 (immutable) |
+| `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 |
+| `Struct` / `Exception` | **Reject** ZAP4071 (no slice objects, #1391) | **Reject** ZAP4071 |
+| `Deque` / `Dict` / `Set` / `OSet` / `Heap` / `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4024 | **Reject** ZAP4024 |
+| `Iface` / `Dynamic` | `Defer` | `Defer` |
+
+The `str`, `bytes`, `bytearray`, list and array strategies raise a catchable
+`ValueError` on a zero step at run time. A fixed tuple's slice needs constant
+bounds, because its result type depends on them. It is typed and lowered from
+one function, `cap::static_slice_indices`, which uses Python's
+`PySlice_AdjustIndices` rules, so the two stages cannot pick different fields.
+A zero step there is a compile error (ZAP4024). A struct's `__getitem__` takes
+an index value and Zap has no slice object, so a struct is rejected whether or
+not it defines the dunder (#1391 decides slice objects). The opaque handles
+keep their per-family message ("a tls handle cannot be sliced"). A slice
+aug-assignment (`xs[1:3] += ys`) keeps the load row (#2628), and
+`del xs[a:b]` is a parse error (ZAP2013), so neither has a row.
 
 ## Rationale
 

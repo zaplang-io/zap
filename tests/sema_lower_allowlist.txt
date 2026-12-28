@@ -52,7 +52,6 @@ tests/sema_lower/2623_list_struct_eq.zap | type 'P' does not define '__eq__' | #
 tests/sema_lower/2623_tup_lt_diff_type.zap | unsupported operation on a reference type (str supports +, ==, !=, <, <=, >, >=) | #2623
 tests/sema_lower/2623_tup_lt_struct.zap | type 'P' does not define '__cmp__' | #2623
 tests/sema_lower/2623_tuple_lt_list.zap | a tuple's `< <= > >=` (lexicographic) compares only with another tuple | #2623
-tests/sema_lower/2624_opt_slice.zap | slicing is only supported on str, bytes, bytearray, list, and array values | #2624
 tests/sema_lower/2625_iface_opt.zap | no method 'area' on that value | #2625
 tests/sema_lower/2625_kw_opt.zap | this expression is not supported by codegen yet (Phase 1 slice) | #2625
 tests/sema_lower/2625_lambda_opt.zap | no method '__call__' on that value | #2625
@@ -72,7 +71,6 @@ tests/sema_lower/2627_array_list.zap | value of type Array(F64, 1) is not iterab
 tests/sema_lower/2627_array_min.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
 tests/sema_lower/2627_array_neg.zap | element-wise unary array operations are unsupported | #2627
 tests/sema_lower/2627_array_reshape_str.zap | reshape() dimensions must be integers | #2627
-tests/sema_lower/2627_array_slice_float.zap | array slice bounds must be integers | #2627
 tests/sema_lower/2627_array_sorted.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
 tests/sema_lower/2627_array_sum_start.zap | sum(array, start) is not supported; sum(array) | #2627
 tests/sema_lower/2627_array_unary_abs.zap | value of type `array[f64]` cannot be used as `int64` here | #2627

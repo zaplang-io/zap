@@ -12,7 +12,7 @@
 use super::*;
 use zapc_sema_types::cap::{
     self, Cap, ContainsStrategy, IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy,
-    IndexShape, LenStrategy, Shape,
+    IndexShape, LenStrategy, Shape, SliceBoundPos, SliceForm, SliceGetStrategy, SliceSetStrategy,
 };
 
 impl<'a> FnLower<'a> {
@@ -103,6 +103,9 @@ impl<'a> FnLower<'a> {
             return format!("tuple ({})", names.join(", "));
         }
         match vt {
+            // A view's layout is an unnamed tuple-like record.
+            Ty::Struct(sid) if self.is_strview_sid(sid) => "strview".to_string(),
+            Ty::Struct(sid) if self.is_bytesview_sid(sid) => "bytesview".to_string(),
             Ty::Struct(sid) => self
                 .ctx
                 .names
@@ -385,19 +388,24 @@ impl<'a> FnLower<'a> {
     }
 }
 
-/// Which subscript row a lowering site reads (#2642).
+/// Which subscript row a lowering site reads (#2642), or which slice row
+/// (#2643).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SubscriptRow {
     Load,
     Store,
     Del,
+    /// `c[lo:hi:step]`.
+    SliceLoad,
+    /// `c[lo:hi:step] = ys`.
+    SliceStore,
 }
 
 impl SubscriptRow {
     fn dunder(self) -> &'static str {
         match self {
-            SubscriptRow::Load => "__getitem__",
-            SubscriptRow::Store => "__setitem__",
+            SubscriptRow::Load | SubscriptRow::SliceLoad => "__getitem__",
+            SubscriptRow::Store | SubscriptRow::SliceStore => "__setitem__",
             SubscriptRow::Del => "__delitem__",
         }
     }
@@ -407,6 +415,8 @@ impl SubscriptRow {
             SubscriptRow::Load => "subscript",
             SubscriptRow::Store => "subscript assignment",
             SubscriptRow::Del => "del",
+            SubscriptRow::SliceLoad => "slice",
+            SubscriptRow::SliceStore => "slice assignment",
         }
     }
 
@@ -421,6 +431,12 @@ impl SubscriptRow {
             }
             SubscriptRow::Del => {
                 "del is only supported on dict and list subscripts (`del d[k]` / `del xs[i]`)"
+            }
+            SubscriptRow::SliceLoad => {
+                "slicing is only supported on str, bytes, bytearray, list, and array values"
+            }
+            SubscriptRow::SliceStore => {
+                "a sliced assignment target `xs[lo:hi] = ys` is only supported on a list"
             }
         }
     }
@@ -523,6 +539,51 @@ impl<'a> FnLower<'a> {
         self.subscript_choose(SubscriptRow::Del, cell, shape, record, bty, base)
     }
 
+    /// `c[lo:hi:step]`: the slice-load row on the container (#2643), after
+    /// `c` is evaluated and before any bound is.
+    pub(super) fn slice_get_strategy(
+        &self,
+        bty: Ty,
+        base: &Expr,
+        form: SliceForm,
+    ) -> Result<SliceGetStrategy, LowerError> {
+        let (shape, record) = self.subscript_shape(bty);
+        let cell = cap::slice_get_container_cap(shape, form);
+        self.subscript_choose(SubscriptRow::SliceLoad, cell, shape, record, bty, base)
+    }
+
+    /// `c[lo:hi:step] = ys`: the slice-store row on the container (#2643).
+    pub(super) fn slice_set_strategy(
+        &self,
+        bty: Ty,
+        base: &Expr,
+        form: SliceForm,
+    ) -> Result<SliceSetStrategy, LowerError> {
+        let (shape, record) = self.subscript_shape(bty);
+        let cell = cap::slice_set_container_cap(shape, form);
+        self.subscript_choose(SubscriptRow::SliceStore, cell, shape, record, bty, base)
+    }
+
+    /// The bound rule of a slice cell (#2643), run on an evaluated bound of
+    /// ZIR type `it` before it is converted: a rejection is located at the
+    /// bound and named by its source type. Sema rejects the same bound, so
+    /// reaching a rejection with a decided sema type is a backstop. Every
+    /// slice strategy takes integer bounds ([`SliceBoundPos::Integer`]; a
+    /// fixed tuple's constant bounds are checked where they are folded).
+    /// Emits nothing.
+    pub(super) fn cap_check_slice_bound(
+        &self,
+        row: SubscriptRow,
+        it: Ty,
+        bound: &Expr,
+    ) -> Result<(), LowerError> {
+        let shape = self.lower_index_shape(it, bound);
+        match cap::slice_bound_cap(SliceBoundPos::Integer, shape) {
+            None => Ok(()),
+            Some(r) => Err(self.cap_operand_reject(row, r, it, bound)),
+        }
+    }
+
     /// The index shape of an evaluated index of ZIR type `it`. A tier-1 enum
     /// is its unboxed integer; `py` is decided at run time.
     fn lower_index_shape(&self, it: Ty, index: &Expr) -> IndexShape {
@@ -561,6 +622,18 @@ impl<'a> FnLower<'a> {
         let Some(r) = cap::index_operand_cap(pos, self.lower_index_shape(it, index)) else {
             return Ok(());
         };
+        Err(self.cap_operand_reject(row, r, it, index))
+    }
+
+    /// The located error for an index or slice-bound operand the table
+    /// rejects: a backstop when sema decided the operand's type.
+    fn cap_operand_reject(
+        &self,
+        row: SubscriptRow,
+        r: cap::Reject,
+        it: Ty,
+        index: &Expr,
+    ) -> LowerError {
         let span = expr_span(index);
         let e = err_at(r.render(&self.cap_display(it, Some(span))), span);
         let decided = !is_synthesized_operand(index)
@@ -574,11 +647,28 @@ impl<'a> FnLower<'a> {
                     && !self.ctx.enums.contains_key(n))
             });
         if decided {
-            Err(backstop(row.construct(), e))
+            backstop(row.construct(), e)
         } else {
-            Err(e)
+            e
         }
     }
+}
+
+/// The slice form of a slice whose step is `step` (#2643), decided exactly as
+/// sema decides it: absent, the literal `None` or the constant `1` is a unit
+/// window.
+pub(super) fn lower_slice_form(step: Option<&Expr>) -> SliceForm {
+    match step {
+        None => SliceForm::Unit,
+        Some(e) if is_none_bound(e) || const_int_value(e) == Some(1) => SliceForm::Unit,
+        Some(_) => SliceForm::Stepped,
+    }
+}
+
+/// Whether a written slice bound is the literal `None`, which Python treats
+/// as an omitted bound (`s[None:2]` is `s[:2]`, #2661).
+pub(super) fn is_none_bound(e: &Expr) -> bool {
+    matches!(e, Expr::None(_))
 }
 
 /// Whether `e` is an operand the compiler synthesized rather than one the

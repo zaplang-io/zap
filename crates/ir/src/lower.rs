@@ -86,8 +86,11 @@ mod exceptions;
 /// Lowering's side of the capability table (`zapc_sema_types::cap`, #2641):
 /// `cap_shape`, the agreement assertion, `len`.
 mod capability;
-use capability::SubscriptRow;
-use zapc_sema_types::cap::{IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy};
+use capability::{lower_slice_form, SubscriptRow};
+use zapc_sema_types::cap::{
+    IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy, SliceForm, SliceGetStrategy,
+    SliceSetStrategy,
+};
 
 /// Interns anonymous tuple layouts (D-0049). A tuple is a by-value aggregate laid
 /// out like an anonymous struct (positional order), so it reuses the struct
@@ -23014,10 +23017,21 @@ impl<'a> FnLower<'a> {
 
     /// One slice bound → `(value, present-flag)`. An omitted bound passes 0 with
     /// the flag clear, and the runtime defaults it by the step's sign (D-0025).
-    fn slice_bound(&mut self, e: Option<&Expr>) -> Result<(Value, Value), LowerError> {
-        match e {
+    ///
+    /// A literal `None` bound is an omitted one (#2661). With `row`, the
+    /// slice row's bound rule (#2643) is checked on the evaluated bound before
+    /// it is converted.
+    fn slice_bound(
+        &mut self,
+        e: Option<&Expr>,
+        row: Option<SubscriptRow>,
+    ) -> Result<(Value, Value), LowerError> {
+        match e.filter(|x| !capability::is_none_bound(x)) {
             Some(x) => {
                 let (v, t) = self.expr(x)?;
+                if let Some(row) = row {
+                    self.cap_check_slice_bound(row, t, x)?;
+                }
                 let v = self.coerce(v, t, Ty::I64);
                 let present = self.iconst(Ty::I64, 1);
                 Ok((v, present))
@@ -23029,9 +23043,19 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    fn array_slice_bound(&mut self, expr: Option<&Expr>) -> Result<(Value, Value), LowerError> {
-        if let Some(expr) = expr {
+    /// An `array` slice bound: [`Self::slice_bound`]'s rules, plus the
+    /// array-specific integer-width check of a multi-axis slice spec (which
+    /// passes `row = None`).
+    fn array_slice_bound(
+        &mut self,
+        expr: Option<&Expr>,
+        row: Option<SubscriptRow>,
+    ) -> Result<(Value, Value), LowerError> {
+        if let Some(expr) = expr.filter(|x| !capability::is_none_bound(x)) {
             let (value, ty) = self.expr(expr)?;
+            if let Some(row) = row {
+                self.cap_check_slice_bound(row, ty, expr)?;
+            }
             if ty.int_width().is_none() {
                 return Err(err("array slice bounds must be integers"));
             }
@@ -23044,10 +23068,13 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// `s[lo:hi:step]` → a new value. `str` slices by codepoint (D-0025) and
-    /// `bytes` by byte (I#337), both producing a fresh value of the same type. A
-    /// `list[T]` slice is a **copy** and an `array[T]` slice is a **view**
-    /// (D-0030): the runtime distinguishes the two.
+    /// `s[lo:hi:step]` → a new value: the slice-load row of the capability
+    /// table (#2643) on the container, then the strategy it names. `str`
+    /// slices by codepoint (D-0025) and `bytes` by byte (I#337), both
+    /// producing a fresh value of the same type. A `list[T]` slice is a
+    /// **copy** and an `array[T]` slice is a **view** (D-0030): the runtime
+    /// distinguishes the two. A fixed tuple's slice picks its fields at
+    /// compile time, and a borrowed view's slice is a narrower view.
     fn lower_slice(
         &mut self,
         base: &Expr,
@@ -23056,34 +23083,29 @@ impl<'a> FnLower<'a> {
         step: Option<&Expr>,
     ) -> Result<(Value, Ty), LowerError> {
         let (bv, bty) = self.expr(base)?;
-        match bty {
+        // A rejected or deferred container is a located error here, before
+        // any bound is evaluated.
+        let strategy = self.slice_get_strategy(bty, base, lower_slice_form(step))?;
+        let row = Some(SubscriptRow::SliceLoad);
+        match (strategy, bty) {
             // `list[T]` slice -> a NEW list (a copy, D-0030). Element-type-
             // agnostic: one runtime entry point copies the words and inherits
             // the element kind, so the result is `list[T]` with the same `T`.
-            Ty::List(elem) => {
-                let (lo_v, has_lo) = self.slice_bound(lo)?;
-                let (hi_v, has_hi) = self.slice_bound(hi)?;
-                let (st_v, has_st) = self.slice_bound(step)?;
-                let out = Ty::List(elem);
+            // A `tuple[T]` slice is a fresh `tuple[T]` (#1475): the buffer is
+            // a frozen list, so reuse `zap_list_slice` and relabel the result.
+            (SliceGetStrategy::ListCopy, Ty::List(elem))
+            | (SliceGetStrategy::VarTupleCopy, Ty::VarTuple(elem)) => {
+                let (lo_v, has_lo) = self.slice_bound(lo, row)?;
+                let (hi_v, has_hi) = self.slice_bound(hi, row)?;
+                let (st_v, has_st) = self.slice_bound(step, row)?;
+                let out = if strategy == SliceGetStrategy::ListCopy {
+                    Ty::List(elem)
+                } else {
+                    Ty::VarTuple(elem)
+                };
                 let d = self.new_value(out);
                 // A zero step raises a catchable `ValueError` (#1566), so the
                 // slice carries an unwind edge to a `try` in this frame.
-                self.throwing_call(
-                    Some(d),
-                    "zap_list_slice",
-                    vec![bv, lo_v, hi_v, st_v, has_lo, has_hi, has_st],
-                );
-                Ok((d, out))
-            }
-            // A `tuple[T]` slice is a fresh `tuple[T]` (#1475): the buffer is a
-            // frozen list, so reuse `zap_list_slice` and relabel the result.
-            Ty::VarTuple(elem) => {
-                let (lo_v, has_lo) = self.slice_bound(lo)?;
-                let (hi_v, has_hi) = self.slice_bound(hi)?;
-                let (st_v, has_st) = self.slice_bound(step)?;
-                let out = Ty::VarTuple(elem);
-                let d = self.new_value(out);
-                // A zero step raises a catchable `ValueError` (#1566).
                 self.throwing_call(
                     Some(d),
                     "zap_list_slice",
@@ -23096,12 +23118,13 @@ impl<'a> FnLower<'a> {
             // `zap_array_slice` (NULL strides); a stepped/reversed 1-D slice or
             // an N-D axis-0 window is a strided view via `zap_array_slice_axis`
             // (which preserves rank), so `m[lo:hi]` keeps rank-n.
-            Ty::Array(dt, ndim) => {
+            (SliceGetStrategy::ArrayView, Ty::Array(dt, ndim)) => {
                 let out = Ty::Array(dt, ndim);
-                let step_is_unit = step.is_none() || step.map(const_int_value) == Some(Some(1));
+                // An absent, literal-`None` or literal-`1` step.
+                let step_is_unit = lower_slice_form(step) == SliceForm::Unit;
                 if ndim == 1 && step_is_unit {
-                    let (lo_v, has_lo) = self.array_slice_bound(lo)?;
-                    let (hi_v, has_hi) = self.array_slice_bound(hi)?;
+                    let (lo_v, has_lo) = self.array_slice_bound(lo, row)?;
+                    let (hi_v, has_hi) = self.array_slice_bound(hi, row)?;
                     let d = self.new_value(out);
                     self.emit(Inst::Call {
                         dest: Some(d),
@@ -23111,11 +23134,12 @@ impl<'a> FnLower<'a> {
                     return Ok((d, out));
                 }
                 // Strided / N-D axis-0 slice: keeps the rank (#502). A zero step
-                // raises a catchable `ValueError` (#1566).
+                // raises a catchable `ValueError` (#1566). A literal `None`
+                // step is an omitted one (#2661).
                 let axis = self.iconst(Ty::I64, 0);
-                let (lo_v, has_lo) = self.array_slice_bound(lo)?;
-                let (hi_v, has_hi) = self.array_slice_bound(hi)?;
-                let (st_v, has_st) = self.array_slice_bound(step)?;
+                let (lo_v, has_lo) = self.array_slice_bound(lo, row)?;
+                let (hi_v, has_hi) = self.array_slice_bound(hi, row)?;
+                let (st_v, has_st) = self.array_slice_bound(step, row)?;
                 let d = self.new_value(out);
                 self.throwing_call(
                     Some(d),
@@ -23124,15 +23148,86 @@ impl<'a> FnLower<'a> {
                 );
                 Ok((d, out))
             }
-            Ty::Ptr => self.emit_seq_slice(bv, "zap_str_slice", Ty::Ptr, lo, hi, step),
-            Ty::Bytes => self.emit_seq_slice(bv, "zap_bytes_slice", Ty::Bytes, lo, hi, step),
+            (SliceGetStrategy::StrCodepoints, Ty::Ptr) => {
+                self.emit_seq_slice(bv, "zap_str_slice", Ty::Ptr, lo, hi, step)
+            }
+            (SliceGetStrategy::BytesBytes, Ty::Bytes) => {
+                self.emit_seq_slice(bv, "zap_bytes_slice", Ty::Bytes, lo, hi, step)
+            }
             // A `bytearray` slice -> a fresh `bytearray` (byte-based, #1385).
-            Ty::ByteArray => {
+            (SliceGetStrategy::ByteArrayBytes, Ty::ByteArray) => {
                 self.emit_seq_slice(bv, "zap_bytearray_slice", Ty::ByteArray, lo, hi, step)
             }
-            _ => Err(err(
-                "slicing is only supported on str, bytes, bytearray, list, and array values",
-            )),
+            // `v[lo:hi]` on a borrowed view is `v.view(lo, hi)` (#1082 /
+            // #337): a narrower window over the same backing, no copy.
+            (SliceGetStrategy::StrViewSub | SliceGetStrategy::BytesViewSub, Ty::Struct(sid)) => {
+                let (lo_v, has_lo) = self.slice_bound(lo, row)?;
+                let (hi_v, has_hi) = self.slice_bound(hi, row)?;
+                // A unit step (`None` / `1`) is not evaluated: it is a constant.
+                let bytes = strategy == SliceGetStrategy::BytesViewSub;
+                Ok(self.emit_view_sub(bv, sid, bytes, (lo_v, has_lo), (hi_v, has_hi)))
+            }
+            // A fixed tuple's slice (#2643): the bounds are compile-time
+            // constants (sema checked), so the kept fields are chosen here by
+            // the same rule sema typed the result with.
+            (SliceGetStrategy::TupleStatic, Ty::Struct(sid)) => {
+                let fields = self
+                    .ctx
+                    .tuples
+                    .borrow()
+                    .fields(sid)
+                    .ok_or_else(|| err("slicing requires a tuple"))?;
+                let mut vals = [None; 3];
+                for (k, e) in [lo, hi, step].into_iter().enumerate() {
+                    let Some(e) = e.filter(|e| !capability::is_none_bound(e)) else {
+                        continue;
+                    };
+                    vals[k] = Some(const_int_value(e).ok_or_else(|| {
+                        err_at(
+                            "a tuple slice's bounds must be compile-time-constant integers",
+                            expr_span(e),
+                        )
+                    })?);
+                }
+                let keep = zapc_sema_types::cap::static_slice_indices(
+                    fields.len(),
+                    vals[0],
+                    vals[1],
+                    vals[2],
+                )
+                .ok_or_else(|| err("slice step cannot be zero"))?;
+                let tys: Vec<Ty> = keep.iter().map(|&i| fields[i]).collect();
+                let out_sid = self.ctx.tuples.borrow_mut().intern(tys.clone());
+                let dest = self.new_value(Ty::Struct(out_sid));
+                self.emit(Inst::StructNew { dest, sid: out_sid });
+                // Each kept field is read out of the source tuple (already a
+                // stable heap copy, like a `*t` splice's fields); an `Any`
+                // field gets its own copy of the `{desc, data}` cell, exactly
+                // as a tuple display stores one (#1728).
+                let any_sid = self.ctx.any_sid;
+                for (new_idx, (&old_idx, fty)) in keep.iter().zip(tys).enumerate() {
+                    let fv = self.new_value(fty);
+                    self.emit(Inst::FieldGet {
+                        dest: fv,
+                        base: bv,
+                        sid,
+                        idx: old_idx as u32,
+                    });
+                    let fv = if fty == Ty::Struct(any_sid) {
+                        self.copy_value_struct(fv, any_sid)
+                    } else {
+                        fv
+                    };
+                    self.emit(Inst::FieldSet {
+                        base: dest,
+                        sid: out_sid,
+                        idx: new_idx as u32,
+                        val: fv,
+                    });
+                }
+                Ok((dest, Ty::Struct(out_sid)))
+            }
+            (s, t) => unreachable!("the slice load cell {s:?} does not match {t:?}"),
         }
     }
 
@@ -23149,9 +23244,10 @@ impl<'a> FnLower<'a> {
         hi: Option<&Expr>,
         step: Option<&Expr>,
     ) -> Result<(Value, Ty), LowerError> {
-        let (lo_v, has_lo) = self.slice_bound(lo)?;
-        let (hi_v, has_hi) = self.slice_bound(hi)?;
-        let (st_v, has_st) = self.slice_bound(step)?;
+        let row = Some(SubscriptRow::SliceLoad);
+        let (lo_v, has_lo) = self.slice_bound(lo, row)?;
+        let (hi_v, has_hi) = self.slice_bound(hi, row)?;
+        let (st_v, has_st) = self.slice_bound(step, row)?;
         let d = self.new_value(out_ty);
         self.throwing_call(
             Some(d),
@@ -23788,10 +23884,10 @@ impl<'a> FnLower<'a> {
         rt: Ty,
     ) -> Result<(), LowerError> {
         let (bv, bty) = self.expr(base)?;
-        let Ty::List(elem) = bty else {
-            return Err(err(
-                "a sliced assignment target `xs[lo:hi] = ys` is only supported on a list",
-            ));
+        // The slice-store row of the capability table (#2643) on the target.
+        let strategy = self.slice_set_strategy(bty, base, lower_slice_form(step))?;
+        let (SliceSetStrategy::ListSplice, Ty::List(elem)) = (strategy, bty) else {
+            unreachable!("the slice store cell {strategy:?} does not match {bty:?}")
         };
         let Ty::List(relem) = rt else {
             return Err(err(
@@ -23803,9 +23899,10 @@ impl<'a> FnLower<'a> {
                 "a sliced assignment requires the right-hand list to have the same element type",
             ));
         }
-        let (lo_v, has_lo) = self.slice_bound(lo)?;
-        let (hi_v, has_hi) = self.slice_bound(hi)?;
-        let (st_v, has_st) = self.slice_bound(step)?;
+        let row = Some(SubscriptRow::SliceStore);
+        let (lo_v, has_lo) = self.slice_bound(lo, row)?;
+        let (hi_v, has_hi) = self.slice_bound(hi, row)?;
+        let (st_v, has_st) = self.slice_bound(step, row)?;
         // May raise (extended-slice length mismatch) -> throwing_call.
         self.throwing_call(
             None,
