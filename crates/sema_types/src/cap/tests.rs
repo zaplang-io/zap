@@ -909,3 +909,435 @@ fn sema_index_shape_maps_every_index_type() {
         );
     }
 }
+
+// --- the slice grid (CAP-3, #2643) ----------------------------------------
+
+fn form_ordinal(f: SliceForm) -> usize {
+    match f {
+        SliceForm::Unit => 0,
+        SliceForm::Stepped => 1,
+    }
+}
+
+#[test]
+fn slice_form_all_lists_every_form_once_in_order() {
+    for (i, f) in SliceForm::ALL.iter().enumerate() {
+        assert_eq!(
+            form_ordinal(*f),
+            i,
+            "{f:?} is out of place in SliceForm::ALL"
+        );
+    }
+    let set: std::collections::HashSet<_> = SliceForm::ALL.into_iter().collect();
+    assert_eq!(set.len(), 2);
+}
+
+/// The expected bound decision, written out independently of
+/// `slice_bound_cap`: every strategy takes integer bounds only.
+fn expected_bound(bound: IndexShape) -> Option<Reject> {
+    match bound {
+        IndexShape::Int => None,
+        IndexShape::Dynamic => None,
+        IndexShape::Array => Some(SLICE_BOUND_NOT_INT),
+        IndexShape::Axes => Some(SLICE_BOUND_NOT_INT),
+        IndexShape::Other => Some(SLICE_BOUND_NOT_INT),
+    }
+}
+
+fn expected_slice_get(
+    shape: Shape,
+    form: SliceForm,
+    bound: IndexShape,
+) -> IndexCell<SliceGetStrategy> {
+    use SliceGetStrategy::*;
+    let ok = |s| lower_or_idx(s, expected_bound(bound));
+    let cont = |r| Err((At::Container, r));
+    let unit = form == SliceForm::Unit;
+    match shape {
+        Shape::Str => ok(StrCodepoints),
+        Shape::Bytes => ok(BytesBytes),
+        Shape::ByteArray => ok(ByteArrayBytes),
+        Shape::StrView if unit => ok(StrViewSub),
+        Shape::StrView => cont(SLICE_VIEW_STEP),
+        Shape::BytesView if unit => ok(BytesViewSub),
+        Shape::BytesView => cont(SLICE_VIEW_STEP),
+        Shape::List => ok(ListCopy),
+        Shape::VarTuple => ok(VarTupleCopy),
+        Shape::Tuple => ok(TupleStatic),
+        Shape::Dict => cont(SLICE_NOT_SLICEABLE),
+        Shape::Set => cont(SLICE_NOT_SLICEABLE),
+        Shape::OSet => cont(SLICE_NOT_SLICEABLE),
+        Shape::Heap => cont(SLICE_NOT_SLICEABLE),
+        Shape::Deque => cont(SLICE_NOT_SLICEABLE),
+        Shape::Array => ok(ArrayView),
+        Shape::Range => cont(SLICE_RANGE),
+        Shape::Optional => cont(SLICE_OPTIONAL),
+        Shape::Struct => cont(SLICE_STRUCT),
+        Shape::Exception => cont(SLICE_STRUCT),
+        Shape::Iface => Ok(Cap::Defer),
+        Shape::Scalar => cont(SLICE_NOT_SLICEABLE),
+        Shape::Fn => cont(SLICE_NOT_SLICEABLE),
+        Shape::Chan => cont(SLICE_NOT_SLICEABLE),
+        Shape::Handle => cont(SLICE_NOT_SLICEABLE),
+        Shape::Dynamic => Ok(Cap::Defer),
+        Shape::Other => cont(SLICE_NOT_SLICEABLE),
+    }
+}
+
+fn expected_slice_set(
+    shape: Shape,
+    _form: SliceForm,
+    bound: IndexShape,
+) -> IndexCell<SliceSetStrategy> {
+    let cont = |r| Err((At::Container, r));
+    match shape {
+        Shape::Str => cont(SLICE_SET_IMMUTABLE),
+        Shape::Bytes => cont(SLICE_SET_IMMUTABLE),
+        Shape::ByteArray => cont(SLICE_SET_NOT_YET),
+        Shape::StrView => cont(SLICE_SET_IMMUTABLE),
+        Shape::BytesView => cont(SLICE_SET_IMMUTABLE),
+        Shape::List => lower_or_idx(SliceSetStrategy::ListSplice, expected_bound(bound)),
+        Shape::VarTuple => cont(SLICE_SET_IMMUTABLE),
+        Shape::Tuple => cont(SLICE_SET_IMMUTABLE),
+        Shape::Dict => cont(SLICE_SET_UNSUPPORTED),
+        Shape::Set => cont(SLICE_SET_UNSUPPORTED),
+        Shape::OSet => cont(SLICE_SET_UNSUPPORTED),
+        Shape::Heap => cont(SLICE_SET_UNSUPPORTED),
+        Shape::Deque => cont(SLICE_SET_UNSUPPORTED),
+        Shape::Array => cont(SLICE_SET_NOT_YET),
+        Shape::Range => cont(SLICE_SET_IMMUTABLE),
+        Shape::Optional => cont(SLICE_OPTIONAL),
+        Shape::Struct => cont(SLICE_STRUCT),
+        Shape::Exception => cont(SLICE_STRUCT),
+        Shape::Iface => Ok(Cap::Defer),
+        Shape::Scalar => cont(SLICE_SET_UNSUPPORTED),
+        Shape::Fn => cont(SLICE_SET_UNSUPPORTED),
+        Shape::Chan => cont(SLICE_SET_UNSUPPORTED),
+        Shape::Handle => cont(SLICE_SET_UNSUPPORTED),
+        Shape::Dynamic => Ok(Cap::Defer),
+        Shape::Other => cont(SLICE_SET_UNSUPPORTED),
+    }
+}
+
+#[test]
+fn every_shape_form_and_bound_has_exactly_one_slice_load_decision() {
+    for shape in Shape::ALL {
+        for form in SliceForm::ALL {
+            for bound in IndexShape::ALL {
+                assert_eq!(
+                    slice_get_cap(shape, form, bound),
+                    expected_slice_get(shape, form, bound),
+                    "slice load cell for {shape:?}[{bound:?}] ({form:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_shape_form_and_bound_has_exactly_one_slice_store_decision() {
+    for shape in Shape::ALL {
+        for form in SliceForm::ALL {
+            for bound in IndexShape::ALL {
+                assert_eq!(
+                    slice_set_cap(shape, form, bound),
+                    expected_slice_set(shape, form, bound),
+                    "slice store cell for {shape:?}[{bound:?}] ({form:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_slice_form_only_matters_for_a_view() {
+    for shape in Shape::ALL {
+        let view = matches!(shape, Shape::StrView | Shape::BytesView);
+        for bound in IndexShape::ALL {
+            let same_get = slice_get_cap(shape, SliceForm::Unit, bound)
+                == slice_get_cap(shape, SliceForm::Stepped, bound);
+            assert_eq!(same_get, !view, "{shape:?}[{bound:?}]");
+            // A stepped list store is an extended-slice assignment, lowered
+            // by the same runtime call; no store cell reads the form.
+            assert_eq!(
+                slice_set_cap(shape, SliceForm::Unit, bound),
+                slice_set_cap(shape, SliceForm::Stepped, bound),
+                "{shape:?}[{bound:?}]"
+            );
+        }
+    }
+}
+
+#[test]
+fn slice_bounds_are_integers_for_every_strategy() {
+    for pos in [SliceBoundPos::Integer, SliceBoundPos::ConstInteger] {
+        for bound in IndexShape::ALL {
+            assert_eq!(
+                slice_bound_cap(pos, bound),
+                expected_bound(bound),
+                "{pos:?} {bound:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn slice_strategy_bound_positions_are_pinned() {
+    use SliceGetStrategy as G;
+    for (s, p) in [
+        (G::StrCodepoints, SliceBoundPos::Integer),
+        (G::BytesBytes, SliceBoundPos::Integer),
+        (G::ByteArrayBytes, SliceBoundPos::Integer),
+        (G::ListCopy, SliceBoundPos::Integer),
+        (G::VarTupleCopy, SliceBoundPos::Integer),
+        (G::ArrayView, SliceBoundPos::Integer),
+        (G::TupleStatic, SliceBoundPos::ConstInteger),
+        (G::StrViewSub, SliceBoundPos::Integer),
+        (G::BytesViewSub, SliceBoundPos::Integer),
+    ] {
+        assert_eq!(s.bound_pos(), p, "{s:?}");
+    }
+    assert_eq!(
+        SliceSetStrategy::ListSplice.bound_pos(),
+        SliceBoundPos::Integer
+    );
+}
+
+#[test]
+fn slice_store_is_a_subset_of_slice_load() {
+    for shape in Shape::ALL {
+        for form in SliceForm::ALL {
+            for bound in IndexShape::ALL {
+                if matches!(slice_set_cap(shape, form, bound), Ok(Cap::Lower(_))) {
+                    assert!(
+                        matches!(slice_get_cap(shape, form, bound), Ok(Cap::Lower(_))),
+                        "slice store without slice load: {shape:?}[{bound:?}] ({form:?})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn slice_load_lowers_exactly_where_index_load_lowers_by_position_or_view() {
+    // Every shape that slices is a sequence: it either reads an element by
+    // position, is a fixed tuple, or is a borrowed view (whose indexing is
+    // the open #2655). Nothing slices that is not a sequence.
+    for shape in Shape::ALL {
+        if matches!(
+            slice_get_cap(shape, SliceForm::Unit, IndexShape::Int),
+            Ok(Cap::Lower(_))
+        ) {
+            let by_pos = matches!(
+                index_get_container_cap(shape, false),
+                Cap::Lower(s) if matches!(s.index_pos(), IndexPos::Integer
+                    | IndexPos::ArrayAxes | IndexPos::ConstField)
+            );
+            let view = matches!(shape, Shape::StrView | Shape::BytesView);
+            assert!(by_pos || view, "{shape:?} slices but is not a sequence");
+        }
+    }
+}
+
+fn slice_rejects() -> Vec<(Shape, SliceForm, IndexShape, At, Reject)> {
+    let mut out = Vec::new();
+    for shape in Shape::ALL {
+        for form in SliceForm::ALL {
+            for bound in IndexShape::ALL {
+                for r in [
+                    slice_get_cap(shape, form, bound).err(),
+                    slice_set_cap(shape, form, bound).err(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    out.push((shape, form, bound, r.0, r.1));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn slice_rejects_name_a_source_type_and_pin_their_codes() {
+    let all = slice_rejects();
+    assert!(!all.is_empty());
+    for (s, f, b, at, r) in all {
+        assert!(
+            r.template.contains("{ty}"),
+            "{s:?}[{b:?}] {f:?}: {}",
+            r.template
+        );
+        assert!(
+            !r.template.contains('$'),
+            "{s:?}[{b:?}] {f:?}: {}",
+            r.template
+        );
+        let want = match (s, at) {
+            (_, At::Index) => ErrorCode::ZAP4024,
+            (Shape::Optional, _) => ErrorCode::ZAP4102,
+            (Shape::Struct | Shape::Exception, _) => ErrorCode::ZAP4071,
+            _ => ErrorCode::ZAP4024,
+        };
+        assert_eq!(r.code, want, "{s:?}[{b:?}] {f:?} at {at:?}: {}", r.template);
+        if at == At::Index {
+            assert_eq!(r, SLICE_BOUND_NOT_INT, "{s:?}[{b:?}]");
+        }
+    }
+}
+
+#[test]
+fn slice_defer_is_only_for_shapes_without_a_static_answer() {
+    for shape in Shape::ALL {
+        let undecided = matches!(shape, Shape::Iface | Shape::Dynamic);
+        for form in SliceForm::ALL {
+            for bound in IndexShape::ALL {
+                assert_eq!(
+                    slice_get_cap(shape, form, bound) == Ok(Cap::Defer),
+                    undecided
+                );
+                assert_eq!(
+                    slice_set_cap(shape, form, bound) == Ok(Cap::Defer),
+                    undecided
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn optional_is_never_sliceable() {
+    for form in SliceForm::ALL {
+        for bound in IndexShape::ALL {
+            assert_eq!(
+                slice_get_cap(Shape::Optional, form, bound),
+                Err((At::Container, SLICE_OPTIONAL))
+            );
+            assert_eq!(
+                slice_set_cap(Shape::Optional, form, bound),
+                Err((At::Container, SLICE_OPTIONAL))
+            );
+        }
+    }
+    assert!(SLICE_OPTIONAL.template.contains("unwrap it first"));
+}
+
+#[test]
+fn slice_reject_messages_render() {
+    assert_eq!(
+        SLICE_BOUND_NOT_INT.render("float64"),
+        "slice indices must be integers or None, not float64"
+    );
+    assert_eq!(
+        SLICE_NOT_SLICEABLE.render("dict[str, int64]"),
+        "a value of type dict[str, int64] cannot be sliced"
+    );
+    assert_eq!(
+        SLICE_STRUCT.render("P"),
+        "type 'P' does not support slicing: a slice cannot be passed to \
+         '__getitem__' / '__setitem__' yet (no slice objects, #1391)"
+    );
+    assert_eq!(
+        SLICE_RANGE.render("range"),
+        "slicing a range is not supported yet: build a list first (`list(r)[a:b]`) (#2662)"
+    );
+    assert_eq!(
+        SLICE_SET_IMMUTABLE.render("str"),
+        "a value of type str is immutable and does not support slice assignment (`x[a:b] = ys`)"
+    );
+    assert_eq!(
+        SLICE_SET_NOT_YET.render("bytearray"),
+        "slice assignment to a bytearray is not supported yet (`x[a:b] = ys`)"
+    );
+    assert!(SLICE_VIEW_STEP
+        .render("strview")
+        .starts_with("a stepped slice of a strview"));
+}
+
+// --- static tuple slices --------------------------------------------------
+
+/// CPython's `range(len)[slice(lo, hi, step)]`, the reference the static
+/// tuple slice must reproduce.
+fn python_slice(len: usize, lo: Option<i64>, hi: Option<i64>, step: Option<i64>) -> Vec<usize> {
+    let n = len as i64;
+    let step = step.unwrap_or(1);
+    assert_ne!(step, 0);
+    let norm = |v: i64| if v < 0 { v + n } else { v };
+    let (start, stop) = if step > 0 {
+        (
+            lo.map(|v| norm(v).clamp(0, n)).unwrap_or(0),
+            hi.map(|v| norm(v).clamp(0, n)).unwrap_or(n),
+        )
+    } else {
+        (
+            lo.map(|v| norm(v).clamp(-1, n - 1)).unwrap_or(n - 1),
+            hi.map(|v| norm(v).clamp(-1, n - 1)).unwrap_or(-1),
+        )
+    };
+    let mut out = Vec::new();
+    let mut i = start;
+    while (step > 0 && i < stop) || (step < 0 && i > stop) {
+        out.push(i as usize);
+        i += step;
+    }
+    out
+}
+
+#[test]
+fn static_slice_indices_pins_python_cases() {
+    let s = static_slice_indices;
+    assert_eq!(s(3, None, None, None), Some(vec![0, 1, 2]));
+    assert_eq!(s(3, Some(1), None, None), Some(vec![1, 2]));
+    assert_eq!(s(3, None, Some(2), None), Some(vec![0, 1]));
+    assert_eq!(s(3, Some(-2), None, None), Some(vec![1, 2]));
+    assert_eq!(s(3, None, Some(-1), None), Some(vec![0, 1]));
+    assert_eq!(s(3, None, None, Some(-1)), Some(vec![2, 1, 0]));
+    assert_eq!(s(5, None, None, Some(2)), Some(vec![0, 2, 4]));
+    assert_eq!(s(5, Some(4), Some(0), Some(-2)), Some(vec![4, 2]));
+    assert_eq!(s(3, Some(10), Some(20), None), Some(vec![]));
+    assert_eq!(s(3, Some(-10), Some(10), None), Some(vec![0, 1, 2]));
+    assert_eq!(s(3, Some(2), Some(1), None), Some(vec![]));
+    assert_eq!(s(0, None, None, None), Some(vec![]));
+    assert_eq!(s(0, None, None, Some(-1)), Some(vec![]));
+    assert_eq!(s(3, None, None, Some(0)), None);
+    assert_eq!(s(3, Some(1), Some(2), Some(0)), None);
+    // Extreme constants clamp instead of overflowing.
+    assert_eq!(
+        s(3, Some(i64::MIN), Some(i64::MAX), None),
+        Some(vec![0, 1, 2])
+    );
+    assert_eq!(
+        s(3, Some(i64::MAX), Some(i64::MIN), Some(-1)),
+        Some(vec![2, 1, 0])
+    );
+    assert_eq!(s(3, None, None, Some(i64::MAX)), Some(vec![0]));
+    assert_eq!(s(3, None, None, Some(i64::MIN)), Some(vec![2]));
+}
+
+#[test]
+fn static_slice_indices_matches_python_on_every_small_case() {
+    let bounds: Vec<Option<i64>> = std::iter::once(None).chain((-6..=6).map(Some)).collect();
+    for len in 0..=5usize {
+        for &lo in &bounds {
+            for &hi in &bounds {
+                for step in [
+                    None,
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(-1),
+                    Some(-2),
+                    Some(-4),
+                ] {
+                    assert_eq!(
+                        static_slice_indices(len, lo, hi, step),
+                        Some(python_slice(len, lo, hi, step)),
+                        "len {len} [{lo:?}:{hi:?}:{step:?}]"
+                    );
+                }
+            }
+        }
+    }
+}

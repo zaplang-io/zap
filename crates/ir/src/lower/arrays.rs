@@ -597,15 +597,15 @@ impl<'a> FnLower<'a> {
         for p in parts {
             match p {
                 Expr::SliceSpec { lo, hi, step, .. } => {
-                    let lo = self.array_slice_bound(lo.as_deref())?;
-                    let hi = self.array_slice_bound(hi.as_deref())?;
-                    let st = self.array_slice_bound(step.as_deref())?;
+                    let lo = self.array_slice_bound(lo.as_deref(), None)?;
+                    let hi = self.array_slice_bound(hi.as_deref(), None)?;
+                    let st = self.array_slice_bound(step.as_deref(), None)?;
                     has_slice = true;
                     cls.push(IdxPart::Slice { lo, hi, step: st });
                 }
                 Expr::Slice { lo, hi, .. } => {
-                    let lo = self.array_slice_bound(lo.as_deref())?;
-                    let hi = self.array_slice_bound(hi.as_deref())?;
+                    let lo = self.array_slice_bound(lo.as_deref(), None)?;
+                    let hi = self.array_slice_bound(hi.as_deref(), None)?;
                     let st = (self.iconst(Ty::I64, 0), self.iconst(Ty::I64, 0));
                     has_slice = true;
                     cls.push(IdxPart::Slice { lo, hi, step: st });

@@ -1460,7 +1460,10 @@ def main():
             // array a two-axis index is simply too many indices.
             ("auto x = a[0, 1]", "too many indices"),
             ("a[0, 1] = 2", "too many indices"),
-            ("auto x = a[0.5:]", "slice bounds must be integers"),
+            // The slice row of the capability table (#2643) rejects a
+            // non-integer bound at the bound; sema reports it first now
+            // (crates/sema/tests/cap_table_2643.rs).
+            ("auto x = a[0.5:]", "slice indices must be integers or None"),
             // `==` on arrays is a boolean-mask comparison since #510 (see
             // mask_tests); `-a` (element-wise negate) stays unsupported.
             ("auto x = -a", "unary array operations are unsupported"),

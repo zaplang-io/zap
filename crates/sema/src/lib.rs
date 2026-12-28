@@ -60,6 +60,44 @@ pub struct TypeError {
     pub span: Span,
 }
 
+/// A compile-time-constant signed integer, if `e` is one: an integer literal
+/// with an optional unary `-` / `+` (a fixed tuple's slice bounds, #2643).
+/// Mirrors lowering's `const_int_value`, so both stages pick the same fields.
+fn const_slice_int(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(..) => const_index(e).and_then(|v| i64::try_from(v).ok()),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => const_slice_int(expr).map(i64::wrapping_neg),
+        Expr::Unary {
+            op: UnOp::Pos,
+            expr,
+            ..
+        } => const_slice_int(expr),
+        _ => None,
+    }
+}
+
+/// Whether a written slice bound is the literal `None`: an omitted bound
+/// (#2661).
+fn is_none_bound(e: &Expr) -> bool {
+    matches!(e, Expr::None(_))
+}
+
+/// The slice form of a slice whose step is `step` (#2643): a step that is
+/// absent, the literal `None` or the constant `1` is a unit window. Lowering
+/// decides it the same way.
+fn slice_form(step: Option<&Expr>) -> zapc_sema_types::cap::SliceForm {
+    use zapc_sema_types::cap::SliceForm;
+    match step {
+        None => SliceForm::Unit,
+        Some(e) if is_none_bound(e) || const_slice_int(e) == Some(1) => SliceForm::Unit,
+        Some(_) => SliceForm::Stepped,
+    }
+}
+
 /// A compile-time-constant non-negative integer index, if `e` is one (used for
 /// tuple element access `t[k]`, D-0049). Only integer literals (with an optional
 /// unary `+`) are constant folds here; a negative or non-literal index is not a
@@ -12314,94 +12352,8 @@ impl Checker {
                 span,
                 ..
             } => {
-                let b = self.infer(base);
-                for part in [lo, hi, step].into_iter().flatten() {
-                    self.infer(part);
-                }
-                match b {
-                    // A basic (single-axis) `array` slice `a[i:j]` / `a[::k]` is a
-                    // view of the parent that PRESERVES RANK (#2293): basic
-                    // slicing never adds or drops an axis (a 1-D slice is 1-D, an
-                    // N-D axis-0 window keeps rank). The dtype still decays (shape
-                    // and element identity of a view are not tracked), so the
-                    // result is `Array(None, rank_of_parent)` — the loose array the
-                    // pre-#2291 `Unknown` erasure produced, now carrying rank.
-                    // (Multi-axis slices `m[:, 1]` parse as `Expr::Index` with a
-                    // tuple index, handled above.)
-                    Ty::Array(_, r) => Ty::Array(None, r),
-                    // A `list[T]` slice is a `list[T]` copy (D-0030).
-                    // A `tuple[T]` slice is a `tuple[T]` (#1475), like a list copy.
-                    Ty::List(_) | Ty::VarTuple(_) => b,
-                    Ty::Str => Ty::Str,
-                    // A `bytes` slice is `bytes` (byte-based, I#337).
-                    Ty::Bytes => Ty::Bytes,
-                    // A `bytearray` slice is a fresh `bytearray` (byte-based, #1385).
-                    Ty::ByteArray => Ty::ByteArray,
-                    // An opaque streaming-crypto handle (#1942) cannot be sliced:
-                    // it is not a byte buffer, and a slice would otherwise fall
-                    // through to a silent `Unknown` and let the runtime copy a
-                    // range of the context (the inline key material) back out.
-                    Ty::CryptoCtx(_) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "an opaque crypto context handle cannot be sliced".to_string(),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    // A `net` socket handle (#1977) is not a byte buffer: slicing
-                    // it previously copied a range of the raw `ZapSock` struct.
-                    Ty::NetHandle(_) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "a net socket handle cannot be sliced".to_string(),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    // An `io` handle (#1805) is not a byte buffer either.
-                    Ty::IoHandle(kind) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            format!("an {} handle cannot be sliced", kind.spelling()),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    // A `tls` handle (#2013) is likewise not a byte buffer: it was
-                    // typed `bytes`, so slicing it copied a range of the raw
-                    // `ZapTls` / `ZapTlsListener` / `ZapTlsCtx` struct.
-                    Ty::TlsHandle(_) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "a tls handle cannot be sliced".to_string(),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    // A native module handle (#2483) is not a byte buffer either.
-                    Ty::NativeHandle(kind) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            format!("a {} handle cannot be sliced", kind.spelling()),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    ref ty if modules::sync::is_handle(self, ty) => {
-                        self.error(ErrorCode::ZAP4024, "a sync handle cannot be sliced", *span);
-                        Ty::Unknown
-                    }
-                    ref ty if modules::random::is_opaque_handle(ty) => {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "an opaque random handle cannot be sliced".to_string(),
-                            *span,
-                        );
-                        Ty::Unknown
-                    }
-                    _ => Ty::Unknown,
-                }
+                let op = self.subscript_op.take().unwrap_or(SubscriptOp::Load);
+                self.check_slice(base, [lo, hi, step].map(|b| b.as_deref()), *span, op)
             }
             // A baseless slice spec only appears inside a multi-axis array
             // subscript (`m[:, j]`, #502), which types loosely; infer its bounds
@@ -13938,7 +13890,12 @@ impl Checker {
     /// target is checked against the capability-table row(s) of `op`
     /// (#2642); any other target is inferred as before.
     fn infer_subscript_target(&mut self, target: &Expr, op: SubscriptOp) -> Ty {
-        if matches!(target, Expr::Index { .. }) {
+        // A slice target is a store (`xs[a:b] = ys`) or, for every other
+        // statement, the load row it always used (slice aug-assignment is
+        // #2628, `del xs[a:b]` is a parse error).
+        if matches!(target, Expr::Index { .. })
+            || (matches!(target, Expr::Slice { .. }) && op == SubscriptOp::Store)
+        {
             self.subscript_op = Some(op);
         }
         let t = self.infer(target);
@@ -13952,24 +13909,30 @@ impl Checker {
     /// `Handle` cell of the subscript rows, rendered per handle family):
     /// indexing one would otherwise read bytes of the raw runtime struct.
     fn opaque_handle_index_msg(&self, b: &Ty) -> Option<String> {
+        self.opaque_handle_msg(b, "indexed")
+    }
+
+    /// The per-family message for indexing (`verb` = "indexed") or slicing
+    /// (`verb` = "sliced") an opaque runtime handle.
+    fn opaque_handle_msg(&self, b: &Ty, verb: &str) -> Option<String> {
         Some(match b {
             // An opaque streaming-crypto handle (#1942) is not a byte buffer:
             // reading it would expose bytes (potentially key material) of the
             // context.
-            Ty::CryptoCtx(_) => "an opaque crypto context handle cannot be indexed".to_string(),
+            Ty::CryptoCtx(_) => format!("an opaque crypto context handle cannot be {verb}"),
             // A `net` socket handle (#1977): a byte of the raw `ZapSock`.
-            Ty::NetHandle(_) => "a net socket handle cannot be indexed".to_string(),
+            Ty::NetHandle(_) => format!("a net socket handle cannot be {verb}"),
             // An `io` handle (#1805).
-            Ty::IoHandle(kind) => format!("an {} handle cannot be indexed", kind.spelling()),
+            Ty::IoHandle(kind) => format!("an {} handle cannot be {verb}", kind.spelling()),
             // A `tls` handle (#2013): a byte of the raw `ZapTls*` struct.
-            Ty::TlsHandle(_) => "a tls handle cannot be indexed".to_string(),
+            Ty::TlsHandle(_) => format!("a tls handle cannot be {verb}"),
             // A native module handle (#2483).
-            Ty::NativeHandle(kind) => format!("a {} handle cannot be indexed", kind.spelling()),
+            Ty::NativeHandle(kind) => format!("a {} handle cannot be {verb}", kind.spelling()),
             ty if modules::sync::is_handle(self, ty) => {
-                "a sync handle cannot be indexed".to_string()
+                format!("a sync handle cannot be {verb}")
             }
             ty if modules::random::is_opaque_handle(ty) => {
-                "an opaque random handle cannot be indexed".to_string()
+                format!("an opaque random handle cannot be {verb}")
             }
             _ => return None,
         })
@@ -13992,6 +13955,139 @@ impl Checker {
                 None
             }
         })
+    }
+
+    /// Type-check a slice `base[lo:hi:step]` used as `op` (#2643): the slice
+    /// rows of the capability table on the container's shape and slice form
+    /// (a rejected container is reported at `base`), then the bound rule of
+    /// the chosen strategy on every written bound (a rejected bound is
+    /// reported at the bound, named by its type), then the strategy's result
+    /// type. `bounds` is `[lo, hi, step]`; an omitted bound and a literal
+    /// `None` are "no bound" (Python's `s[None:2]` is `s[:2]`, #2661).
+    ///
+    /// Only `Load` and `Store` reach here: a slice aug-assignment keeps the
+    /// load row (#2628) and `del xs[a:b]` does not parse.
+    fn check_slice(
+        &mut self,
+        base: &Expr,
+        bounds: [Option<&Expr>; 3],
+        span: Span,
+        op: SubscriptOp,
+    ) -> Ty {
+        use zapc_sema_types::cap::{
+            slice_bound_cap, slice_get_container_cap, slice_set_container_cap,
+            static_slice_indices, Cap, SliceGetStrategy as G,
+        };
+        let b = self.infer(base);
+        // Every bound is inferred for its side effects and recorded type,
+        // whatever the container's cell says.
+        let bound_tys: Vec<Option<Ty>> = bounds.iter().map(|e| e.map(|e| self.infer(e))).collect();
+        // The opaque handles keep their per-family message (ZAP4024), at the
+        // whole slice as before.
+        if let Some(msg) = self.opaque_handle_msg(&b, "sliced") {
+            self.error(ErrorCode::ZAP4024, msg, span);
+            return Ty::Unknown;
+        }
+        let shape = self.cap_shape(&b);
+        let form = slice_form(bounds[2]);
+        let (pos, get) = if op == SubscriptOp::Store {
+            match slice_set_container_cap(shape, form) {
+                Cap::Lower(s) => (Some(s.bound_pos()), None),
+                Cap::Reject(r) => {
+                    self.error(r.code, r.render(&b.display()), expr_span(base));
+                    return Ty::Unknown;
+                }
+                Cap::Defer => (None, None),
+            }
+        } else {
+            match slice_get_container_cap(shape, form) {
+                Cap::Lower(s) => (Some(s.bound_pos()), Some(s)),
+                Cap::Reject(r) => {
+                    self.error(r.code, r.render(&b.display()), expr_span(base));
+                    return Ty::Unknown;
+                }
+                Cap::Defer => (None, None),
+            }
+        };
+        let Some(pos) = pos else {
+            // An interface or a dynamic container: decided after
+            // specialization, loosely typed as before.
+            return Ty::Unknown;
+        };
+        for (e, t) in bounds.iter().zip(&bound_tys) {
+            let (Some(e), Some(t)) = (e, t) else {
+                continue;
+            };
+            if is_none_bound(e) {
+                continue;
+            }
+            if let Some(r) = slice_bound_cap(pos, self.cap_index_shape(e, t)) {
+                self.error(r.code, r.render(&t.display()), expr_span(e));
+                return Ty::Unknown;
+            }
+        }
+        if op == SubscriptOp::Store {
+            // A list splice: the right-hand side is checked as a list of the
+            // target's type (`check_element_store`).
+            return b;
+        }
+        match (get, &b) {
+            (Some(G::StrCodepoints), _) => Ty::Str,
+            // A `bytes` slice is `bytes` (byte-based, I#337).
+            (Some(G::BytesBytes), _) => Ty::Bytes,
+            // A `bytearray` slice is a fresh `bytearray` (byte-based, #1385).
+            (Some(G::ByteArrayBytes), _) => Ty::ByteArray,
+            // A `list[T]` slice is a `list[T]` copy (D-0030); a `tuple[T]`
+            // slice is a `tuple[T]` (#1475), like a list copy.
+            (Some(G::ListCopy | G::VarTupleCopy), _) => b.clone(),
+            // A sub-view borrows the same backing (#1082 / #337).
+            (Some(G::StrViewSub), _) => Ty::StrView,
+            (Some(G::BytesViewSub), _) => Ty::BytesView,
+            // A basic (single-axis) `array` slice `a[i:j]` / `a[::k]` is a
+            // view of the parent that PRESERVES RANK (#2293): basic slicing
+            // never adds or drops an axis. The dtype still decays (shape and
+            // element identity of a view are not tracked), so the result is
+            // `Array(None, rank_of_parent)`. (Multi-axis slices `m[:, 1]`
+            // parse as `Expr::Index` with a tuple index.)
+            (Some(G::ArrayView), Ty::Array(_, r)) => Ty::Array(None, *r),
+            // A fixed tuple's slice (#2643): the bounds must be compile-time
+            // constants, since the result's field types depend on them.
+            (Some(G::TupleStatic), Ty::Tuple(elems)) => {
+                let mut vals = [None; 3];
+                for (k, e) in bounds.iter().enumerate() {
+                    let Some(e) = e.filter(|e| !is_none_bound(e)) else {
+                        continue;
+                    };
+                    match const_slice_int(e) {
+                        Some(v) => vals[k] = Some(v),
+                        None => {
+                            self.error(
+                                ErrorCode::ZAP4051,
+                                "a tuple slice's bounds must be compile-time-constant \
+                                 integers (a tuple is heterogeneous, so the result type \
+                                 must be known statically)"
+                                    .to_string(),
+                                expr_span(e),
+                            );
+                            return Ty::Unknown;
+                        }
+                    }
+                }
+                match static_slice_indices(elems.len(), vals[0], vals[1], vals[2]) {
+                    Some(keep) => Ty::Tuple(keep.into_iter().map(|i| elems[i].clone()).collect()),
+                    None => {
+                        let step = bounds[2].expect("a zero step is written");
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "slice step cannot be zero".to_string(),
+                            expr_span(step),
+                        );
+                        Ty::Unknown
+                    }
+                }
+            }
+            (s, t) => unreachable!("the slice load cell {s:?} does not match {t:?}"),
+        }
     }
 
     /// Type-check a subscript `base[index]` used as `op` (#2642): the
