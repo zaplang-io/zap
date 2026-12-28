@@ -12,7 +12,8 @@
 use super::*;
 use zapc_sema_types::cap::{
     self, Cap, ContainsStrategy, IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy,
-    IndexShape, LenStrategy, Shape, SliceBoundPos, SliceForm, SliceGetStrategy, SliceSetStrategy,
+    IndexShape, IterStrategy, LenStrategy, Shape, SliceBoundPos, SliceForm, SliceGetStrategy,
+    SliceSetStrategy,
 };
 
 impl<'a> FnLower<'a> {
@@ -669,6 +670,85 @@ pub(super) fn lower_slice_form(step: Option<&Expr>) -> SliceForm {
 /// as an omitted bound (`s[None:2]` is `s[:2]`, #2661).
 pub(super) fn is_none_bound(e: &Expr) -> bool {
     matches!(e, Expr::None(_))
+}
+
+impl<'a> FnLower<'a> {
+    // --- iteration (CAP-4, #2644) -----------------------------------------
+
+    /// Whether a struct-backed value takes part in the iteration protocol
+    /// (D-0048): it defines `__iter__`, or `__next__` itself (a user
+    /// iterator, a generator), or it is a generator-expression state record
+    /// (#596, whose `__next__` lives in the side table).
+    fn iter_protocol(&self, vt: Ty) -> bool {
+        let Ty::Struct(sid) = vt else {
+            return false;
+        };
+        self.ctx.genexpr_iters.borrow().contains_key(&sid)
+            || self.struct_has_dunder(sid, "__iter__")
+            || self.struct_has_dunder(sid, "__next__")
+    }
+
+    /// Whether `vt` is a generator function's state struct (`$gen:<name>`).
+    fn is_generator_state(&self, vt: Ty) -> bool {
+        matches!(vt, Ty::Struct(sid) if self.ctx.names.get(sid as usize)
+            .is_some_and(|n| n.starts_with("$gen:")))
+    }
+
+    /// The iteration row of the capability table for an iterable of ZIR type
+    /// `vt`: statement `for`, comprehensions and generator expressions, and
+    /// every builtin that consumes an iterable read it. Emits nothing.
+    ///
+    /// `iter` is the iterable expression as written, when there is one: it
+    /// locates a rejection and drives the debug agreement assertion. Without
+    /// it (a value a builtin lowering already evaluated) a rejection is an
+    /// unlocated error, as before the table.
+    ///
+    /// `agree` is false for an iterable whose span a compiler-built wrapper
+    /// shares (sema recorded the wrapper's type there): the agreement
+    /// assertion is skipped, the rejection stays located.
+    pub(super) fn iter_strategy(
+        &self,
+        vt: Ty,
+        iter: Option<&Expr>,
+        agree: bool,
+    ) -> Result<IterStrategy, LowerError> {
+        let shape = self.cap_shape(vt);
+        let cell = cap::iter_cap(shape, self.iter_protocol(vt));
+        let source = iter.filter(|e| !is_synthesized_operand(e));
+        match cell {
+            Cap::Lower(s) => {
+                if let Some(e) = source.filter(|_| agree) {
+                    self.cap_check_agreement("iteration", shape, expr_span(e));
+                }
+                Ok(s)
+            }
+            // A generator's state struct (`$gen:<name>`) always defines
+            // `__next__` once its body lowers: one without it is the cascade of
+            // an earlier lowering error in that body, not a cell sema admitted.
+            Cap::Reject(r) if self.is_generator_state(vt) => Err(match iter {
+                Some(e) => err_at(r.render(&self.cap_display(vt, None)), expr_span(e)),
+                None => err(r.render(&self.cap_display(vt, None))),
+            }),
+            Cap::Reject(r) => match source {
+                Some(e) => Err(self.cap_reject("iteration", "__iter__", r, vt, expr_span(e))),
+                None => Err(err(r.render(&self.cap_display(vt, None)))),
+            },
+            Cap::Defer => {
+                let msg = if shape == Shape::Array {
+                    cap::ITER_ARRAY_UNDECIDED.to_string()
+                } else {
+                    format!(
+                        "iterating a value of type {} is not supported",
+                        self.cap_display(vt, source.map(expr_span))
+                    )
+                };
+                Err(match iter {
+                    Some(e) => err_at(msg, expr_span(e)),
+                    None => err(msg),
+                })
+            }
+        }
+    }
 }
 
 /// Whether `e` is an operand the compiler synthesized rather than one the

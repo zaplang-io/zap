@@ -10,6 +10,7 @@
 //! interners) for free. `use super::*` re-exposes exactly that parent scope.
 
 use super::*;
+use zapc_sema_types::cap::IterStrategy;
 
 impl<'a> FnLower<'a> {
     pub(super) fn stmt(&mut self, st: &Stmt) -> Result<(), LowerError> {
@@ -3410,6 +3411,18 @@ impl<'a> FnLower<'a> {
     pub(super) fn iterate(
         &mut self,
         iter: &Expr,
+        body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
+    ) -> Result<(), LowerError> {
+        self.iterate_at(iter, true, body)
+    }
+
+    /// [`Self::iterate`], with `agree` false for an iterable whose span a
+    /// compiler-built wrapper shares (sema's type there is the wrapper's), so
+    /// the iteration row's debug agreement assertion is skipped for it.
+    pub(super) fn iterate_at(
+        &mut self,
+        iter: &Expr,
+        agree: bool,
         mut body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
     ) -> Result<(), LowerError> {
         // `range(...)`: a counting loop over `[start, stop)` by `step`.
@@ -3538,7 +3551,10 @@ impl<'a> FnLower<'a> {
             }
         }
         let (val, ty) = self.expr(iter)?;
-        self.iterate_value(val, ty, body)
+        // The iteration row of the capability table (#2644), located at the
+        // iterable as written.
+        let strategy = self.iter_strategy(ty, Some(iter), agree)?;
+        self.iterate_with(strategy, val, ty, body)
     }
 
     /// The element types of `sid` **iff it is a genuine fixed tuple** — a value
@@ -3632,6 +3648,21 @@ impl<'a> FnLower<'a> {
         ty: Ty,
         body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
     ) -> Result<(), LowerError> {
+        let strategy = self.iter_strategy(ty, None, false)?;
+        self.iterate_with(strategy, val, ty, body)
+    }
+
+    /// Emit the loop for an iteration strategy the capability table chose
+    /// (#2644) over `val` of type `ty`. The strategy and the ZIR type agree by
+    /// construction (`cap_shape`), so any other pairing is unreachable.
+    fn iterate_with(
+        &mut self,
+        strategy: IterStrategy,
+        val: Value,
+        ty: Ty,
+        body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
+    ) -> Result<(), LowerError> {
+        use IterStrategy as S;
         // The general D-0048 protocol yields each element at its LOGICAL
         // read-back type: the list-backed sources route through
         // `iterate_list_logical`, which narrows a `bool`/`char` element's `i64`
@@ -3639,12 +3670,12 @@ impl<'a> FnLower<'a> {
         // comprehensions, and splats keep the element's identity (a no-op for
         // every other kind). `str` already yields `char`; `bytes` yields the
         // byte as an `int64` (its logical form).
-        match ty {
-            Ty::List(elem) => self.iterate_list_logical(val, elem, body),
+        match (strategy, ty) {
+            (S::ListIndexed, Ty::List(elem)) => self.iterate_list_logical(val, elem, body),
             // A variadic `tuple[T]` (#1461) is a frozen list buffer: iterate it
             // element-wise exactly like a list.
-            Ty::VarTuple(elem) => self.iterate_list_logical(val, elem, body),
-            Ty::Set(elem) => {
+            (S::VarTupleIndexed, Ty::VarTuple(elem)) => self.iterate_list_logical(val, elem, body),
+            (S::SetSnapshot, Ty::Set(elem)) => {
                 let items = self.new_value(Ty::List(elem));
                 self.emit(Inst::Call {
                     dest: Some(items),
@@ -3653,13 +3684,13 @@ impl<'a> FnLower<'a> {
                 });
                 self.iterate_list_logical(items, elem, body)
             }
-            Ty::Heap(elem) => {
+            (S::HeapSnapshot, Ty::Heap(elem)) => {
                 let items = self.heap_snapshot(val, elem);
                 self.iterate_list_logical(items, elem, body)
             }
             // `deque`/`oset` (#983): iterate a left-to-right / insertion-order
             // snapshot list, exactly like `set`/`heap`.
-            Ty::Deque(elem) => {
+            (S::DequeSnapshot, Ty::Deque(elem)) => {
                 let items = self.new_value(Ty::List(elem));
                 self.emit(Inst::Call {
                     dest: Some(items),
@@ -3668,7 +3699,7 @@ impl<'a> FnLower<'a> {
                 });
                 self.iterate_list_logical(items, elem, body)
             }
-            Ty::OSet(elem) => {
+            (S::OSetSnapshot, Ty::OSet(elem)) => {
                 let items = self.new_value(Ty::List(elem));
                 self.emit(Inst::Call {
                     dest: Some(items),
@@ -3684,38 +3715,36 @@ impl<'a> FnLower<'a> {
             // iteration order is unspecified (#1066). This is what lets a
             // comprehension (`[k for k in d]` / `{k for k in d}` / a genexpr)
             // and the `set(...)`/`oset(...)` constructors accept a dict operand.
-            Ty::Dict(key, _val) => {
+            (S::DictKeys, Ty::Dict(key, _val)) => {
                 let keys = self.dict_keys(val, key);
                 self.iterate_list_logical(keys, key, body)
             }
             // A `str` (a pointer handle in ZIR) iterates its codepoints as
             // `char`s (D-0025), walking the UTF-8 buffer once — so comprehensions
             // and `set(...)`/`set[T](...)` accept a string operand.
-            Ty::Ptr => self.iterate_str(val, body),
+            (S::StrCodepoints, Ty::Ptr) => self.iterate_str(val, body),
             // `bytes` iterates its raw bytes as unsigned `int64`s in 0..=255
             // (#1349), byte-wise — so comprehensions, `sum(...)`, the
             // `set(...)`/`list(...)` constructors, and `*bytes` splats accept a
             // `bytes` operand, matching the statement-`for` path
             // (`lower_for_bytes`). Distinct from `str`'s codepoint iteration.
-            Ty::Bytes => self.iterate_bytes(val, body),
+            (S::BytesBytes, Ty::Bytes) => self.iterate_bytes(val, body),
             // `bytearray` iterates its bytes as unsigned `int64`s (#1385), byte-
             // wise like `bytes`.
-            Ty::ByteArray => self.iterate_bytearray(val, body),
-            Ty::Range => self.iterate_i64_indexed(val, Ty::Range, body),
+            (S::ByteArrayBytes, Ty::ByteArray) => self.iterate_bytearray(val, body),
+            (S::RangeIndexed, Ty::Range) => self.iterate_i64_indexed(val, Ty::Range, body),
             // A fixed tuple `(a, b, c)` iterates its fields in order with CPython
             // semantics (#2172), when homogeneous: materialize the fields into a
             // `list[T]` and walk it with the list iterator (break/continue/else,
             // comprehension/`sum`/`set(...)` consumers). Recognized before the
             // generic D-0048 struct protocol, which a tuple does not satisfy (it
             // has no `__iter__`, and its sid has no `ctx.names` entry).
-            Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
+            (S::TupleFields, Ty::Struct(sid)) => {
                 let (list, elem) = self.tuple_to_iter_list(val, sid)?;
                 self.iterate_list_logical(list, elem, body)
             }
-            Ty::Struct(sid) => self.drive_iteration(val, sid, body),
-            other => Err(err(format!(
-                "value of type {other:?} is not iterable (D-0048)"
-            ))),
+            (S::Protocol, Ty::Struct(sid)) => self.drive_iteration(val, sid, body),
+            (s, t) => unreachable!("iteration strategy {s:?} for {t:?} (#2644)"),
         }
     }
 
@@ -4493,94 +4522,90 @@ impl<'a> FnLower<'a> {
                         expr_span(iter),
                     );
                 }
-                if let Ty::List(elem) = lty {
-                    return self.lower_for_list(target, lst, elem, body);
-                }
-                // A variadic `tuple[T]` (#1461) is a frozen list buffer: the
-                // statement `for x in t` walks it exactly like a list.
-                if let Ty::VarTuple(elem) = lty {
-                    return self.lower_for_list(target, lst, elem, body);
-                }
-                if let Ty::Set(elem) = lty {
-                    return self.lower_for_set(target, lst, elem, body);
-                }
-                if let Ty::Dict(kk, _vk) = lty {
-                    return self.lower_for_dict(target, lst, kk, body);
-                }
-                if let Ty::Heap(elem) = lty {
-                    return self.lower_for_heap(target, lst, elem, body);
-                }
-                if let Ty::Deque(elem) = lty {
-                    return self.lower_for_deque(target, lst, elem, body);
-                }
-                if let Ty::OSet(elem) = lty {
-                    return self.lower_for_oset(target, lst, elem, body);
-                }
-                // `for c in s` where `s : str` — iterate codepoints (`char`),
-                // walking the UTF-8 buffer once (D-0025).
-                if lty == Ty::Ptr {
-                    return self.lower_for_str(target, lst, body);
-                }
-                // `for b in data` where `data : bytes` — iterate the raw bytes by
-                // index, binding each as an unsigned `int64` in 0..=255 (#1349).
-                // Distinct from `str`'s codepoint iteration: byte-wise, not
-                // UTF-8-decoded, and the loop variable is an integer, not a char.
-                if lty == Ty::Bytes {
-                    return self.lower_for_bytes(target, lst, body);
-                }
-                // `for b in a` where `a : bytearray` — byte-wise, binding each
-                // byte as an unsigned `int64` in 0..=255 (#1385).
-                if lty == Ty::Range {
-                    return self.lower_for_i64_indexed(
+                // The iteration row of the capability table (#2644): the same
+                // strategy the comprehension dispatcher (`iterate_with`) takes,
+                // emitted here as a statement loop.
+                let strategy = self.iter_strategy(lty, Some(iter), true)?;
+                return match (strategy, lty) {
+                    (IterStrategy::ListIndexed, Ty::List(elem)) => {
+                        self.lower_for_list(target, lst, elem, body)
+                    }
+                    // A variadic `tuple[T]` (#1461) is a frozen list buffer: the
+                    // statement `for x in t` walks it exactly like a list.
+                    (IterStrategy::VarTupleIndexed, Ty::VarTuple(elem)) => {
+                        self.lower_for_list(target, lst, elem, body)
+                    }
+                    (IterStrategy::SetSnapshot, Ty::Set(elem)) => {
+                        self.lower_for_set(target, lst, elem, body)
+                    }
+                    (IterStrategy::DictKeys, Ty::Dict(kk, _vk)) => {
+                        self.lower_for_dict(target, lst, kk, body)
+                    }
+                    (IterStrategy::HeapSnapshot, Ty::Heap(elem)) => {
+                        self.lower_for_heap(target, lst, elem, body)
+                    }
+                    (IterStrategy::DequeSnapshot, Ty::Deque(elem)) => {
+                        self.lower_for_deque(target, lst, elem, body)
+                    }
+                    (IterStrategy::OSetSnapshot, Ty::OSet(elem)) => {
+                        self.lower_for_oset(target, lst, elem, body)
+                    }
+                    // `for c in s` where `s : str` — iterate codepoints (`char`),
+                    // walking the UTF-8 buffer once (D-0025).
+                    (IterStrategy::StrCodepoints, Ty::Ptr) => self.lower_for_str(target, lst, body),
+                    // `for b in data` where `data : bytes` — iterate the raw bytes
+                    // by index, binding each as an unsigned `int64` in 0..=255
+                    // (#1349): byte-wise, not UTF-8-decoded.
+                    (IterStrategy::BytesBytes, Ty::Bytes) => {
+                        self.lower_for_bytes(target, lst, body)
+                    }
+                    (IterStrategy::RangeIndexed, Ty::Range) => self.lower_for_i64_indexed(
                         target,
                         lst,
                         body,
                         "zap_range_len",
                         "zap_range_get",
                         Ty::Range,
-                    );
-                }
-                if lty == Ty::ByteArray {
-                    return self.lower_for_bytearray(target, lst, body);
-                }
-                // `for x in (a, b, c)` — a fixed tuple iterates its fields in
-                // order (#2172), when homogeneous. Materialize into a `list[T]`
-                // and reuse the list statement-`for` (so `break`/`continue` and a
-                // tuple-unpacking target work). Recognized before the generic
-                // D-0048 struct protocol, which a tuple does not satisfy.
-                if let Ty::Struct(sid) = lty {
-                    if self.plain_tuple_fields(sid).is_some() {
-                        let (list, elem) = self.tuple_to_iter_list(lst, sid)?;
-                        return self.lower_for_list(target, list, elem, body);
+                    ),
+                    // `for b in a` where `a : bytearray` — byte-wise, binding each
+                    // byte as an unsigned `int64` in 0..=255 (#1385).
+                    (IterStrategy::ByteArrayBytes, Ty::ByteArray) => {
+                        self.lower_for_bytearray(target, lst, body)
                     }
-                }
-                // `for x in <user iterable>` — the general D-0048 protocol.
-                if let Ty::Struct(sid) = lty {
-                    return self.drive_iteration(lst, sid, |s, value, ty| {
-                        match target {
-                            Expr::Name(name, _) => {
-                                let slot = s.alloca(ty);
-                                s.store(slot, value);
-                                s.declare(name, slot, ty);
+                    // `for x in (a, b, c)` — a fixed tuple iterates its fields in
+                    // order (#2172), when homogeneous. Materialize into a
+                    // `list[T]` and reuse the list statement-`for` (so `break` /
+                    // `continue` and a tuple-unpacking target work).
+                    (IterStrategy::TupleFields, Ty::Struct(sid)) => {
+                        let (list, elem) = self.tuple_to_iter_list(lst, sid)?;
+                        self.lower_for_list(target, list, elem, body)
+                    }
+                    // `for x in <user iterable>` — the general D-0048 protocol.
+                    (IterStrategy::Protocol, Ty::Struct(sid)) => {
+                        self.drive_iteration(lst, sid, |s, value, ty| {
+                            match target {
+                                Expr::Name(name, _) => {
+                                    let slot = s.alloca(ty);
+                                    s.store(slot, value);
+                                    s.declare(name, slot, ty);
+                                }
+                                Expr::Tuple(elems, _) => {
+                                    s.bind_tuple_loop_target(elems, value, ty)?
+                                }
+                                _ => {
+                                    return Err(err(
+                                        "a struct iterator requires a name or tuple loop target",
+                                    ))
+                                }
                             }
-                            Expr::Tuple(elems, _) => s.bind_tuple_loop_target(elems, value, ty)?,
-                            _ => {
-                                return Err(err(
-                                    "a struct iterator requires a name or tuple loop target",
-                                ))
+                            for st in &body.stmts {
+                                s.stmt(st)?;
                             }
-                        }
-                        for st in &body.stmts {
-                            s.stmt(st)?;
-                        }
-                        Ok(())
-                    });
-                }
-                return Err(err(
-                    "only `for ... in range(...)`, `for ... in <list>`, `for ... in <set>`, \
-                     `for ... in <dict>`, and `for ... in <user iterable>` are supported by \
-                     codegen yet",
-                ));
+                            Ok(())
+                        })
+                    }
+                    (s, t) => unreachable!("iteration strategy {s:?} for {t:?} (#2644)"),
+                };
             }
         };
         let name = match target {

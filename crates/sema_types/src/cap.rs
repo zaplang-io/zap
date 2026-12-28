@@ -22,7 +22,8 @@
 //! `len` and `in` / `not in`; CAP-2 (#2642) subscript load, store and `del`,
 //! keyed by (container shape, [`IndexShape`]); CAP-3 (#2643) slice load and
 //! store, keyed by (container shape, [`SliceForm`], bound [`IndexShape`]);
-//! iteration / element support (#2644) adds its own rows.
+//! CAP-4 (#2644) iteration ([`iter_cap`]) and collection element support,
+//! keyed by ([`ElemShape`], [`ElemPos`]) ([`elem_cap`], [`elem_bound_cap`]).
 
 use zapc_diag::ErrorCode;
 
@@ -143,6 +144,12 @@ impl Reject {
     /// The message for an operand whose source type renders as `ty`.
     pub fn render(&self, ty: &str) -> String {
         self.template.replace("{ty}", ty)
+    }
+
+    /// The message for a cell whose template also carries the reason sema
+    /// found (`{why}`, the element row's bound half, #2644).
+    pub fn render_why(&self, ty: &str, why: &str) -> String {
+        self.render(ty).replace("{why}", why)
     }
 }
 
@@ -1098,6 +1105,450 @@ pub fn static_slice_indices(
     Some(out)
 }
 
+// --- iteration (CAP-4, #2644) ---------------------------------------------
+
+/// How lowering iterates a value: statement `for`, a comprehension or
+/// generator expression, and every builtin that consumes an iterable
+/// (`list(...)`, `set(...)`, `sum`, `sorted`, a `*` splat, …) all read this
+/// one row. The two lowering dispatchers (`lower_for` and `iterate_value`)
+/// emit a different loop shape for some strategies (the statement `for`
+/// walks a list in place; a comprehension walks a snapshot), but they agree
+/// on which strategy a shape takes. The header-only forms `for x in
+/// range(...)`, `enumerate(...)`, `zip(...)` and `for m in Enum` are syntax,
+/// not values, and stay outside the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterStrategy {
+    /// Walk a `list[T]` by index (`zap_list_len` / `zap_list_get_*`).
+    ListIndexed,
+    /// Walk a variadic `tuple[T, ...]`'s frozen list buffer by index (#1461).
+    VarTupleIndexed,
+    /// Snapshot a `set[T]` into a list (`zap_set_items`), then walk it.
+    SetSnapshot,
+    /// Snapshot a `heap[T]`'s array, then walk it (heap order).
+    HeapSnapshot,
+    /// Snapshot a `deque[T]` left to right (`zap_deque_items`, #983).
+    DequeSnapshot,
+    /// Snapshot an `oset[T]` in insertion order (`zap_oset_items`, #983).
+    OSetSnapshot,
+    /// A `dict[K, V]` iterates its keys (`zap_dict_keys_*`, #299, #1154).
+    DictKeys,
+    /// A `str` iterates its codepoints as `char`s, walking the UTF-8 buffer
+    /// once (D-0025).
+    StrCodepoints,
+    /// `bytes` iterates its bytes as `int64`s in 0..=255 (#1349).
+    BytesBytes,
+    /// `bytearray` iterates its bytes as `int64`s in 0..=255 (#1385).
+    ByteArrayBytes,
+    /// A `range` value: `zap_range_len` / `zap_range_get` by index.
+    RangeIndexed,
+    /// A fixed tuple iterates its fields in order (#2172), materialized into
+    /// a list. Only a homogeneous tuple has one element type; a mixed tuple
+    /// is rejected where the element type is derived ([`IterElem::Fields`]).
+    TupleFields,
+    /// The iteration protocol (D-0048): `__iter__` then `__next__`, or
+    /// `__next__` on a value that is its own iterator (a generator, a
+    /// generator expression, a user iterator). Both `__next__` forms, comma-ok
+    /// `-> (T, bool)` and `StopIteration` `-> T`, yield `T`.
+    Protocol,
+}
+
+/// Where a strategy's element type comes from. Payload types are not part of
+/// the table's key, so each stage reads the element off its own type model;
+/// this says which part of the type to read, so the two stages agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterElem {
+    /// The container's single type argument (`list[T]` -> `T`).
+    Payload,
+    /// A dict's key type `K`.
+    DictKey,
+    /// Always `int64` (a byte, or a `range` element).
+    Int64,
+    /// Always `char` (a codepoint).
+    Char,
+    /// The tuple's field type, when every field shares it.
+    Fields,
+    /// The iterator's `__next__` return (the `T` of `(T, bool)` or of `T`).
+    Next,
+}
+
+impl IterStrategy {
+    /// Where this strategy's element type comes from.
+    pub fn elem(self) -> IterElem {
+        use IterStrategy::*;
+        match self {
+            ListIndexed | VarTupleIndexed | SetSnapshot | HeapSnapshot | DequeSnapshot
+            | OSetSnapshot => IterElem::Payload,
+            DictKeys => IterElem::DictKey,
+            BytesBytes | ByteArrayBytes | RangeIndexed => IterElem::Int64,
+            StrCodepoints => IterElem::Char,
+            TupleFields => IterElem::Fields,
+            Protocol => IterElem::Next,
+        }
+    }
+}
+
+const ITER_NOT_ITERABLE: Reject = Reject {
+    code: ErrorCode::ZAP4070,
+    template: "type '{ty}' is not iterable: it must define '__iter__' \
+               (the 'Iterable' interface, D-0048)",
+};
+
+const ITER_OPTIONAL: Reject = Reject {
+    code: ErrorCode::ZAP4070,
+    template: "type '{ty}' is not iterable: the value may be None, so unwrap it \
+               first (`match`, `.unwrap()`, or narrow with `if x is not None:`)",
+};
+
+const ITER_VIEW: Reject = Reject {
+    code: ErrorCode::ZAP4070,
+    template: "type '{ty}' is not iterable yet: convert it first (`v.to_str()` / \
+               `v.to_bytes()`) (#2644)",
+};
+
+const ITER_EXCEPTION: Reject = Reject {
+    code: ErrorCode::ZAP4070,
+    template: "type '{ty}' is not iterable: an exception value is not a \
+               container (iterate its message, `str(e)`)",
+};
+
+/// The message lowering reports for an array iterated where the decision is
+/// still open (#2627): sema accepts it loosely (`Unknown` element), lowering
+/// has no strategy.
+pub const ITER_ARRAY_UNDECIDED: &str =
+    "iterating an array is not supported yet (undecided, #2627): index it \
+     (`a[i]` over `range(len(a))`) or reduce it (`a.sum()`, `a.min()`, `a.max()`)";
+
+/// The iteration row. `iterable` is the stage's answer to "does this nominal
+/// type (a struct, a data enum, an interface value) take part in the
+/// iteration protocol?" — it defines `__iter__`, or `__next__` itself, or it
+/// is an `Iterator[T]` / `Iterable[T]` interface value. Only read for
+/// [`Shape::Struct`] and [`Shape::Iface`].
+///
+/// [`Shape::Array`] is [`Cap::Defer`] on purpose: whether (and how) a numeric
+/// array iterates is undecided (#2627). Sema accepts it with an `Unknown`
+/// element as before; lowering reports [`ITER_ARRAY_UNDECIDED`].
+pub fn iter_cap(shape: Shape, iterable: bool) -> Cap<IterStrategy> {
+    use IterStrategy::*;
+    match shape {
+        Shape::List => Cap::Lower(ListIndexed),
+        Shape::VarTuple => Cap::Lower(VarTupleIndexed),
+        Shape::Set => Cap::Lower(SetSnapshot),
+        Shape::Heap => Cap::Lower(HeapSnapshot),
+        Shape::Deque => Cap::Lower(DequeSnapshot),
+        Shape::OSet => Cap::Lower(OSetSnapshot),
+        Shape::Dict => Cap::Lower(DictKeys),
+        Shape::Str => Cap::Lower(StrCodepoints),
+        Shape::Bytes => Cap::Lower(BytesBytes),
+        Shape::ByteArray => Cap::Lower(ByteArrayBytes),
+        Shape::Range => Cap::Lower(RangeIndexed),
+        Shape::Tuple => Cap::Lower(TupleFields),
+        Shape::Struct | Shape::Iface if iterable => Cap::Lower(Protocol),
+        Shape::Struct | Shape::Iface => Cap::Reject(ITER_NOT_ITERABLE),
+        Shape::Optional => Cap::Reject(ITER_OPTIONAL),
+        // A view's layout is a tuple-like record with no iterator (#2644).
+        Shape::StrView | Shape::BytesView => Cap::Reject(ITER_VIEW),
+        // An exception value's layout is a tuple-table record, not a struct
+        // with an iterator: before the table, lowering indexed past the end of
+        // its struct names and panicked (#2664).
+        Shape::Exception => Cap::Reject(ITER_EXCEPTION),
+        Shape::Scalar | Shape::Fn | Shape::Chan | Shape::Handle | Shape::Other => {
+            Cap::Reject(ITER_NOT_ITERABLE)
+        }
+        Shape::Array | Shape::Dynamic => Cap::Defer,
+    }
+}
+
+// --- collection element support (CAP-4, #2644) ----------------------------
+
+/// The shape of a collection *element* type. Finer than [`Shape`]: the
+/// element row distinguishes the scalars, because every scalar is stored in
+/// the same uniform 8-byte element word (RUNTIME-ABI "Collection layout") and
+/// which ones can be read back correctly is exactly what the row decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElemShape {
+    /// `bool`.
+    Bool,
+    /// `char`.
+    Char,
+    /// A signed fixed-width integer (`int8`..`int64`, an untyped integer
+    /// literal).
+    Int,
+    /// A tier-1 enum (an unboxed integer, #2190).
+    Enum,
+    /// `float64` (and an untyped float literal).
+    F64,
+    /// `float32` (#49).
+    F32,
+    /// `uint8`..`uint64` and `usize` (#552, #2518).
+    Unsigned,
+    /// `bigint`.
+    Bigint,
+    /// `complex` (#928).
+    Complex,
+    /// `str`.
+    Str,
+    /// `bytes` (#1074).
+    Bytes,
+    /// A nested collection or runtime container: `list`, `dict`, `set`,
+    /// `oset`, `heap`, `deque`, `channel`, `bytearray`, `range`, an atomic
+    /// array, a context variable.
+    Collection,
+    /// A variadic `tuple[T, ...]` (#1474).
+    VarTuple,
+    /// A struct-backed value: a user struct, a data enum, a fixed tuple, an
+    /// `Optional`, an interface value, an exception, a view.
+    Struct,
+    /// A function value (#1348).
+    Fn,
+    /// A raw C pointer `cptr[T]` / `cstr` (#542).
+    CPtr,
+    /// C `void` (`cvoid`): no storage. (`None` is a one-value word, stored
+    /// like a tier-1 enum.)
+    Void,
+    /// A value stored as an untyped pointer word: a numeric array, `py`,
+    /// `Any`, a match object, a context token, an earlier error.
+    Opaque,
+}
+
+impl ElemShape {
+    /// Every element shape, in declaration order. The generated grid
+    /// iterates it.
+    pub const ALL: [ElemShape; 18] = [
+        ElemShape::Bool,
+        ElemShape::Char,
+        ElemShape::Int,
+        ElemShape::Enum,
+        ElemShape::F64,
+        ElemShape::F32,
+        ElemShape::Unsigned,
+        ElemShape::Bigint,
+        ElemShape::Complex,
+        ElemShape::Str,
+        ElemShape::Bytes,
+        ElemShape::Collection,
+        ElemShape::VarTuple,
+        ElemShape::Struct,
+        ElemShape::Fn,
+        ElemShape::CPtr,
+        ElemShape::Void,
+        ElemShape::Opaque,
+    ];
+}
+
+/// The position an element type occupies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElemPos {
+    /// A `list` / `deque` / `tuple[T, ...]` element or a `dict` value.
+    Value,
+    /// A `channel` element (#800). The same cells as [`ElemPos::Value`]; kept
+    /// apart so the grid documents it.
+    Channel,
+    /// A hashed position: a `dict` key, a `set` / `oset` member.
+    Key,
+    /// A `heap` element: hashed-position representation, plus an order.
+    Heap,
+    /// A field of a fixed tuple that is itself stored in a collection. The
+    /// field lives in the tuple's own struct layout, not in an element word,
+    /// so only the #928 rule applies: no `bigint` and no `complex` there.
+    TupleField,
+}
+
+impl ElemPos {
+    /// Every position, in declaration order.
+    pub const ALL: [ElemPos; 5] = [
+        ElemPos::Value,
+        ElemPos::Channel,
+        ElemPos::Key,
+        ElemPos::Heap,
+        ElemPos::TupleField,
+    ];
+}
+
+/// How an element is stored: the ZIR `Elem` kind lowering builds (the
+/// variant names match `zapc_ir::Elem`; payloads such as a struct id or an
+/// interned nested type are filled in by lowering).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElemStrategy {
+    /// `Elem::Bool`: an `i64` word read back as `bool` (#274).
+    Bool,
+    /// `Elem::Char`: an `i64` word read back as `char` (#709).
+    Char,
+    /// `Elem::I64`: a plain signed `i64` word.
+    Word,
+    /// `Elem::Enum`: a tier-1 enum's discriminant word.
+    Enum,
+    /// `Elem::F64`: the reinterpreted `double` word (#569, #803).
+    F64,
+    /// `Elem::Complex`: a `ZapComplex` pointer word (#928, value positions).
+    Complex,
+    /// `Elem::Ptr`: a `str` (or opaque) pointer word.
+    Ptr,
+    /// `Elem::Bytes`: a `ZapStr` pointer word read back as `bytes` (#1074).
+    Bytes,
+    /// `Elem::Nested`: a pointer word with its full type interned (#625).
+    Nested,
+    /// `Elem::VarTuple`: a hashable frozen-list pointer word (#1474).
+    VarTuple,
+    /// `Elem::Struct`: a struct pointer word (hashed via `__hash__`).
+    Struct,
+    /// `Elem::Func`: a closure-record word with its signature (#1348).
+    Func,
+    /// Stored in the enclosing tuple's struct layout ([`ElemPos::TupleField`]).
+    Field,
+}
+
+const ELEM_BIGINT_COMPLEX: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "bigint is not supported as a collection element, and complex only as a list \
+               element / dict value / channel element (not a dict/set key, heap element, or \
+               array dtype), yet",
+};
+
+const ELEM_F32: Reject = Reject {
+    code: ErrorCode::ZAP4027,
+    template: "'f32'/'float32' is not supported as a collection element yet (only 'f64' \
+               is); use 'array[f32]' for dense f32 data",
+};
+
+const ELEM_UNSIGNED: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "{ty} is not supported as a collection element yet: an element word reads \
+               back as a signed int64 (use int64, a struct / tuple field, or array[{ty}] \
+               for dense data)",
+};
+
+/// #2666: sema had no check, lowering's was unlocated.
+const ELEM_CPTR: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a raw C pointer ({ty}) cannot be stored in a Zap collection (it would be \
+               traced as a GC reference); keep it in a `cptr` binding or a `@repr(c)` \
+               struct field",
+};
+
+const ELEM_VOID: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "{ty} cannot be a collection element: it has no storage",
+};
+
+/// The element-support row: whether an element of shape `e` can be stored in
+/// position `pos`, and how. This is the representation half — what the
+/// uniform element word can hold and read back. Lowering's `elem_kind` reads
+/// it with [`ElemPos::Key`] (its strictest position: no `complex`), and
+/// `value_elem_kind` with [`ElemPos::Value`].
+pub fn elem_cap(e: ElemShape, pos: ElemPos) -> Cap<ElemStrategy> {
+    use ElemStrategy::*;
+    if pos == ElemPos::TupleField {
+        // A tuple field lives in the tuple's struct layout. Only the #928
+        // rule applies to it (no bigint, no complex).
+        return match e {
+            ElemShape::Bigint | ElemShape::Complex => Cap::Reject(ELEM_BIGINT_COMPLEX),
+            _ => Cap::Lower(Field),
+        };
+    }
+    let value = matches!(pos, ElemPos::Value | ElemPos::Channel);
+    match e {
+        ElemShape::Bool => Cap::Lower(Bool),
+        ElemShape::Char => Cap::Lower(Char),
+        ElemShape::Int => Cap::Lower(Word),
+        ElemShape::Enum => Cap::Lower(Enum),
+        ElemShape::F64 => Cap::Lower(F64),
+        ElemShape::Str | ElemShape::Opaque => Cap::Lower(Ptr),
+        ElemShape::Bytes => Cap::Lower(Bytes),
+        ElemShape::Collection => Cap::Lower(Nested),
+        ElemShape::VarTuple => Cap::Lower(VarTuple),
+        ElemShape::Struct => Cap::Lower(Struct),
+        ElemShape::Fn => Cap::Lower(Func),
+        ElemShape::Complex if value => Cap::Lower(Complex),
+        ElemShape::Complex | ElemShape::Bigint => Cap::Reject(ELEM_BIGINT_COMPLEX),
+        ElemShape::F32 => Cap::Reject(ELEM_F32),
+        ElemShape::Unsigned => Cap::Reject(ELEM_UNSIGNED),
+        ElemShape::CPtr => Cap::Reject(ELEM_CPTR),
+        ElemShape::Void => Cap::Reject(ELEM_VOID),
+    }
+}
+
+const ELEM_UNHASHABLE: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "{ty} cannot be a dict key or a set / oset element: {why}",
+};
+
+const ELEM_UNORDERED: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "heap[{ty}] is not supported: a heap element must be orderable — an int, \
+               float, str, bytes, char, bool, tier-1 enum, a tuple of those, or a struct \
+               with @derive(Ord) / __cmp__",
+};
+
+/// The bound half of the element row (D-0139): a hashed position needs a
+/// `Hashable` element, a heap an orderable one. `hashable` / `orderable` are
+/// sema's answers (its struct method tables, #2516 / #2517); lowering's
+/// `elem_kind` has no method tables and never reads this half, so sema is
+/// its only authority. A rejection's `{why}` is the reason sema found.
+pub fn elem_bound_cap(pos: ElemPos, hashable: bool, orderable: bool) -> Option<Reject> {
+    match pos {
+        ElemPos::Key if !hashable => Some(ELEM_UNHASHABLE),
+        ElemPos::Heap if !orderable => Some(ELEM_UNORDERED),
+        _ => None,
+    }
+}
+
+/// The sema-side element shape of a source type. `is_tier1_enum` decides a
+/// nominal name (`true`: a tier-1 enum, an unboxed integer).
+pub fn sema_elem_shape(ty: &crate::Ty, is_tier1_enum: impl Fn(&str) -> bool) -> ElemShape {
+    use crate::Ty as T;
+    match ty {
+        T::Bool => ElemShape::Bool,
+        T::Char => ElemShape::Char,
+        T::Int64 | T::Int32 | T::Int16 | T::Int8 | T::UntypedInt => ElemShape::Int,
+        // `usize` is unsigned (pointer width, `Ty::is_unsigned`).
+        T::Uint8 | T::Uint16 | T::Uint32 | T::Uint64 | T::Usize => ElemShape::Unsigned,
+        T::Float64 | T::UntypedFloat => ElemShape::F64,
+        T::Float32 => ElemShape::F32,
+        T::Bigint => ElemShape::Bigint,
+        T::Complex => ElemShape::Complex,
+        T::Str => ElemShape::Str,
+        T::Bytes => ElemShape::Bytes,
+        T::List(_)
+        | T::Dict(..)
+        | T::Set(_)
+        | T::OSet(_)
+        | T::Heap(_)
+        | T::Deque(_)
+        | T::Chan(_)
+        | T::ByteArray
+        | T::Range
+        | T::AtomicArray(_)
+        | T::ContextVar(_) => ElemShape::Collection,
+        T::VarTuple(_) => ElemShape::VarTuple,
+        T::Named(n, _) if is_tier1_enum(n) => ElemShape::Enum,
+        T::Named(..)
+        | T::Tuple(_)
+        | T::Optional(_)
+        | T::Iface(..)
+        | T::StrView
+        | T::BytesView
+        | T::NetHandle(_)
+        | T::TlsHandle(_)
+        | T::IoHandle(_)
+        | T::NativeHandle(_)
+        | T::CryptoCtx(_) => ElemShape::Struct,
+        T::Func(_) | T::CFn(_) => ElemShape::Fn,
+        T::CPtr(_) | T::CStr => ElemShape::CPtr,
+        // `None` as an element is a tier-1-enum-shaped word whose only value
+        // is 0 (lowering's `NONE_TY`): `list[None]` stores and prints.
+        T::Unit => ElemShape::Enum,
+        T::CVoid => ElemShape::Void,
+        T::Array(..)
+        | T::Py
+        | T::Any
+        | T::Unknown
+        | T::Match
+        | T::CtxToken
+        | T::TypeVal(_)
+        | T::TypeHandle => ElemShape::Opaque,
+    }
+}
+
 // --- sema-side shape ------------------------------------------------------
 
 /// The sema-side shape of a source type. `classify_named` decides a nominal
@@ -1166,3 +1617,5 @@ pub fn sema_shape(ty: &crate::Ty, classify_named: impl Fn(&str) -> Shape) -> Sha
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_iter_elem;

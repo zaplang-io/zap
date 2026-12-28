@@ -761,6 +761,42 @@ enum SubscriptOp {
     Del,
 }
 
+/// Why an iterable has no element type (#2644).
+#[derive(Clone, Copy, Debug)]
+enum IterFail {
+    /// The iteration row rejects the iterable's shape.
+    Reject(zapc_sema_types::cap::Reject),
+    /// A fixed tuple whose fields do not share one type (#2172).
+    MixedTuple,
+}
+
+/// Which element-row findings a call site of
+/// [`Checker::check_collection_elements`] reports (#2644). Each site kept the
+/// set of checks it ran before the row was one table; a finding is reported
+/// once per call, in the order heap, representation, `float32`,
+/// `bigint` / `complex`.
+#[derive(Clone, Copy, Debug)]
+struct ElemChecks {
+    /// A `heap` element must be orderable (#2517).
+    heap: bool,
+    /// The element word must read back: no unsigned (#2518), raw C pointer
+    /// (#2666) or `cvoid` element.
+    repr: bool,
+    /// No `float32` element (#49).
+    f32: bool,
+    /// No `bigint`, and `complex` only in value positions (#928).
+    numeric: bool,
+}
+
+impl ElemChecks {
+    const ALL: ElemChecks = ElemChecks {
+        heap: true,
+        repr: true,
+        f32: true,
+        numeric: true,
+    };
+}
+
 struct Checker {
     sigs: HashMap<String, FnSig>,
     /// A foreign digest can acquire an OpenSSL context only at this with head.
@@ -2199,9 +2235,12 @@ impl Checker {
         // struct key is judged by its `__hash__` / `__eq__` once known.
         let resolved = self.resolve_type(ty);
         self.check_unhashable_keys(&resolved, span);
-        self.check_heap_elements(&resolved, span);
         self.check_oset_elements(&resolved, span);
-        self.check_unsigned_elements(&resolved, span);
+        // The element row of the capability table on the resolved type
+        // (#2644). The syntactic `float32` / `bigint` gates below also see
+        // positions the resolved walk does not (a function type's parameters,
+        // an `array` dtype); a finding both report is reported once.
+        self.check_collection_elements(&resolved, span, ElemChecks::ALL);
         // An `f32`/`float32` slot is a representation gap iff some collection node
         // gated for it holds `f32`/`float32` as a *direct* type argument — e.g.
         // `dict[f32, _]`, `set[f32]`, `list[list[f32]]` (the inner `list`). It is
@@ -2225,7 +2264,7 @@ impl Checker {
             }
         }
         if f32_slot(ty) {
-            self.error(ErrorCode::ZAP4027, F32_COLLECTION_MSG.to_string(), span);
+            self.error_once(ErrorCode::ZAP4027, F32_COLLECTION_MSG, span);
         }
         // `bigint` has no collection slot in any container (`array` included).
         // `complex` (#928) is admitted as a *value* element — a `list`/`channel`
@@ -2284,67 +2323,42 @@ impl Checker {
         }
 
         if contains_numeric(ty, Pos::Free) {
-            let span = match ty {
-                Type::Named { span, .. } | Type::Tuple { span, .. } | Type::Func { span, .. } => {
-                    *span
-                }
-            };
-            self.error(
-                ErrorCode::ZAP4024,
-                BIGINT_COMPLEX_COLLECTION_MSG.to_string(),
-                span,
-            );
+            self.error_once(ErrorCode::ZAP4024, BIGINT_COMPLEX_COLLECTION_MSG, span);
         }
     }
 
-    /// Resolved-type (`Ty`) sibling of the `bigint`/`complex` representation gate
-    /// (D-0139/#807): `bigint`/`complex` have no collection slot in any container.
+    /// Report `msg` at `span` unless the identical error is already reported
+    /// there (two gates that see the same finding, #2644).
+    fn error_once(&mut self, code: ErrorCode, msg: &str, span: Span) {
+        let reported = self
+            .errors
+            .iter()
+            .any(|x| x.code == code && x.span == span && x.message == msg);
+        if !reported {
+            self.error(code, msg.to_string(), span);
+        }
+    }
+
+    /// Resolved-type (`Ty`) sibling of the representation gates (D-0139/#807):
+    /// the element row of the capability table (#2644) on an expression's type.
     fn check_numeric_container_value(&mut self, ty: &Ty, span: Span) {
         // `Any` as a hashed/ordered KEY (#1728) is gated on the same resolved-type
         // walk, since every collection expression's type flows through here.
         self.check_any_key_value(ty, span);
         self.check_unhashable_keys(ty, span);
-        self.check_heap_elements(ty, span);
         self.check_oset_elements(ty, span);
-        self.check_unsigned_elements(ty, span);
-        // `complex` is admitted as a *value* element (#928): a `list` element, a
-        // `dict` VALUE, or a `channel` element — but not as a `dict`/`set` key or a
-        // `heap` element (a hashed/ordered position; complex-as-key is a follow-up).
-        // `bigint` still has no collection slot in any position. A tuple nested
-        // inside a container keeps the stricter (key) rule for its fields, which
-        // preserves the pre-#928 behaviour for complex-in-a-nested-tuple.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Pos {
-            Free,
-            Value,
-            Key,
-        }
-        fn bad(ty: &Ty, pos: Pos) -> bool {
-            match ty {
-                Ty::Bigint => pos != Pos::Free,
-                Ty::Complex => pos == Pos::Key,
-                Ty::List(elem) | Ty::Chan(elem) | Ty::Deque(elem) => bad(elem, Pos::Value),
-                Ty::Set(elem) | Ty::Heap(elem) | Ty::OSet(elem) => bad(elem, Pos::Key),
-                Ty::Dict(key, value) => bad(key, Pos::Key) || bad(value, Pos::Value),
-                Ty::Tuple(elems) => {
-                    let p = if pos == Pos::Free {
-                        Pos::Free
-                    } else {
-                        Pos::Key
-                    };
-                    elems.iter().any(|elem| bad(elem, p))
-                }
-                _ => false,
-            }
-        }
-
-        if bad(ty, Pos::Free) {
-            self.error(
-                ErrorCode::ZAP4024,
-                BIGINT_COMPLEX_COLLECTION_MSG.to_string(),
-                span,
-            );
-        }
+        // The element row of the capability table (#2644): `heap` order, the
+        // representation gaps (unsigned, raw C pointer, `cvoid`), `bigint`
+        // anywhere and `complex` outside a value position (#928). `float32`
+        // has its own value gate (`check_float_container_value`).
+        self.check_collection_elements(
+            ty,
+            span,
+            ElemChecks {
+                f32: false,
+                ..ElemChecks::ALL
+            },
+        );
     }
 
     /// Reject an unhashable `dict` key / `set` / `oset` element (#2516), as
@@ -2360,20 +2374,18 @@ impl Checker {
         let mut found: Option<(Ty, String)> = None;
         self.find_unhashable_key(ty, &mut found);
         if let Some((key, why)) = found {
-            let msg = format!(
-                "{} cannot be a dict key or a set / oset element: {why}",
-                key.display()
-            );
+            // The bound half of the element row (#2644): a hashed position
+            // needs a `Hashable` element; `why` is the reason sema found.
+            let r = zapc_sema_types::cap::elem_bound_cap(
+                zapc_sema_types::cap::ElemPos::Key,
+                false,
+                true,
+            )
+            .expect("an unhashable key is rejected by the element row (#2644)");
             // A constructor's written key is checked both by its own
             // pre-check and, now that its element resolves fully (#2611), on
             // the constructed type: report it once.
-            let reported = self
-                .errors
-                .iter()
-                .any(|e| e.code == ErrorCode::ZAP4024 && e.span == span && e.message == msg);
-            if !reported {
-                self.error(ErrorCode::ZAP4024, msg, span);
-            }
+            self.error_once(r.code, &r.render_why(&key.display(), &why), span);
         }
     }
 
@@ -2413,10 +2425,16 @@ impl Checker {
                 None => return,
             },
         };
-        self.check_unsigned_elements(&full, span);
-        if container == "heap" {
-            self.check_heap_elements(&full, span);
-        }
+        self.check_collection_elements(
+            &full,
+            span,
+            ElemChecks {
+                heap: container == "heap",
+                repr: true,
+                f32: false,
+                numeric: false,
+            },
+        );
     }
 
     fn check_ctor_keys_inner(&mut self, container: &str, index: &Expr, span: Span, names: bool) {
@@ -2438,98 +2456,96 @@ impl Checker {
         }
     }
 
-    /// A `heap[T]` element must be orderable (#2517): the #2490 sort rule
-    /// (numbers, `bool`, `char`, `str`, `bytes`, tier-1 enums, tuples of those,
-    /// ordered structs). Before, any other element (a list, an `Optional`,
-    /// `complex`) passed sema and failed in lowering with an unlocated
-    /// ZAP6001. `float32` keeps its own ZAP4027 and an unsigned element its
-    /// own ZAP4024 (#2518).
-    fn check_heap_elements(&mut self, ty: &Ty, span: Span) {
+    /// The element row of the capability table (#2644), checked on every
+    /// collection type: each direct element, key and value is looked up in
+    /// [`cap::elem_cap`] at its position, and a `heap` element in the bound
+    /// half [`cap::elem_bound_cap`]. Lowering's `elem_kind` reads the same
+    /// representation cells, so a type sema admits here lowers.
+    ///
+    /// The walk descends into nested collections, tuples and `Optional`s. A
+    /// field of a tuple stored in a collection is a [`cap::ElemPos::TupleField`]
+    /// (the #928 rule); an `Optional` starts afresh (its payload is a struct
+    /// field, not an element). `checks` picks the findings this site reports.
+    fn check_collection_elements(&mut self, ty: &Ty, span: Span, checks: ElemChecks) {
+        use zapc_sema_types::cap::{elem_bound_cap, elem_cap, Cap, ElemPos, ElemShape, Reject};
         if self.comptime_for_depth > 0 {
             return;
         }
-        fn find(s: &Checker, ty: &Ty) -> Option<Ty> {
-            match ty {
-                Ty::Heap(e) => {
-                    // `float32` and the unsigned widths keep their own
-                    // collection-element errors (ZAP4027, #2518).
-                    let ok =
-                        matches!(e.as_ref(), Ty::Float32) || e.is_unsigned() || s.sort_orderable(e);
-                    if ok {
-                        find(s, e)
-                    } else {
-                        Some((**e).clone())
+        #[derive(Default)]
+        struct Found {
+            heap: Option<(Reject, Ty)>,
+            repr: Option<(Reject, Ty)>,
+            f32: Option<(Reject, Ty)>,
+            numeric: Option<(Reject, Ty)>,
+        }
+        fn visit(s: &Checker, e: &Ty, pos: ElemPos, found: &mut Found) {
+            let shape = zapc_sema_types::cap::sema_elem_shape(e, |n| {
+                s.is_tier1_enum(&Ty::Named(n.to_string(), vec![]))
+            });
+            if let Cap::Reject(r) = elem_cap(shape, pos) {
+                let slot = match shape {
+                    ElemShape::Unsigned | ElemShape::CPtr | ElemShape::Void => &mut found.repr,
+                    ElemShape::F32 => &mut found.f32,
+                    _ => &mut found.numeric,
+                };
+                slot.get_or_insert((r, e.clone()));
+            }
+            if pos == ElemPos::Heap {
+                // `float32` and the unsigned widths keep their own
+                // representation errors (#2518).
+                let orderable =
+                    matches!(shape, ElemShape::F32 | ElemShape::Unsigned) || s.sort_orderable(e);
+                if let Some(r) = elem_bound_cap(pos, true, orderable) {
+                    found.heap.get_or_insert((r, e.clone()));
+                }
+            }
+        }
+        fn walk(s: &Checker, ty: &Ty, in_collection: bool, found: &mut Found) {
+            let children: Vec<(&Ty, ElemPos)> = match ty {
+                Ty::List(e) | Ty::Deque(e) | Ty::VarTuple(e) => vec![(e, ElemPos::Value)],
+                Ty::Chan(e) => vec![(e, ElemPos::Channel)],
+                Ty::Set(e) | Ty::OSet(e) => vec![(e, ElemPos::Key)],
+                Ty::Heap(e) => vec![(e, ElemPos::Heap)],
+                Ty::Dict(k, v) => vec![(k, ElemPos::Key), (v, ElemPos::Value)],
+                Ty::Tuple(fields) => {
+                    for f in fields {
+                        if in_collection {
+                            visit(s, f, ElemPos::TupleField, found);
+                        }
+                        walk(s, f, in_collection, found);
                     }
+                    return;
                 }
-                Ty::List(e)
-                | Ty::Set(e)
-                | Ty::OSet(e)
-                | Ty::Chan(e)
-                | Ty::Deque(e)
-                | Ty::Optional(e) => find(s, e),
-                Ty::Dict(k, v) => find(s, k).or_else(|| find(s, v)),
-                Ty::Tuple(es) => es.iter().find_map(|e| find(s, e)),
-                _ => None,
-            }
-        }
-        if let Some(e) = find(self, ty) {
-            self.error(
-                ErrorCode::ZAP4024,
-                format!(
-                    "heap[{}] is not supported: a heap element must be orderable — an int, \
-                     float, str, bytes, char, bool, tier-1 enum, a tuple of those, or a \
-                     struct with @derive(Ord) / __cmp__",
-                    e.display()
-                ),
-                span,
-            );
-        }
-    }
-
-    /// An unsigned integer is not yet a collection element (#2518, a
-    /// follow-up of #552): the uniform element word reads back as a signed
-    /// `int64`, so a `uint64` above `INT64_MAX` would mis-render. Rejected in
-    /// sema at the type, like a `bigint` element, instead of an unlocated
-    /// ZAP6001 from lowering. A struct / tuple / `Optional` *field* of an
-    /// unsigned type is fine; only a direct element, key or value is not.
-    fn check_unsigned_elements(&mut self, ty: &Ty, span: Span) {
-        if self.comptime_for_depth > 0 {
-            return;
-        }
-        fn find(ty: &Ty) -> Option<Ty> {
-            let direct = |e: &Ty| -> Option<Ty> {
-                if e.is_unsigned() {
-                    Some(e.clone())
-                } else {
-                    find(e)
-                }
+                Ty::Optional(e) => return walk(s, e, false, found),
+                _ => return,
             };
-            match ty {
-                Ty::List(e)
-                | Ty::Set(e)
-                | Ty::OSet(e)
-                | Ty::Heap(e)
-                | Ty::Deque(e)
-                | Ty::Chan(e)
-                | Ty::VarTuple(e) => direct(e),
-                Ty::Dict(k, v) => direct(k).or_else(|| direct(v)),
-                Ty::Tuple(es) => es.iter().find_map(find),
-                Ty::Optional(e) => find(e),
-                _ => None,
+            for (e, pos) in children {
+                visit(s, e, pos, found);
+                walk(s, e, true, found);
             }
         }
-        if let Some(e) = find(ty) {
-            self.error(
-                ErrorCode::ZAP4024,
-                format!(
-                    "{} is not supported as a collection element yet: an element word \
-                     reads back as a signed int64 (use int64, a struct / tuple field, or \
-                     array[{}] for dense data)",
-                    e.display(),
-                    e.display()
-                ),
-                span,
-            );
+        let mut found = Found::default();
+        walk(self, ty, false, &mut found);
+        let report = [
+            (checks.heap, found.heap),
+            (checks.repr, found.repr),
+            (checks.f32, found.f32),
+            (checks.numeric, found.numeric),
+        ];
+        for (on, finding) in report {
+            let Some((r, e)) = finding.filter(|_| on) else {
+                continue;
+            };
+            let msg = r.render(&e.display());
+            // A constructor's written type is checked by its own pre-check
+            // and again on the constructed type: report a finding once.
+            let reported = self
+                .errors
+                .iter()
+                .any(|x| x.code == r.code && x.span == span && x.message == msg);
+            if !reported {
+                self.error(r.code, msg, span);
+            }
         }
     }
 
@@ -2920,27 +2936,16 @@ impl Checker {
     /// representation gap; an inferred `UntypedFloat` defaults to `f64`, so it is
     /// admitted.
     fn check_float_container_value(&mut self, ty: &Ty, span: Span) {
-        fn unsupported(ty: &Ty) -> bool {
-            match ty {
-                Ty::List(t)
-                | Ty::Heap(t)
-                | Ty::Chan(t)
-                | Ty::Set(t)
-                | Ty::Deque(t)
-                | Ty::OSet(t) => matches!(**t, Ty::Float32) || unsupported(t),
-                Ty::Dict(k, v) => {
-                    matches!(**k, Ty::Float32)
-                        || matches!(**v, Ty::Float32)
-                        || unsupported(k)
-                        || unsupported(v)
-                }
-                Ty::Tuple(ts) => ts.iter().any(unsupported),
-                _ => false,
-            }
-        }
-        if unsupported(ty) {
-            self.error(ErrorCode::ZAP4027, F32_COLLECTION_MSG.to_string(), span);
-        }
+        self.check_collection_elements(
+            ty,
+            span,
+            ElemChecks {
+                heap: false,
+                repr: false,
+                f32: true,
+                numeric: false,
+            },
+        );
     }
 
     fn new() -> Checker {
@@ -10174,6 +10179,12 @@ impl Checker {
             } else {
                 base
             };
+            // A variadic / `**kw` collector stores each argument as a
+            // collection element: the element row applies at the parameter
+            // (#2628, #2644), as it does to a written `list[T]` annotation.
+            if p.variadic || p.kwargs {
+                self.check_collection_elements(&ty, p.span, ElemChecks::ALL);
+            }
             self.declare_param(&p.name, ty, p.span);
         }
         for st in &f.body.stmts {
@@ -10655,7 +10666,7 @@ impl Checker {
                 target,
                 iter,
                 body,
-                span,
+                span: _,
             } => {
                 // Iterating an enum *type* yields its members in declaration
                 // order (`for col in Color:`, D-0018). The iterable is a type
@@ -10674,11 +10685,13 @@ impl Checker {
                         }
                     } else {
                         let it = self.infer(iter);
-                        self.iter_element(&it, *span)
+                        self.iter_element(&it, expr_span(iter))
                     }
                 } else {
+                    // A rejected iterable is reported at the iterable (#2644),
+                    // where lowering's repeat of the cell reports it too.
                     let it = self.infer(iter);
-                    self.iter_element(&it, *span)
+                    self.iter_element(&it, expr_span(iter))
                 };
                 self.push_scope();
                 match target {
@@ -13306,65 +13319,97 @@ impl Checker {
     /// comma-ok form `-> (T, bool)` and the Python/`StopIteration` form `-> T`
     /// both yield `T`. `Unknown`/`Py` stay permissive.
     fn iterable_elem(&self, it: &Ty) -> Option<Ty> {
-        match it {
-            Ty::Range => Some(Ty::Int64),
-            Ty::List(t)
-            | Ty::Set(t)
-            | Ty::Heap(t)
-            | Ty::Deque(t)
-            | Ty::OSet(t)
-            | Ty::VarTuple(t) => Some((**t).clone()),
-            // A fixed tuple iterates its fields in order (#2172), with CPython
-            // semantics, when it is **homogeneous** — every element shares one
-            // type, so the loop variable has a single static type. The empty
-            // tuple iterates zero times (its element type is never observed, so
-            // `Unknown`). A mixed-type tuple is deliberately not iterable (there
-            // is no single element type in a statically-typed language): index
-            // its fields or build a list. `iter_element` turns the `None` here
-            // into a tuple-specific diagnostic.
-            Ty::Tuple(elems) => match elems.split_first() {
-                None => Some(Ty::Unknown),
-                Some((first, rest)) => rest.iter().all(|t| t == first).then(|| first.clone()),
-            },
-            // Iterating a dict yields its keys (Python semantics, ticket #299);
-            // `for k, v` uses `d.items()`. Order is unspecified (hash order).
-            Ty::Dict(k, _) => Some((**k).clone()),
-            Ty::Str => Some(Ty::Char),
-            // Iterating `bytes` yields its raw bytes as unsigned `int64`s in
-            // 0..=255 (#1349), byte-wise (not UTF-8-decoded) — matching Python,
-            // and distinct from `str`'s codepoint (`char`) iteration.
-            Ty::Bytes => Some(Ty::Int64),
-            // Iterating a `bytearray` yields its bytes as unsigned `int64`s in
-            // 0..=255 (#1385), byte-wise like `bytes`.
-            Ty::ByteArray => Some(Ty::Int64),
-            Ty::Unknown | Ty::Py => Some(Ty::Unknown),
-            // A numeric array iterates loosely (#2291): element-wise, yielding an
-            // `Unknown` element exactly as the pre-#2291 `Unknown` array did (the
-            // ZIR computes the real per-element scalar). This keeps `sum(a)`,
-            // `min(a)`/`max(a)`, `for x in a`, and array comprehensions accepting
-            // an array argument, decaying its dtype on the reduction/iteration.
-            Ty::Array(..) => Some(Ty::Unknown),
-            // A value typed as the built-in generic `Iterator[T]` / `Iterable[T]`
-            // interface (#1382 phase 1, RFC #1417) iterates at element type `T`:
-            // the instantiation's single argument (#1428 carries it on the type).
-            Ty::Iface(n, args) if n == "Iterator" || n == "Iterable" => {
-                Some(args.first().cloned().unwrap_or(Ty::Unknown))
-            }
-            Ty::Named(_, _) if self.is_json_value(it) => Some(it.clone()),
-            Ty::Named(_, _) => {
-                let info = self.struct_info(it)?;
-                let iter_ty = if let Some(sig) = info.methods.get("__iter__") {
-                    sig.ret.clone()
-                } else if info.methods.contains_key("__next__") {
-                    it.clone()
-                } else {
-                    return None;
-                };
-                let next = self.struct_info(&iter_ty)?.methods.get("__next__")?;
-                Some(next_elem(&next.ret))
-            }
-            _ => None,
+        self.iter_cell(it).ok()
+    }
+
+    /// The iteration row of the capability table (#2644) on a source type,
+    /// then the element type its strategy names ([`cap::IterElem`]). Statement
+    /// `for`, comprehensions, generator expressions and every builtin that
+    /// consumes an iterable go through here; lowering repeats the same lookup
+    /// on its ZIR type (`FnLower::iter_strategy`).
+    fn iter_cell(&self, it: &Ty) -> Result<Ty, IterFail> {
+        use zapc_sema_types::cap::{iter_cap, Cap, IterElem, Shape};
+        // `JsonValue` iterates through its prelude adapter and yields
+        // `JsonValue` (a data enum whose `__iter__` is not a struct method).
+        if self.is_json_value(it) {
+            return Ok(it.clone());
         }
+        // A tier-1 enum declaring `__iter__`: whether that dunder takes effect
+        // is #2639's decision. Left to lowering, as for `len` / `in`.
+        if self.tier1_enum_declares(it, "__iter__") {
+            return Ok(Ty::Unknown);
+        }
+        let shape = match self.cap_shape(it) {
+            // A type variable or `Any` was never iterable here (there is no
+            // bound or descriptor path for iteration yet): only an erased
+            // value (`py`, an earlier error) is decided after specialization.
+            Shape::Dynamic if !matches!(it, Ty::Unknown | Ty::Py) => Shape::Other,
+            s => s,
+        };
+        let iterable = match it {
+            // A value typed as the built-in `Iterator[T]` / `Iterable[T]`
+            // interface (#1382 phase 1, RFC #1417).
+            Ty::Iface(n, _) => n == "Iterator" || n == "Iterable",
+            _ => self.protocol_elem(it).is_some(),
+        };
+        let s = match iter_cap(shape, iterable) {
+            Cap::Lower(s) => s,
+            Cap::Reject(r) => return Err(IterFail::Reject(r)),
+            // A numeric array iterates loosely (#2291, undecided #2627): an
+            // `Unknown` element, decaying its dtype on the iteration. `py` /
+            // an earlier error stays permissive.
+            Cap::Defer => return Ok(Ty::Unknown),
+        };
+        Ok(match (s.elem(), it) {
+            (
+                IterElem::Payload,
+                Ty::List(t)
+                | Ty::Set(t)
+                | Ty::Heap(t)
+                | Ty::Deque(t)
+                | Ty::OSet(t)
+                | Ty::VarTuple(t),
+            ) => (**t).clone(),
+            // Iterating a dict yields its keys (Python semantics, #299);
+            // `for k, v` uses `d.items()`. Order is unspecified (#1066).
+            (IterElem::DictKey, Ty::Dict(k, _)) => (**k).clone(),
+            // `bytes` / `bytearray` iterate their bytes as `int64`s in 0..=255
+            // (#1349, #1385); a `range` its integers.
+            (IterElem::Int64, _) => Ty::Int64,
+            (IterElem::Char, _) => Ty::Char,
+            // A fixed tuple iterates its fields in order (#2172) when it is
+            // homogeneous: the loop variable has one static type. The empty
+            // tuple iterates zero times (`Unknown`, never observed). A
+            // mixed-type tuple has no single element type.
+            (IterElem::Fields, Ty::Tuple(elems)) => match elems.split_first() {
+                None => Ty::Unknown,
+                Some((first, rest)) if rest.iter().all(|t| t == first) => first.clone(),
+                Some(_) => return Err(IterFail::MixedTuple),
+            },
+            (IterElem::Next, Ty::Iface(_, args)) => args.first().cloned().unwrap_or(Ty::Unknown),
+            (IterElem::Next, _) => self
+                .protocol_elem(it)
+                .expect("an iterable struct has a protocol element (#2644)"),
+            (e, t) => unreachable!("iteration element {e:?} of {t:?} (#2644)"),
+        })
+    }
+
+    /// The element type of a user type's iteration protocol (D-0048): its
+    /// `__iter__` names the iterator, whose `__next__` gives the element; a
+    /// struct with `__next__` but no `__iter__` is its own iterator. Both
+    /// `__next__` forms, comma-ok `-> (T, bool)` and `-> T`, yield `T`. `None`
+    /// when the type does not take part in the protocol.
+    fn protocol_elem(&self, it: &Ty) -> Option<Ty> {
+        let info = self.struct_info(it)?;
+        let iter_ty = if let Some(sig) = info.methods.get("__iter__") {
+            sig.ret.clone()
+        } else if info.methods.contains_key("__next__") {
+            it.clone()
+        } else {
+            return None;
+        };
+        let next = self.struct_info(&iter_ty)?.methods.get("__next__")?;
+        Some(next_elem(&next.ret))
     }
 
     /// The iterator type produced by `iter(x)` (#1382 phase 2, RFC #1417), or
@@ -13619,7 +13664,7 @@ impl Checker {
     fn check_comp_clauses(&mut self, clauses: &[CompClause]) {
         for c in clauses {
             let it = self.infer(&c.iter);
-            let e_ty = self.iter_element(&it, c.span);
+            let e_ty = self.iter_element(&it, expr_span(&c.iter));
             self.declare(&c.var, e_ty, c.span);
             for f in &c.ifs {
                 self.infer(f);
@@ -13627,29 +13672,30 @@ impl Checker {
         }
     }
 
+    /// The element type of iterating `it` (#2644), reporting a rejected
+    /// iterable at `span` with the cell's located diagnostic.
     fn iter_element(&mut self, it: &Ty, span: Span) -> Ty {
-        match self.iterable_elem(it) {
-            Some(e) => e,
-            None => {
-                // A mixed-type tuple reaches here (#2172): a fixed tuple is
-                // iterable only when homogeneous, so a tuple whose elements do
-                // not all share one type gets a tuple-specific message rather
-                // than the generic "define '__iter__'" (which does not apply).
-                let msg = if matches!(it, Ty::Tuple(_)) {
+        match self.iter_cell(it) {
+            Ok(e) => e,
+            // A fixed tuple is iterable only when homogeneous (#2172): a
+            // tuple-specific message, not the generic "define '__iter__'".
+            Err(IterFail::MixedTuple) => {
+                self.error(
+                    ErrorCode::ZAP4070,
                     format!(
                         "a tuple is iterable only when all its elements share one \
                          type; '{}' mixes element types — index its fields \
                          (t[0], t[1], …) or build a list to iterate it (#2172)",
                         it.display()
-                    )
-                } else {
-                    format!(
-                        "type '{}' is not iterable: it must define '__iter__' \
-                         (the 'Iterable' interface, D-0048)",
-                        it.display()
-                    )
-                };
-                self.error(ErrorCode::ZAP4070, msg, span);
+                    ),
+                    span,
+                );
+                Ty::Unknown
+            }
+            // A generator expression's clauses are checked again by the
+            // builtin that consumes it: report a rejection once.
+            Err(IterFail::Reject(r)) => {
+                self.error_once(r.code, &r.render(&it.display()), span);
                 Ty::Unknown
             }
         }
@@ -14895,21 +14941,6 @@ impl Checker {
             Ty::UntypedInt => Ty::Int64,
             Ty::UntypedFloat => Ty::Float64,
             other => other,
-        }
-    }
-
-    /// The element type of a builtin's iterable argument of type `t`
-    /// (#2492): a list / heap / deque element, `Unknown` for an erased value
-    /// or a numeric array, otherwise any iterable's element (`iter_element`),
-    /// with a located `ZAP4070` at `span` for a non-iterable.
-    fn builtin_iterable_elem(&mut self, t: &Ty, span: Span) -> Ty {
-        match t {
-            Ty::List(e) | Ty::Heap(e) | Ty::Deque(e) => (**e).clone(),
-            Ty::Unknown | Ty::Py | Ty::Array(..) => Ty::Unknown,
-            other => {
-                let other = other.clone();
-                self.iter_element(&other, span)
-            }
         }
     }
 
@@ -16734,6 +16765,11 @@ impl Checker {
                     }
                     let t = self.infer(&args[0].value);
                     let elem_opt = self.iterable_elem(&t);
+                    // A non-iterable argument is the iteration row's located
+                    // rejection (#2674), as for every other consumer.
+                    if elem_opt.is_none() {
+                        self.iter_element(&t, expr_span(&args[0].value));
+                    }
                     // Infer the start value once (if present) — its type is used
                     // both for the struct-accumulation path (#2270) and the
                     // numeric start check below.
@@ -17462,7 +17498,7 @@ impl Checker {
                     // Any iterable, any element type (#2492): each element is
                     // tested by its truthiness, as in Python.
                     let t = self.infer(&args[0].value);
-                    self.builtin_iterable_elem(&t, expr_span(&args[0].value));
+                    self.iter_element(&t, expr_span(&args[0].value));
                     return Ty::Bool;
                 }
                 // `reversed(xs)` (#1285): a NEW list with the elements of `xs` in
@@ -17981,7 +18017,7 @@ impl Checker {
                         }
                     }
                     // Any iterable (#2492).
-                    let elem = self.builtin_iterable_elem(&t, expr_span(&args[0].value));
+                    let elem = self.iter_element(&t, expr_span(&args[0].value));
                     return Ty::List(Box::new(Ty::Tuple(vec![Ty::Int64, elem])));
                 }
                 // `zip(a, b, …)` (#1302): an iterable of tuples, truncating to the
@@ -18003,7 +18039,7 @@ impl Checker {
                     for a in args {
                         // Any iterable (#2492).
                         let t = self.infer(&a.value);
-                        let e = self.builtin_iterable_elem(&t, expr_span(&a.value));
+                        let e = self.iter_element(&t, expr_span(&a.value));
                         parts.push(e);
                     }
                     return Ty::List(Box::new(Ty::Tuple(parts)));
@@ -18037,7 +18073,7 @@ impl Checker {
                     let mut elems = Vec::with_capacity(args.len() - 1);
                     for a in &args[1..] {
                         let t = self.infer(&a.value);
-                        elems.push(self.builtin_iterable_elem(&t, expr_span(&a.value)));
+                        elems.push(self.iter_element(&t, expr_span(&a.value)));
                     }
                     let ret_ty = match &args[0].value {
                         Expr::Name(f, _)
@@ -18076,7 +18112,7 @@ impl Checker {
                     // elements, as in Python; a lambda / builtin predicate is
                     // typed against the element (#2491).
                     let t = self.infer(&args[1].value);
-                    let elem = self.builtin_iterable_elem(&t, expr_span(&args[1].value));
+                    let elem = self.iter_element(&t, expr_span(&args[1].value));
                     if !matches!(&args[0].value, Expr::None(_)) {
                         self.type_fn_arg("filter()", &args[0].value, std::slice::from_ref(&elem));
                     }
@@ -21265,7 +21301,7 @@ impl Checker {
                     let iterable = matches!(at, Ty::List(_) | Ty::Heap(_) | Ty::Deque(_))
                         || self.iterable_elem(&at).is_some();
                     let elem = if iterable {
-                        self.builtin_iterable_elem(&at, expr_span(&a.value))
+                        self.iter_element(&at, expr_span(&a.value))
                     } else {
                         Ty::Unknown
                     };

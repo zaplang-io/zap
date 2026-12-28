@@ -40,7 +40,7 @@ tests/sema_lower/2596_default_ref_param.zap | unknown variable 'a' | #2596
 tests/sema_lower/2617_any_box_lambda.zap | cannot infer this lambda's type here | #2617
 tests/sema_lower/2617_lambda_yield.zap | cannot infer this lambda's type here | #2617
 tests/sema_lower/2617_lambda_yield.zap | 'yield' outside a generator function (I#67) | #2617
-tests/sema_lower/2617_lambda_yield.zap | type '$gen:gen' is not iterable: define '__iter__' (the 'Iterable' interface, D-0048) | #2617
+tests/sema_lower/2617_lambda_yield.zap | type '$gen:gen' is not iterable: it must define '__iter__' (the 'Iterable' interface, D-0048) | #2617
 tests/sema_lower/2617_print_lambda.zap | cannot infer this lambda's type here | #2617
 tests/sema_lower/2618_vt_eq_tuple.zap | does not support == yet | #2629
 tests/sema_lower/2622_map_arity.zap | map() function must take one argument per iterable | #2622
@@ -66,24 +66,20 @@ tests/sema_lower/2626_pat_or_types.zap | or-pattern bindings must have matching 
 tests/sema_lower/2626_pat_or_types2.zap | or-pattern bindings must have matching types | #2626
 tests/sema_lower/2626_pat_toomany.zap | too many pattern fields | #2626
 tests/sema_lower/2627_array_eq_list.zap | array comparison takes two arrays or an array and a numeric scalar | #2627
-tests/sema_lower/2627_array_iter_comp.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
-tests/sema_lower/2627_array_list.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
-tests/sema_lower/2627_array_min.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
+tests/sema_lower/2627_array_iter_comp.zap | iterating an array is not supported yet (undecided, #2627) | #2627
+tests/sema_lower/2627_array_list.zap | iterating an array is not supported yet (undecided, #2627) | #2627
+tests/sema_lower/2627_array_min.zap | iterating an array is not supported yet (undecided, #2627) | #2627
 tests/sema_lower/2627_array_neg.zap | element-wise unary array operations are unsupported | #2627
 tests/sema_lower/2627_array_reshape_str.zap | reshape() dimensions must be integers | #2627
-tests/sema_lower/2627_array_sorted.zap | value of type Array(F64, 1) is not iterable (D-0048) | #2627
+tests/sema_lower/2627_array_sorted.zap | iterating an array is not supported yet (undecided, #2627) | #2627
 tests/sema_lower/2627_array_sum_start.zap | sum(array, start) is not supported; sum(array) | #2627
 tests/sema_lower/2627_array_unary_abs.zap | value of type `array[f64]` cannot be used as `int64` here | #2627
 tests/sema_lower/2627_array_where_nonarr.zap | where(cond, x, y): cond must be an array | #2627
-tests/sema_lower/2627_for_array.zap | only `for ... in range(...)`, `for ... in <list>`, `for ... in <set>`, `for ... in | #2627
+tests/sema_lower/2627_for_array.zap | iterating an array is not supported yet (undecided, #2627) | #2627
 tests/sema_lower/2628_assign_tuple_targets_idx.zap | only name and field targets are supported in tuple destructuring assignment yet | #2628
 tests/sema_lower/2628_aug_slice.zap | augmented assignment target must be a name, subscript, or field | #2628
-tests/sema_lower/2628_kw_uint8.zap | dict[str, uint8] has no len() | #2628
 tests/sema_lower/2628_swap_dict.zap | only name and field targets are supported in tuple destructuring assignment yet | #2628
 tests/sema_lower/2628_swap_mixed.zap | only name and field targets are supported in tuple destructuring assignment yet | #2628
-tests/sema_lower/2628_va_uint64.zap | list[uint64] has no len() | #2628
-tests/sema_lower/2628_va_uint8.zap | list[uint8] has no len() | #2628
-tests/sema_lower/2628_va_uint8_iter.zap | only `for ... in range(...)`, `for ... in <list>`, `for ... in <set>`, `for ... in | #2628
 tests/sema_lower/2629_vt_eq_struct.zap | tuple[...] of this element type does not support == yet (#1474) | #2629
 tests/sema_lower/2629_vt_eq_struct_derive.zap | tuple[...] of this element type does not support == yet (#1474) | #2629
 tests/sema_lower/2630_chan_eq.zap | value of type `chan[i64]` cannot be used as `int64` here | #2630
