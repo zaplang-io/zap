@@ -13,8 +13,8 @@ superseded-by:
 
 **Status:** Accepted (Discussion #2637, epic #2645). CAP-1 (#2641) lands the
 module and the `len` / `in` rows; CAP-2 (#2642) the subscript load / store /
-`del` rows; CAP-3 (#2643) the slice load / store rows; iteration / element
-support (#2644) follows.
+`del` rows; CAP-3 (#2643) the slice load / store rows; CAP-4 (#2644) the
+iteration and collection element support rows.
 
 ## Decision
 
@@ -166,6 +166,70 @@ not it defines the dunder (#1391 decides slice objects). The opaque handles
 keep their per-family message ("a tls handle cannot be sliced"). A slice
 aug-assignment (`xs[1:3] += ys`) keeps the load row (#2628), and
 `del xs[a:b]` is a parse error (ZAP2013), so neither has a row.
+
+### The iteration row (CAP-4)
+
+Statement `for`, comprehensions, generator expressions and every builtin that
+consumes an iterable read one row, `iter_cap(shape, iterable)`. The two
+lowering dispatchers (`lower_for` and `iterate_with`) emit a different loop for
+some strategies, but take the same strategy for every shape, and sema derives
+the element type from where the strategy says it comes from
+(`IterStrategy::elem`). `iterable` is the stage's answer for a nominal type: it
+defines `__iter__`, or `__next__` itself (D-0048), or it is an `Iterator[T]` /
+`Iterable[T]` interface value. The header forms `range(...)`, `enumerate(...)`,
+`zip(...)` and `for m in Enum` are syntax, not values, and stay outside it.
+
+| Shape | strategy | element |
+|---|---|---|
+| `List` / `VarTuple` | walk by index | `T` |
+| `Set` / `Heap` / `Deque` / `OSet` | walk a snapshot list | `T` |
+| `Dict` | walk the key list | `K` |
+| `Str` | codepoints | `char` |
+| `Bytes` / `ByteArray` | bytes | `int64` |
+| `Range` | `zap_range_get` by index | `int64` |
+| `Tuple` | fields materialized into a list | the shared field type (a mixed tuple is ZAP4070, #2172) |
+| `Struct` / `Iface` | `__iter__` + `__next__` if iterable, else **Reject** ZAP4070 | `__next__`'s `T` |
+| `Optional` | **Reject** ZAP4070 (unwrap first) | |
+| `StrView` / `BytesView` | **Reject** ZAP4070 (convert first) | |
+| `Exception` | **Reject** ZAP4070 (not a container, #2664) | |
+| `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4070 | |
+| `Array` | `Defer`: **undecided** (#2627); sema accepts with an `Unknown` element, lowering reports it | |
+| `Dynamic` | `Defer` | `Unknown` |
+
+A rejection is reported at the iterable, with its source type. A type variable
+and `Any` stay rejected in sema, as before the table (there is no bound or
+descriptor path for iteration yet). A tier-1 enum declaring `__iter__` is
+`Defer` in sema (#2639).
+
+### The element row (CAP-4)
+
+`elem_cap(ElemShape, ElemPos)` decides whether an element type can be stored
+in a position and as which ZIR `Elem` kind. `ElemShape` is finer than `Shape`
+(the scalars differ in what the uniform 8-byte element word can read back);
+`ElemPos` is `Value` (a `list` / `deque` / `tuple[T, ...]` element, a `dict`
+value), `Channel` (same cells as `Value`), `Key` (a `dict` key, a `set` /
+`oset` member), `Heap` (stored like a key) and `TupleField` (a field of a tuple
+stored in a collection: only the #928 rule applies there).
+
+| Element | `Value` / `Channel` | `Key` / `Heap` | `TupleField` |
+|---|---|---|---|
+| `bool` / `char` / signed int / tier-1 enum / `None` / `float64` | word | word | field |
+| `str` / `bytes` / nested collection / `tuple[T, ...]` / struct / function / opaque | pointer word | pointer word | field |
+| `complex` | `ZapComplex` word | **Reject** ZAP4024 | **Reject** ZAP4024 |
+| `bigint` | **Reject** ZAP4024 | **Reject** ZAP4024 | **Reject** ZAP4024 |
+| `float32` | **Reject** ZAP4027 | **Reject** ZAP4027 | field |
+| unsigned | **Reject** ZAP4024 (#2518) | **Reject** ZAP4024 | field |
+| `cptr` / `cstr` | **Reject** ZAP4024 (#2666) | **Reject** ZAP4024 | field |
+| `cvoid` | **Reject** ZAP4024 | **Reject** ZAP4024 | field |
+
+The bound half, `elem_bound_cap(pos, hashable, orderable)`, rejects a key that
+is not `Hashable` and a heap element that is not orderable. Only sema answers
+those flags (its struct method tables, #2516 / #2517); lowering's `elem_kind`
+has no method tables and reads the representation half only, with `Key` as its
+position (no `complex`); `value_elem_kind` reads `Value`. Sema walks every
+collection type it checks (annotations, expressions, constructors, and a
+variadic / `**kw` collector parameter, #2628) with one function,
+`check_collection_elements`.
 
 ## Rationale
 

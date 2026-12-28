@@ -4045,15 +4045,6 @@ fn flatten_array_literal<'e>(
     }
 }
 
-/// Classify a ZIR type into the element word kind collections store. Elements
-/// are uniform 8-byte words (RUNTIME-ABI §"Collection layout"): integers/bools
-/// go in as `i64`, reference types as pointers, and an `f64` as the reinterpreted
-/// `double` word ([`Elem::F64`]). `f64` is admitted in *every* collection position
-/// — value positions (list element I#569, dict VALUE / heap / channel #800
-/// Phase 1) and the hashed/ordered positions (dict KEY, set MEMBER #800 Phase 2 /
-/// #803): after `-0.0` canonicalisation and NaN rejection a float key hashes and
-/// compares as a plain `i64` word (D-0138). Only an `f32` element (ticket #49) and
-/// bigint/complex (`ZAP4024`) stay unsupported.
 /// The element-kind tag passed to `zap_vartuple_eq` / `zap_vartuple_hash`
 /// (#1474): 0 = plain 64-bit word (int/bool/char/enum), 1 = `f64`, 2 = `str`/
 /// `bytes` (`ZapStr` pointer). `None` for an element kind not supported yet
@@ -4067,26 +4058,57 @@ pub(super) fn vartuple_elem_tag(elem: Elem) -> Option<i64> {
     }
 }
 
+/// Classify a ZIR type into the element word kind collections store. Elements
+/// are uniform 8-byte words (RUNTIME-ABI §"Collection layout"): integers/bools
+/// go in as `i64`, reference types as pointers, and an `f64` as the reinterpreted
+/// `double` word ([`Elem::F64`]). `f64` is admitted in *every* collection position
+/// — value positions (list element I#569, dict VALUE / heap / channel #800
+/// Phase 1) and the hashed/ordered positions (dict KEY, set MEMBER #800 Phase 2 /
+/// #803): after `-0.0` canonicalisation and NaN rejection a float key hashes and
+/// compares as a plain `i64` word (D-0138). Only an `f32` element (ticket #49) and
+/// bigint/complex (`ZAP4024`) stay unsupported.
+///
+/// The decision is the element row of the capability table (#2644,
+/// `zapc_sema_types::cap::elem_cap`), the same cells sema checks at the type.
 fn elem_kind(t: Ty, nested: &RefCell<NestedInterner>) -> Result<Elem, LowerError> {
+    // The strictest position of the element row (no `complex`): dict keys,
+    // set / oset / heap members, and every site that does not say which
+    // position it fills (#2644). The bound half of the row (`Hashable` keys,
+    // orderable heap elements) is sema's: lowering has no method tables here.
+    elem_from_cap(t, zapc_sema_types::cap::ElemPos::Key, nested)
+}
+
+/// The capability-table element shape of a ZIR type (#2644). Sema's
+/// counterpart is `zapc_sema_types::cap::sema_elem_shape`.
+///
+/// - `bool` / `char` keep their own element kinds so Display renders a `bool`
+///   element as `True` / `False` and a `char` element as `'a'` (#274/#709).
+/// - A struct (user struct, data enum, fixed tuple, `Optional`, interface,
+///   exception, view) is a struct pointer word that hashes and compares via
+///   its own `__hash__` / `__eq__` (D-0047).
+/// - A nested collection (#625), a `bytearray` (#1385) and a `range` are
+///   pointer words whose full type is interned, so read-back recovers the
+///   precise type instead of defaulting a bare pointer to `str`.
+/// - A `bytes` element has its own kind (#1074, D-0241) so read-back recovers
+///   `bytes` (`len` counts bytes, not codepoints).
+/// - A function value keeps its signature (#1348) so a read-back call lowers
+///   to an indirect closure call.
+/// - A raw C pointer (#542) is never stored: the collection would trace it as
+///   a GC reference and the precise collector would scan foreign memory.
+fn lower_elem_shape(t: Ty) -> zapc_sema_types::cap::ElemShape {
+    use zapc_sema_types::cap::ElemShape as E;
     match t {
-        // `bool` (`Ty::I1`) and `char` (`Ty::Char`) each keep their own element
-        // kind so the Display protocol renders a `bool` element as `True`/`False`
-        // and a `char` element Python-style (`'a'`) (#274/#709); both are
-        // otherwise identical to an `i64` element (same word, suffix, and
-        // read-back word). An `int32` element stays `Elem::I64` and renders as a
-        // decimal — the `char`/`int32` IR types are now distinct, so this is
-        // unambiguous.
-        Ty::I1 => Ok(Elem::Bool),
-        Ty::Char => Ok(Elem::Char),
-        Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 => Ok(Elem::I64),
-        Ty::Enum(id) => Ok(Elem::Enum(id)),
-        // A struct element carries its id so a struct *key* hashes/compares via
-        // its own `__hash__`/`__eq__` (operator overloading, D-0047).
-        Ty::Struct(sid) => Ok(Elem::Struct(sid)),
-        // A nested collection (#625) is physically a pointer, but its full type is
-        // interned so read-back (`rows[i]`, iteration) recovers the precise
-        // `list`/`dict`/`set`/... type instead of defaulting a bare pointer to
-        // `str`. Dedup makes structurally-equal nestings compare equal.
+        Ty::I1 => E::Bool,
+        Ty::Char => E::Char,
+        Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 => E::Int,
+        Ty::Enum(_) => E::Enum,
+        Ty::F64 => E::F64,
+        Ty::F32 => E::F32,
+        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => E::Unsigned,
+        Ty::Bigint => E::Bigint,
+        Ty::Complex => E::Complex,
+        Ty::Ptr => E::Str,
+        Ty::Bytes => E::Bytes,
         Ty::List(_)
         | Ty::Dict(..)
         | Ty::Set(_)
@@ -4095,63 +4117,65 @@ fn elem_kind(t: Ty, nested: &RefCell<NestedInterner>) -> Result<Elem, LowerError
         | Ty::AtomicArray(_)
         | Ty::ContextVar(_)
         | Ty::Deque(_)
-        // A `bytearray` element is a pointer word, but its full type is interned
-        // (like a nested collection, #1385) so read-back recovers `Ty::ByteArray`
-        // — `a[i]`, iteration, `len`, and the mutation methods then dispatch
-        // correctly instead of defaulting the bare pointer to `str`.
         | Ty::ByteArray
         | Ty::Range
-        | Ty::OSet(_) => Ok(Elem::Nested(nested.borrow_mut().intern(t))),
-        // A variadic `tuple[T]` element/key is hashable (#1474): its own kind,
-        // carrying the interned `Ty::VarTuple(...)` for read-back (like `Nested`)
-        // but routing to the `fn` content-hash key path.
-        Ty::VarTuple(_) => Ok(Elem::VarTuple(nested.borrow_mut().intern(t))),
-        // A `bytes` element is a `ZapStr` pointer word — the same storage, GC
-        // tracing, and byte-wise key hashing as a `str` (`Elem::Ptr`) — but it is
-        // a dedicated `Elem::Bytes` (#1074, D-0241) so read-back (`rows[i]`,
-        // `for row in rows`) recovers `Ty::Bytes` instead of defaulting the bare
-        // pointer to `str`; without it, `len(rows[i])` counted codepoints
-        // (`zap_str_len_cp`) rather than bytes (`zap_str_len`).
-        Ty::Bytes => Ok(Elem::Bytes),
-        // A first-class function value (I#163) is physically a closure-record
-        // pointer word, but its signature is retained in a dedicated `Elem::Func`
-        // (#1348) so read-back (`callbacks[i]`, `for cb in callbacks`, a
-        // list/dict/set/channel field) recovers `Ty::Func` and the call site
-        // lowers to an indirect closure call instead of a failed top-level name
-        // lookup (`ZAP6001`). The `u32` is the signature index, stable module-wide.
-        Ty::Func(idx) => Ok(Elem::Func(idx)),
-        Ty::Ptr | Ty::Array(..) | Ty::Match | Ty::Py | Ty::CtxToken => Ok(Elem::Ptr),
-        Ty::Bigint | Ty::Complex => Err(err(
-            "collections of bigint or complex values are not supported yet",
-        )),
-        // An `f64` element shares the uniform 8-byte word (a bit reinterpret, like
-        // `list[float]`); in a hashed/ordered position (#803) the key is
-        // canonicalised and NaN-rejected by the runtime. An `f32` element stays
-        // deferred (ticket #49).
-        Ty::F64 => Ok(Elem::F64),
-        Ty::F32 => Err(err(
-            "collections of 32-bit float (`f32`) elements are not supported yet (ticket #49)",
-        )),
-        // Scalar unsigned integers (#552) are supported as values, parameters,
-        // returns, and C-style bitfields, but a collection/channel *element* of
-        // an unsigned type is a clean follow-up: the uniform element word is
-        // read back and rendered as a signed `i64`, so storing an unsigned there
-        // would mis-render `uint64` values above `INT64_MAX`. Dense unsigned byte
-        // data has `array[uint8]`.
-        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => Err(err(
-            "collections of unsigned-integer elements are not supported yet (use array[uint8] for dense byte data)",
-        )),
-        Ty::Void => Err(err("a collection element cannot be void")),
-        // A raw C pointer (#542) is deliberately **not** storable in a Zap GC
-        // collection: the collection would hold it in a traced `Elem::Ptr` slot,
-        // and the precise collector would then scan foreign (non-Zap) memory. C
-        // pointers live in `cptr` locals, `@repr(c)` struct fields, and (in FFI-3)
-        // across the call boundary — not in `list`/`dict`/`set`/`channel`.
-        Ty::CPtr => Err(err(
-            "a raw C pointer (`cptr`/`cstr`) cannot be stored in a Zap collection \
-             (it would be traced as a GC reference); keep it in a `cptr` binding \
-             or a `@repr(c)` struct field",
-        )),
+        | Ty::OSet(_) => E::Collection,
+        Ty::VarTuple(_) => E::VarTuple,
+        Ty::Struct(_) => E::Struct,
+        Ty::Func(_) => E::Fn,
+        Ty::CPtr => E::CPtr,
+        Ty::Void => E::Void,
+        Ty::Array(..) | Ty::Match | Ty::Py | Ty::CtxToken => E::Opaque,
+    }
+}
+
+/// The source-level name of an element type for an element-row rejection.
+/// `elem_kind` is a free function without sema's types, so it names the ZIR
+/// type; every rejected element shape is a scalar with one source name.
+fn elem_display(t: Ty) -> String {
+    match t {
+        Ty::U8 => "uint8",
+        Ty::U16 => "uint16",
+        Ty::U32 => "uint32",
+        Ty::U64 => "uint64",
+        Ty::F32 => "float32",
+        Ty::Bigint => "bigint",
+        Ty::Complex => "complex",
+        Ty::CPtr => "cptr",
+        Ty::Void => "cvoid",
+        _ => "this type",
+    }
+    .to_string()
+}
+
+/// One cell of the element row (#2644) for ZIR type `t` in position `pos`,
+/// as the `Elem` kind lowering stores. A rejection is unlocated here (no
+/// span): sema rejects the same cell at the type, so reaching it means a
+/// path sema does not check (a specialized generic).
+fn elem_from_cap(
+    t: Ty,
+    pos: zapc_sema_types::cap::ElemPos,
+    nested: &RefCell<NestedInterner>,
+) -> Result<Elem, LowerError> {
+    use zapc_sema_types::cap::{elem_cap, Cap, ElemStrategy as S};
+    match elem_cap(lower_elem_shape(t), pos) {
+        Cap::Lower(s) => Ok(match (s, t) {
+            (S::Bool, _) => Elem::Bool,
+            (S::Char, _) => Elem::Char,
+            (S::Word, _) => Elem::I64,
+            (S::Enum, Ty::Enum(id)) => Elem::Enum(id),
+            (S::Struct, Ty::Struct(sid)) => Elem::Struct(sid),
+            (S::Nested, _) => Elem::Nested(nested.borrow_mut().intern(t)),
+            (S::VarTuple, _) => Elem::VarTuple(nested.borrow_mut().intern(t)),
+            (S::Bytes, _) => Elem::Bytes,
+            (S::Func, Ty::Func(idx)) => Elem::Func(idx),
+            (S::Ptr, _) => Elem::Ptr,
+            (S::F64, _) => Elem::F64,
+            (S::Complex, _) => Elem::Complex,
+            (s, t) => unreachable!("element strategy {s:?} for {t:?} (#2644)"),
+        }),
+        Cap::Reject(r) => Err(err(r.render(&elem_display(t)))),
+        Cap::Defer => unreachable!("the element row decides every cell (#2644)"),
     }
 }
 
@@ -4161,15 +4185,11 @@ fn elem_kind(t: Ty, nested: &RefCell<NestedInterner>) -> Result<Elem, LowerError
 /// [`elem_kind`]; it is kept as a named value-position call site for the Phase 1
 /// code paths, and so the intent at those sites stays legible.
 fn value_elem_kind(t: Ty, nested: &RefCell<NestedInterner>) -> Result<Elem, LowerError> {
-    // A `complex` value element (#928) is admitted in value positions (list element,
-    // dict value, channel element) as a dedicated `Elem::Complex` — a `ZapComplex`
-    // pointer word that retains complex identity for read-back / Display. It stays
-    // rejected as a hashed key by [`elem_kind`] (complex-as-key is a follow-up), so
-    // this split is the value-position counterpart of the `f64`-in-lists admission.
-    if t == Ty::Complex {
-        return Ok(Elem::Complex);
-    }
-    elem_kind(t, nested)
+    // A `complex` value element (#928) is admitted in value positions (list
+    // element, dict value, channel element) as a `ZapComplex` pointer word
+    // that keeps complex identity for read-back / Display; it stays rejected
+    // as a hashed key by [`elem_kind`].
+    elem_from_cap(t, zapc_sema_types::cap::ElemPos::Value, nested)
 }
 
 /// The element kind of a `list[T]` element type (I#569): a *value* position, so a
@@ -12750,6 +12770,10 @@ impl<'a> FnLower<'a> {
                     });
                     return Ok((dest, d.ty()));
                 }
+                // The iteration row of the capability table (#2644, #2674):
+                // a non-iterable argument is a located rejection here, not a
+                // `next_form` failure on its mangled name. Emits nothing.
+                self.iter_strategy(vt, Some(&args[0].value), true)?;
                 // Any other iterable — a lazy generator / generator expression
                 // (#596), or a `list` — is summed by draining it once through the
                 // D-0048 protocol, accumulating into a running total (so a
@@ -14369,7 +14393,13 @@ impl<'a> FnLower<'a> {
                         "list(iterable) takes exactly one positional argument; use list[T]() for an empty list",
                     ));
                 }
-                return self.lower_list_from_iterable(&args[0].value);
+                // A `list(x)` the compiler wrapped around an argument (mono's
+                // `Counter(iterable)` -> `new_counter(list(iterable))`) reuses
+                // the argument's span for the call and the callee, so sema's
+                // type there is the wrapper's `list[T]`, not the argument's.
+                // A written `list(x)`'s callee never shares its argument's span.
+                let synthesized = expr_span(callee) == expr_span(&args[0].value);
+                return self.lower_list_from_iterable(&args[0].value, synthesized);
             }
             if fname == "tuple" {
                 // tuple(iterable) (#1461): a fresh immutable variadic tuple[T] of
@@ -17879,8 +17909,15 @@ impl<'a> FnLower<'a> {
     /// list(iterable) (#1460): a fresh list of the iterable's elements in order,
     /// mirroring [`Self::lower_set_from_iterable`] but appending (no key fns) and
     /// using the list element-kind / store-boxing the list literal uses.
-    fn lower_list_from_iterable(&mut self, iterable: &Expr) -> Result<(Value, Ty), LowerError> {
-        self.collect_list(|lowerer, push| lowerer.iterate(iterable, push))
+    /// `synthesized` marks a `list(...)` wrapper the compiler built around
+    /// `iterable` (see the `list` builtin arm): the iteration row's agreement
+    /// assertion does not apply to an operand whose span the wrapper shares.
+    fn lower_list_from_iterable(
+        &mut self,
+        iterable: &Expr,
+        synthesized: bool,
+    ) -> Result<(Value, Ty), LowerError> {
+        self.collect_list(|lowerer, push| lowerer.iterate_at(iterable, !synthesized, push))
     }
 
     /// Collect an iterable that has already been evaluated once.

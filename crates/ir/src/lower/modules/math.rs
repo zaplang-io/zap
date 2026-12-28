@@ -545,7 +545,7 @@ fn materialize_f64_list(lowerer: &mut FnLower, expr: &ast::Expr) -> Result<Value
 /// (element kind inferred), call the matching `zap_math_prod_{i64,f64}`, then
 /// multiply by `start` when given (a float `start` promotes the result).
 fn prod(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
-    let (list, lt) = lowerer.lower_list_from_iterable(&args[0].value)?;
+    let (list, lt) = lowerer.lower_list_from_iterable(&args[0].value, false)?;
     let Ty::List(elem) = lt else {
         return Err(err("math.prod() expects an iterable argument"));
     };
@@ -586,8 +586,8 @@ fn prod(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerEr
 /// `_f64x` (each list read as int or float per a flag). Raises on a length
 /// mismatch.
 fn sumprod(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
-    let (p, pt) = lowerer.lower_list_from_iterable(&args[0].value)?;
-    let (q, qt) = lowerer.lower_list_from_iterable(&args[1].value)?;
+    let (p, pt) = lowerer.lower_list_from_iterable(&args[0].value, false)?;
+    let (q, qt) = lowerer.lower_list_from_iterable(&args[1].value, false)?;
     let p_float = matches!(pt, Ty::List(Elem::F64));
     let q_float = matches!(qt, Ty::List(Elem::F64));
     if !p_float && !q_float {

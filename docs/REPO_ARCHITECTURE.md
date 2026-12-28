@@ -95,22 +95,33 @@ limits bound type growth in the worklists and the number of lowering rounds.
   (`slice_get_cap` / `slice_set_cap`, #2643, keyed by container `Shape`,
   `SliceForm` (unit window or stepped) and the `IndexShape` of each written
   bound: the container half, then `slice_bound_cap`; a fixed tuple's kept
-  fields come from `static_slice_indices`, shared by both stages); the
-  iteration row follows (#2644). Sema reads the cell on the source type
+  fields come from `static_slice_indices`, shared by both stages);
+  iteration (`iter_cap`, #2644: one `IterStrategy` for statement `for`,
+  comprehensions / generator expressions and every builtin that consumes an
+  iterable, with `IterStrategy::elem` naming where the element type comes
+  from) and collection element support (`elem_cap`, keyed by `ElemShape` and
+  `ElemPos` — value, channel, key, heap, tuple field — plus the sema-only
+  bound half `elem_bound_cap` for `Hashable` keys and orderable heap
+  elements). Sema reads the cell on the source type
   (`cap::sema_shape`, `Checker::cap_shape`; subscripts in
   `Checker::check_subscript`, slices in `Checker::check_slice`, told the
-  operation by the statement through `SubscriptOp`); lowering repeats the
+  operation by the statement through `SubscriptOp`; iteration in
+  `Checker::iter_cell`; element support in `Checker::check_collection_elements`,
+  which also runs on a variadic / `**kw` collector parameter); lowering repeats the
   lookup on its concrete ZIR type (`crates/ir/src/lower/capability.rs`:
   `cap_shape`, `lower_len`, `index_get_strategy` / `index_set_strategy` /
   `index_del_strategy`, `cap_check_index`, `slice_get_strategy` /
-  `slice_set_strategy`, `cap_check_slice_bound`; `lower_contains` in
-  `src/lower/operators.rs`) and emits the strategy (`lower_index_get` /
+  `slice_set_strategy`, `cap_check_slice_bound`, `iter_strategy`;
+  `lower_contains` in `src/lower/operators.rs`; `elem_kind` /
+  `value_elem_kind` in `src/lower.rs` read the element row) and emits the strategy (`lower_index_get` /
   `lower_index_set` / `store_index` / `lower_aug_index` / `lower_index_del` /
-  `lower_slice` / `store_slice` in `src/lower.rs`). Nothing is recorded in the `TypeMap`. In debug builds lowering
+  `lower_slice` / `store_slice` in `src/lower.rs`; `lower_for` and
+  `iterate_with` in `src/lower/stmts.rs` for iteration). Nothing is recorded in the `TypeMap`. In debug builds lowering
   asserts its shape agrees with sema's recorded type for the operand whenever
   sema's cell was decided (through `backstop()`), skipping operands the
   compiler synthesized (rooted at a `$` name). The generated grid in
-  `crates/sema_types/src/cap/tests.rs` pins every `(row, Shape)` cell.
+  `crates/sema_types/src/cap/tests.rs` pins every `(row, Shape)` cell;
+  `cap/tests_iter_elem.rs` the iteration and element cells.
 - The module linker retains stdlib imports for alias resolution and prelude
   discovery. This also covers a module used only in an f-string replacement
   field, which sema and lowering parse from the literal's contents (#2445).
