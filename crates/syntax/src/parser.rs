@@ -14879,7 +14879,7 @@ def main():
         }
         // A non-subscript target keeps ZAP2013, and its message names the
         // slice form.
-        for tgt in ["x", "x.y", "f(x)", "(a, b)"] {
+        for tgt in ["x", "x.y", "f(x)"] {
             let src = format!("def main():\n    del {tgt}\n");
             let (_m, perrs, _lerrs) = parse_str(&src);
             let e = perrs

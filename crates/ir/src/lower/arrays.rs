@@ -329,7 +329,13 @@ impl<'a> FnLower<'a> {
     /// Fold a sequence of leading axis indices into successive **row views**
     /// (`zap_array_row`), each reducing the rank by one (#500). Returns the final
     /// (lower-rank) array value; an empty `idxs` returns `arr` unchanged.
-    pub(super) fn array_fold_rows(&mut self, arr: Value, d: Dtype, ndim: u8, idxs: &[Value]) -> Value {
+    pub(super) fn array_fold_rows(
+        &mut self,
+        arr: Value,
+        d: Dtype,
+        ndim: u8,
+        idxs: &[Value],
+    ) -> Value {
         let mut cur = arr;
         let mut rank = ndim;
         for &i in idxs {

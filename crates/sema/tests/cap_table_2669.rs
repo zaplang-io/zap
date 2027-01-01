@@ -333,7 +333,16 @@ const M: &str = "auto m = array[i64]([[1, 2, 3], [4, 5, 6]])";
 fn array_region_stores_accept_scalars_and_arrays() {
     let a = "auto a = array[i64]([1, 2, 3, 4])";
     for form in ["[1:3]", "[::2]", "[::-1]", "[:]", "[None:2]", "[100:]"] {
-        for rhs in ["0", "2.5", "True", "uint8(1)", "array[i64]([9])", "array[f64]([1.0, 2.0])", "a", "a[::-1]"] {
+        for rhs in [
+            "0",
+            "2.5",
+            "True",
+            "uint8(1)",
+            "array[i64]([9])",
+            "array[f64]([1.0, 2.0])",
+            "a",
+            "a[::-1]",
+        ] {
             assert_ok(&prog(a, &format!("a{form} = {rhs}")));
         }
     }
@@ -355,7 +364,10 @@ fn array_region_stores_accept_scalars_and_arrays() {
         &format!("{M}\nauto n = array[i64]([[0, 0, 0], [0, 0, 0]])"),
         "m[0] = n[1] = 3",
     ));
-    assert_ok(&prog(&format!("{M}\nint64 lo = 1\nint64 st = 2"), "m[lo::st] = 0"));
+    assert_ok(&prog(
+        &format!("{M}\nint64 lo = 1\nint64 st = 2"),
+        "m[lo::st] = 0",
+    ));
 }
 
 #[test]
@@ -372,7 +384,12 @@ fn array_region_rejects_a_non_numeric_value_at_the_value() {
                 &format!("auto a = array[i64]([1, 2, 3])\n{M}\n{decl}"),
                 &format!("{target} = v"),
             );
-            assert_one(&src, "ZAP4001", "v", &[ty, "a region of array", "numeric scalar or an array"]);
+            assert_one(
+                &src,
+                "ZAP4001",
+                "v",
+                &[ty, "a region of array", "numeric scalar or an array"],
+            );
         }
     }
 }
@@ -388,14 +405,30 @@ fn array_scalar_slot_store_keeps_its_rule() {
 #[test]
 fn array_mixed_index_array_store_is_zap4024_at_the_index_array() {
     let src = prog(&format!("{M}\nauto ix = array[i64]([0])"), "m[ix, 0:1] = 5");
-    assert_one(&src, "ZAP4024", "ix", &["index array combined with other axes"]);
+    assert_one(
+        &src,
+        "ZAP4024",
+        "ix",
+        &["index array combined with other axes"],
+    );
     // A lone index array or mask still scatters (#510).
-    assert_ok(&prog(&format!("{M}\nauto ix = array[i64]([0])"), "m[ix] = 5"));
+    assert_ok(&prog(
+        &format!("{M}\nauto ix = array[i64]([0])"),
+        "m[ix] = 5",
+    ));
     assert_ok(&prog("auto a = array[i64]([1, 2])", "a[a > 1] = 0"));
 }
 
 #[test]
 fn array_region_non_integer_slice_bound_is_zap4024() {
-    let src = prog("auto a = array[i64]([1, 2])\nfloat64 bad = 0.5", "a[bad:] = 0");
-    assert_one(&src, "ZAP4024", "bad", &["slice indices must be integers or None", "float64"]);
+    let src = prog(
+        "auto a = array[i64]([1, 2])\nfloat64 bad = 0.5",
+        "a[bad:] = 0",
+    );
+    assert_one(
+        &src,
+        "ZAP4024",
+        "bad",
+        &["slice indices must be integers or None", "float64"],
+    );
 }

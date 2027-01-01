@@ -367,7 +367,9 @@ fn main_calls(src: &str) -> Vec<String> {
 #[test]
 fn array_slice_store_writes_through_an_axis0_view() {
     let a = "auto a = array[i64]([1, 2, 3, 4])";
-    for form in ["[1:3]", "[::2]", "[::-1]", "[:]", "[None:2]", "[4:0:-2]", "[100:]"] {
+    for form in [
+        "[1:3]", "[::2]", "[::-1]", "[:]", "[None:2]", "[4:0:-2]", "[100:]",
+    ] {
         let src = main_of(a, &format!("a{form} = array[i64]([9])"));
         assert_call(&src, "zap_array_slice_axis", true);
         assert_call(&src, "zap_array_assign_array", true);
@@ -376,14 +378,21 @@ fn array_slice_store_writes_through_an_axis0_view() {
         assert_call(&src, "zap_array_assign_scalar", false);
     }
     for rhs in ["2.5", "True", "uint8(3)", "int32(-1)"] {
-        assert_call(&main_of(a, &format!("a[0:2] = {rhs}")), "zap_array_assign_scalar", false);
+        assert_call(
+            &main_of(a, &format!("a[0:2] = {rhs}")),
+            "zap_array_assign_scalar",
+            false,
+        );
     }
     // Every dtype, and a rank-2 axis-0 window.
     for d in ["f64", "f32", "i32", "i8", "u8", "u64", "bool"] {
         let src = main_of(&format!("auto x = array[{d}]([1, 0])"), "x[0:1] = 1");
         assert_call(&src, "zap_array_assign_scalar", false);
     }
-    let src = main_of("auto m = array[i64]([[1, 2], [3, 4]])", "m[0:1] = array[i64]([5, 6])");
+    let src = main_of(
+        "auto m = array[i64]([[1, 2], [3, 4]])",
+        "m[0:1] = array[i64]([5, 6])",
+    );
     assert_call(&src, "zap_array_assign_array", true);
 }
 
@@ -396,7 +405,11 @@ fn array_slice_store_bound_flags() {
         ("[None:2:None]", "0,1,0"),
     ] {
         let src = main_of("auto a = array[i64]([1, 2, 3])", &format!("a{form} = 0"));
-        assert_eq!(seq_slice_flags(&src, "zap_array_slice_axis"), vec![flags], "{form}");
+        assert_eq!(
+            seq_slice_flags(&src, "zap_array_slice_axis"),
+            vec![flags],
+            "{form}"
+        );
     }
 }
 
@@ -408,9 +421,17 @@ fn array_region_index_store_builds_the_read_view() {
     assert!(c.contains(&"zap_array_slice_axis".to_string()), "{c:?}");
     assert!(c.contains(&"zap_array_index_axis".to_string()), "{c:?}");
     assert!(c.contains(&"zap_array_assign_array".to_string()), "{c:?}");
-    for stmt in ["m[0:1, 0] = 5", "m[1, ::2] = 0", "m[:, :] = 1", "m[:, 1:] = 2.5"] {
+    for stmt in [
+        "m[0:1, 0] = 5",
+        "m[1, ::2] = 0",
+        "m[:, :] = 1",
+        "m[:, 1:] = 2.5",
+    ] {
         let c = main_calls(&main_of(m, stmt));
-        assert!(c.contains(&"zap_array_assign_scalar".to_string()), "{stmt}: {c:?}");
+        assert!(
+            c.contains(&"zap_array_assign_scalar".to_string()),
+            "{stmt}: {c:?}"
+        );
     }
     // A partial integer index: the row view (#2685).
     let c = main_calls(&main_of(m, "m[0] = array[i64]([7, 8, 9])"));
@@ -424,7 +445,10 @@ fn array_region_index_store_builds_the_read_view() {
     // A full integer index keeps the single-slot store.
     let c = main_calls(&main_of(m, "m[1, 2] = 0"));
     assert!(c.iter().any(|f| f == "zap_array_set_i64"), "{c:?}");
-    assert!(!c.iter().any(|f| f.starts_with("zap_array_assign")), "{c:?}");
+    assert!(
+        !c.iter().any(|f| f.starts_with("zap_array_assign")),
+        "{c:?}"
+    );
     let c = main_calls(&main_of("auto a = array[i64]([1])", "a[0] = 3"));
     assert!(c.iter().any(|f| f == "zap_array_set_i64"), "{c:?}");
 }
@@ -432,14 +456,24 @@ fn array_region_index_store_builds_the_read_view() {
 #[test]
 fn array_region_aug_assign_combines_and_writes_back() {
     let m = "auto m = array[i64]([[1, 2, 3], [4, 5, 6]])";
-    for stmt in ["m[0] += 1", "m[:, 2] *= 2", "m[0, 1:] -= array[i64]([1, 1])"] {
+    for stmt in [
+        "m[0] += 1",
+        "m[:, 2] *= 2",
+        "m[0, 1:] -= array[i64]([1, 1])",
+    ] {
         let c = main_calls(&main_of(m, stmt));
-        assert!(c.contains(&"zap_array_assign_array".to_string()), "{stmt}: {c:?}");
+        assert!(
+            c.contains(&"zap_array_assign_array".to_string()),
+            "{stmt}: {c:?}"
+        );
     }
     // The scalar-slot read-modify-write is unchanged.
     let c = main_calls(&main_of(m, "m[1, 1] += 1"));
     assert!(c.iter().any(|f| f == "zap_array_get_i64"), "{c:?}");
-    assert!(!c.iter().any(|f| f.starts_with("zap_array_assign")), "{c:?}");
+    assert!(
+        !c.iter().any(|f| f.starts_with("zap_array_assign")),
+        "{c:?}"
+    );
 }
 
 #[test]

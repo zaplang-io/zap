@@ -1115,14 +1115,23 @@ fn mutable_byte_and_list_sequences_take_every_mutation_row() {
             ));
         }
     }
-    assert!(matches!(index_set_container_cap(Shape::Array, false), Cap::Lower(_)));
-    assert!(matches!(index_del_container_cap(Shape::Array, false), Cap::Reject(_)));
+    assert!(matches!(
+        index_set_container_cap(Shape::Array, false),
+        Cap::Lower(_)
+    ));
+    assert!(matches!(
+        index_del_container_cap(Shape::Array, false),
+        Cap::Reject(_)
+    ));
     for form in SliceForm::ALL {
         assert_eq!(
             slice_set_container_cap(Shape::Array, form),
             Cap::Lower(SliceSetStrategy::ArrayRegion)
         );
-        assert!(matches!(slice_del_container_cap(Shape::Array, form), Cap::Reject(_)));
+        assert!(matches!(
+            slice_del_container_cap(Shape::Array, form),
+            Cap::Reject(_)
+        ));
     }
     for shape in [Shape::Bytes, Shape::BytesView, Shape::Str, Shape::StrView] {
         assert!(matches!(

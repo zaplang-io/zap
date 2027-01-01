@@ -644,14 +644,8 @@ fn store_immutable_sequences_are_rejected() {
 }
 
 #[test]
-fn store_not_yet_and_unsupported_shapes() {
+fn store_unsupported_shapes() {
     for (decl, base, ty, needle) in [
-        (
-            "auto arr = array[f64]([1.0, 2.0])",
-            "arr",
-            "array",
-            "not supported yet",
-        ),
         (
             "deque[int64] q = deque[int64]([1])",
             "q",

@@ -413,6 +413,10 @@ def f():
     auto d = {1: 2}
     del d[1]
 "#),
+    cov("slice_target",      Compiles , r#"def f():
+    list[int64] xs = [1, 2, 3]
+    del xs[0:2]
+"#),
     cov("aug_op",            Compiles , r#"def f():
     auto x = 1
     x -= 1
