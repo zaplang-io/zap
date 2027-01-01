@@ -893,6 +893,12 @@ pub enum SliceSetStrategy {
     /// rule by byte, from a `bytes`, `bytearray` or `list[int]` right-hand
     /// side (a `list[int]` element outside 0..=255 is a `ValueError`).
     ByteArraySplice,
+    /// A numeric array's region store (#2671, NumPy): the axis-0
+    /// `zap_array_slice_axis` view a read shares, written by
+    /// `zap_array_assign_scalar` (a scalar fills it) or
+    /// `zap_array_assign_array` (an array broadcasts to it; a shape that does
+    /// not broadcast is a `ValueError`). The shape never changes.
+    ArrayRegion,
 }
 
 impl SliceSetStrategy {
@@ -949,11 +955,6 @@ const SLICE_SET_IMMUTABLE: Reject = Reject {
     code: ErrorCode::ZAP4024,
     template: "a value of type {ty} is immutable and does not support slice \
                assignment (`x[a:b] = ys`)",
-};
-
-const SLICE_SET_NOT_YET: Reject = Reject {
-    code: ErrorCode::ZAP4024,
-    template: "slice assignment to a value of type {ty} is not supported yet (`x[a:b] = ys`)",
 };
 
 const SLICE_DEL_IMMUTABLE: Reject = Reject {
@@ -1033,6 +1034,7 @@ pub fn slice_set_container_cap(shape: Shape, _form: SliceForm) -> Cap<SliceSetSt
     match shape {
         Shape::List => Cap::Lower(SliceSetStrategy::ListSplice),
         Shape::ByteArray => Cap::Lower(SliceSetStrategy::ByteArraySplice),
+        Shape::Array => Cap::Lower(SliceSetStrategy::ArrayRegion),
         Shape::Optional => Cap::Reject(SLICE_OPTIONAL),
         Shape::Struct | Shape::Exception => Cap::Reject(SLICE_STRUCT),
         // Immutable sequences (D-0023/D-0025, #1461, #2059).
@@ -1043,9 +1045,6 @@ pub fn slice_set_container_cap(shape: Shape, _form: SliceForm) -> Cap<SliceSetSt
         | Shape::Range
         | Shape::StrView
         | Shape::BytesView => Cap::Reject(SLICE_SET_IMMUTABLE),
-        // NumPy supports this (a fixed-shape, broadcasting store); Zap does
-        // not lower it yet.
-        Shape::Array => Cap::Reject(SLICE_SET_NOT_YET),
         Shape::Deque
         | Shape::Dict
         | Shape::Set

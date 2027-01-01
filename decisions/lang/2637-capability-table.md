@@ -17,7 +17,9 @@ module and the `len` / `in` rows; CAP-2 (#2642) the subscript load / store /
 iteration and collection element support rows. The borrowed-view cells were
 amended by decisions/lang/2668-view-index-slice-iter.md (#2668, #2670, #2676,
 #2677). The byte / list mutation cells were amended by #2669 (`del b[i]`),
-#2671 (bytearray slice store) and #2683 (the slice-`del` row).
+#2671 (bytearray and array slice store), #2682 / #2685 (array region stores
+through a slice axis or a partial integer index) and #2683 (the slice-`del`
+row).
 
 ## Decision
 
@@ -109,7 +111,7 @@ constant index and a dunder argument are left to assignability in code.
 | `Str` / `Bytes` | codepoint `char` / byte `int64` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
 | `ByteArray` | `zap_bytearray_get` | `zap_bytearray_set` | `zap_bytearray_del_at` (#2669) |
 | `Range` | `zap_range_get` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
-| `Array` | scalar or rank-reduced view (int / mask / gather / axes) | element store or scatter | **Reject** ZAP4024 |
+| `Array` | scalar or rank-reduced view (int / mask / gather / axes) | element store, scatter, or a region store through the read's view (a slice axis or a partial integer index, #2682 / #2685) | **Reject** ZAP4024 |
 | `Tuple` | constant field (ZAP4050 / ZAP4051 in code) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
 | `Struct` / `Exception` | `__getitem__`, else **Reject** ZAP4071 | `__setitem__`, else **Reject** ZAP4071 | `__delitem__`, else **Reject** ZAP4071 |
 | `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 | **Reject** ZAP4102 |
@@ -150,7 +152,7 @@ table.
 | `ByteArray` | `zap_bytearray_slice` | `zap_bytearray_set_slice` (splice / extended, from bytes, bytearray or `list[int]`, #2671) | `zap_bytearray_del_slice` |
 | `List` | `zap_list_slice` (a copy) | `zap_list_set_slice` (splice / extended) | `zap_list_del_slice` |
 | `VarTuple` | `zap_list_slice`, relabelled `tuple[T, ...]` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
-| `Array` | a view: `zap_array_slice` (1-D unit) or `zap_array_slice_axis` | **Reject** ZAP4024 (not supported yet) | **Reject** ZAP4024 (fixed shape) |
+| `Array` | a view: `zap_array_slice` (1-D unit) or `zap_array_slice_axis` | a region store through the `zap_array_slice_axis` view (#2671) | **Reject** ZAP4024 (fixed shape) |
 | `Tuple` | the kept fields, chosen at compile time (constant bounds, ZAP4051) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
 | `StrView` / `BytesView` | `Unit`: a sub-view (`v.view(lo, hi)`); `Stepped`: an owned `str` / `bytes` copy (#2670) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
 | `Range` | **Reject** ZAP4024 (not supported yet, #2662) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
@@ -176,6 +178,17 @@ splice's element type is. Both runtime calls raise a catchable `ValueError` on
 a zero step, and the bytearray store also raises it on an extended-slice length
 mismatch or a byte outside `0..=255`, after the slice is resolved (CPython's
 order).
+
+An array region store (`a[i:j] = v`, `m[:, 0] = v`, `m[0] = v`, and the `OP=`
+forms) follows NumPy. Lowering builds the view a read of the same subscript
+builds and writes through it. `zap_array_assign_scalar` fills it, and
+`zap_array_assign_array` broadcasts an array to it, raising `ValueError` with
+NumPy's message on a mismatch and snapshotting the value first, so an
+overlapping value reads the old elements. The region never changes shape.
+Sema decides region versus scalar slot from the index syntax and the array's
+rank, and takes a numeric scalar or an array value (ZAP4001 otherwise). An
+index array combined with other axes has no store lowering yet (ZAP4024 at the
+index array).
 
 ### The iteration row (CAP-4)
 

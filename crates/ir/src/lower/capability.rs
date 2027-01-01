@@ -12,8 +12,8 @@
 use super::*;
 use zapc_sema_types::cap::{
     self, Cap, ContainsStrategy, IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy,
-    IndexShape, IterStrategy, LenStrategy, Shape, SliceBoundPos, SliceForm, SliceGetStrategy,
-    SliceDelStrategy, SliceSetStrategy,
+    IndexShape, IterStrategy, LenStrategy, Shape, SliceBoundPos, SliceDelStrategy, SliceForm,
+    SliceGetStrategy, SliceSetStrategy,
 };
 
 impl<'a> FnLower<'a> {

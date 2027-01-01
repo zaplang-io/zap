@@ -1007,7 +1007,7 @@ fn expected_slice_set(
         Shape::OSet => cont(SLICE_SET_UNSUPPORTED),
         Shape::Heap => cont(SLICE_SET_UNSUPPORTED),
         Shape::Deque => cont(SLICE_SET_UNSUPPORTED),
-        Shape::Array => cont(SLICE_SET_NOT_YET),
+        Shape::Array => lower_or_idx(SliceSetStrategy::ArrayRegion, expected_bound(bound)),
         Shape::Range => cont(SLICE_SET_IMMUTABLE),
         Shape::Optional => cont(SLICE_OPTIONAL),
         Shape::Struct => cont(SLICE_STRUCT),
@@ -1093,21 +1093,55 @@ fn slice_del_lowers_exactly_where_slice_store_lowers() {
 fn mutable_byte_and_list_sequences_take_every_mutation_row() {
     // #2669 / #2671 / #2683: `list` and `bytearray` lower element store,
     // element del, slice store and slice del; the immutable byte sequences
-    // lower none of them.
+    // lower none of them. A numeric array stores into a fixed-shape region
+    // but never deletes (NumPy).
     for shape in [Shape::List, Shape::ByteArray] {
-        assert!(matches!(index_set_container_cap(shape, false), Cap::Lower(_)));
-        assert!(matches!(index_del_container_cap(shape, false), Cap::Lower(_)));
+        assert!(matches!(
+            index_set_container_cap(shape, false),
+            Cap::Lower(_)
+        ));
+        assert!(matches!(
+            index_del_container_cap(shape, false),
+            Cap::Lower(_)
+        ));
         for form in SliceForm::ALL {
-            assert!(matches!(slice_set_container_cap(shape, form), Cap::Lower(_)));
-            assert!(matches!(slice_del_container_cap(shape, form), Cap::Lower(_)));
+            assert!(matches!(
+                slice_set_container_cap(shape, form),
+                Cap::Lower(_)
+            ));
+            assert!(matches!(
+                slice_del_container_cap(shape, form),
+                Cap::Lower(_)
+            ));
         }
     }
+    assert!(matches!(index_set_container_cap(Shape::Array, false), Cap::Lower(_)));
+    assert!(matches!(index_del_container_cap(Shape::Array, false), Cap::Reject(_)));
+    for form in SliceForm::ALL {
+        assert_eq!(
+            slice_set_container_cap(Shape::Array, form),
+            Cap::Lower(SliceSetStrategy::ArrayRegion)
+        );
+        assert!(matches!(slice_del_container_cap(Shape::Array, form), Cap::Reject(_)));
+    }
     for shape in [Shape::Bytes, Shape::BytesView, Shape::Str, Shape::StrView] {
-        assert!(matches!(index_set_container_cap(shape, false), Cap::Reject(_)));
-        assert!(matches!(index_del_container_cap(shape, false), Cap::Reject(_)));
+        assert!(matches!(
+            index_set_container_cap(shape, false),
+            Cap::Reject(_)
+        ));
+        assert!(matches!(
+            index_del_container_cap(shape, false),
+            Cap::Reject(_)
+        ));
         for form in SliceForm::ALL {
-            assert!(matches!(slice_set_container_cap(shape, form), Cap::Reject(_)));
-            assert!(matches!(slice_del_container_cap(shape, form), Cap::Reject(_)));
+            assert!(matches!(
+                slice_set_container_cap(shape, form),
+                Cap::Reject(_)
+            ));
+            assert!(matches!(
+                slice_del_container_cap(shape, form),
+                Cap::Reject(_)
+            ));
         }
     }
 }
@@ -1200,7 +1234,11 @@ fn slice_strategy_bound_positions_are_pinned() {
     ] {
         assert_eq!(s.bound_pos(), p, "{s:?}");
     }
-    for s in [SliceSetStrategy::ListSplice, SliceSetStrategy::ByteArraySplice] {
+    for s in [
+        SliceSetStrategy::ListSplice,
+        SliceSetStrategy::ByteArraySplice,
+        SliceSetStrategy::ArrayRegion,
+    ] {
         assert_eq!(s.bound_pos(), SliceBoundPos::Integer, "{s:?}");
     }
     for s in [SliceDelStrategy::ListDel, SliceDelStrategy::ByteArrayDel] {
@@ -1359,11 +1397,6 @@ fn slice_reject_messages_render() {
     assert_eq!(
         SLICE_SET_IMMUTABLE.render("str"),
         "a value of type str is immutable and does not support slice assignment (`x[a:b] = ys`)"
-    );
-    // #2671: no "a array[i64]" article slip.
-    assert_eq!(
-        SLICE_SET_NOT_YET.render("array[i64]"),
-        "slice assignment to a value of type array[i64] is not supported yet (`x[a:b] = ys`)"
     );
     assert_eq!(
         SLICE_DEL_IMMUTABLE.render("bytes"),

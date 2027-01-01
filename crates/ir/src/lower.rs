@@ -80,6 +80,7 @@ mod strmethods;
 
 /// Numeric-array lowering lives in lower/arrays.rs (#1124).
 mod arrays;
+use arrays::ArrayStoreTarget;
 // First-class exception values (#2070).
 mod exceptions;
 
@@ -23510,10 +23511,11 @@ impl<'a> FnLower<'a> {
                     }
                     let i = self.coerce_index(iv, it);
                     if ndim != 1 {
-                        return Err(err(format!(
-                            "assigning to a partial index of a {ndim}-dimensional array \
-                             (a whole-row store) is not supported yet; index all {ndim} axes"
-                        )));
+                        // A whole-row store `m[i] = v` (#2685): write through
+                        // the row view, NumPy-broadcast.
+                        let view = self.array_fold_rows(bv, d, ndim, &[i]);
+                        let (v, vt) = self.expr(value)?;
+                        return self.array_region_assign(view, v, vt);
                     }
                     let (v, vt) = self.expr(value)?;
                     if vt.int_width().is_none() && !vt.is_float() {
@@ -23528,7 +23530,14 @@ impl<'a> FnLower<'a> {
                     );
                     return Ok(());
                 }
-                let (view, last) = self.array_scalar_slot(bv, ndim, index)?;
+                let (view, last) = match self.array_store_target(bv, d, ndim, index)? {
+                    ArrayStoreTarget::Slot(view, last) => (view, last),
+                    // `m[:, 0] = v`, `m[0, 1:] = v` (#2682): a region store.
+                    ArrayStoreTarget::Region(view, _) => {
+                        let (v, vt) = self.expr(value)?;
+                        return self.array_region_assign(view, v, vt);
+                    }
+                };
                 let (v, vt) = self.expr(value)?;
                 if vt.int_width().is_none() && !vt.is_float() {
                     return Err(err("array element assignment requires a numeric scalar"));
@@ -23754,7 +23763,17 @@ impl<'a> FnLower<'a> {
             (IndexGetStrategy::ArrayIndex, IndexSetStrategy::ArrayIndex, Ty::Array(d, ndim)) => {
                 // The index (and any row folds) is resolved once to a scalar
                 // slot, then read-modified-written through that rank-1 view.
-                let (view, last) = self.array_scalar_slot(bv, ndim, index)?;
+                // A region (`m[0] += v`, `m[:, 0] += v`, #2682 / #2685) reads
+                // the view, combines element-wise, and writes the result back
+                // through the same view.
+                let (view, last) = match self.array_store_target(bv, d, ndim, index)? {
+                    ArrayStoreTarget::Slot(view, last) => (view, last),
+                    ArrayStoreTarget::Region(view, rank) => {
+                        let (rhs, rt) = self.expr(value)?;
+                        let (res, rty) = self.aug_combine(op, view, Ty::Array(d, rank), rhs, rt)?;
+                        return self.array_region_assign(view, res, rty);
+                    }
+                };
                 let cur = self.new_value(d.ty());
                 // `a[i] OP= v`: an out-of-range slot raises a catchable
                 // `IndexError` on either the read or the write (#1566).
@@ -23962,6 +23981,24 @@ impl<'a> FnLower<'a> {
         if let (SliceSetStrategy::ByteArraySplice, Ty::ByteArray) = (strategy, bty) {
             return self.store_bytearray_slice(bv, lo, hi, step, rv, rt);
         }
+        if let (SliceSetStrategy::ArrayRegion, Ty::Array(d, ndim)) = (strategy, bty) {
+            // `a[lo:hi:step] = v` (#2671): write through the axis-0 view a
+            // read of `a[lo:hi:step]` shares (NumPy: the shape never changes;
+            // a scalar fills, an array broadcasts, a mismatch raises).
+            let row = Some(SubscriptRow::SliceStore);
+            let axis = self.iconst(Ty::I64, 0);
+            let (lo_v, has_lo) = self.array_slice_bound(lo, row)?;
+            let (hi_v, has_hi) = self.array_slice_bound(hi, row)?;
+            let (st_v, has_st) = self.array_slice_bound(step, row)?;
+            let view = self.new_value(Ty::Array(d, ndim));
+            // A zero step raises a catchable `ValueError` (#1566).
+            self.throwing_call(
+                Some(view),
+                "zap_array_slice_axis",
+                vec![bv, axis, lo_v, hi_v, st_v, has_lo, has_hi, has_st],
+            );
+            return self.array_region_assign(view, rv, rt);
+        }
         let (SliceSetStrategy::ListSplice, Ty::List(elem)) = (strategy, bty) else {
             unreachable!("the slice store cell {strategy:?} does not match {bty:?}")
         };
@@ -24053,7 +24090,11 @@ impl<'a> FnLower<'a> {
         let (lo_v, has_lo) = self.slice_bound(lo, row)?;
         let (hi_v, has_hi) = self.slice_bound(hi, row)?;
         let (st_v, has_st) = self.slice_bound(step, row)?;
-        self.throwing_call(None, func, vec![bv, lo_v, hi_v, st_v, has_lo, has_hi, has_st]);
+        self.throwing_call(
+            None,
+            func,
+            vec![bv, lo_v, hi_v, st_v, has_lo, has_hi, has_st],
+        );
         Ok(())
     }
 
@@ -24115,7 +24156,13 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             (IndexSetStrategy::ArrayIndex, Ty::Array(d, ndim)) => {
-                let (view, last) = self.array_scalar_slot(bv, ndim, index)?;
+                let (view, last) = match self.array_store_target(bv, d, ndim, index)? {
+                    ArrayStoreTarget::Slot(view, last) => (view, last),
+                    // A chained region store (#2682 / #2685).
+                    ArrayStoreTarget::Region(view, _) => {
+                        return self.array_region_assign(view, v, vt);
+                    }
+                };
                 if vt.int_width().is_none() && !vt.is_float() {
                     return Err(err("array element assignment requires a numeric scalar"));
                 }

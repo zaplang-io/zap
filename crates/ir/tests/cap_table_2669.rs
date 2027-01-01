@@ -1,7 +1,8 @@
 //! The capability table's mutation rows for the byte and list sequences, as
 //! lowering reads them (epic #2645): `del b[i]` on a bytearray (#2669),
 //! slice assignment into a bytearray (#2671) and `del c[lo:hi:step]` on a
-//! list or bytearray (#2683).
+//! list or bytearray (#2683), and the numeric-array region stores (#2671,
+//! #2682, #2685).
 //!
 //! These pin the LOWERED code: the runtime entry point each `Lower` cell
 //! calls, that every raising call is an `invoke` (a `try` must catch its
@@ -150,8 +151,22 @@ const BA: &str = "bytearray b = bytearray(b\"abcdef\")";
 
 #[test]
 fn bytearray_del_is_an_invoke_of_del_at() {
-    for idx in ["0", "-1", "5", "-6", "100", "True", "uint8(1)", "int32(2)", "len(b) - 1"] {
-        assert_call(&main_of(BA, &format!("del b[{idx}]")), "zap_bytearray_del_at", true);
+    for idx in [
+        "0",
+        "-1",
+        "5",
+        "-6",
+        "100",
+        "True",
+        "uint8(1)",
+        "int32(2)",
+        "len(b) - 1",
+    ] {
+        assert_call(
+            &main_of(BA, &format!("del b[{idx}]")),
+            "zap_bytearray_del_at",
+            true,
+        );
     }
     // Inside a function taking the bytearray, and through a field.
     let src = "struct Box:\n    bytearray b\n\ndef drop(bytearray b, int64 i):\n    del b[i]\n\ndef main():\n    Box x = Box(bytearray(b\"ab\"))\n    del x.b[0]\n    drop(x.b, 0)\n";
@@ -159,7 +174,9 @@ fn bytearray_del_is_an_invoke_of_del_at() {
     let m = lower_ok(src);
     for f in ["main", "drop"] {
         assert!(
-            calls(func(&m, f)).iter().any(|(c, _)| c == "zap_bytearray_del_at"),
+            calls(func(&m, f))
+                .iter()
+                .any(|(c, _)| c == "zap_bytearray_del_at"),
             "{f}: {:?}",
             calls(func(&m, f))
         );
@@ -169,7 +186,10 @@ fn bytearray_del_is_an_invoke_of_del_at() {
 #[test]
 fn bytearray_del_non_integer_index_is_a_located_error() {
     for idx in ["\"k\"", "0.5", "b\"x\""] {
-        let e = assert_err(&main_of(BA, &format!("del b[{idx}]")), &["indices must be integers"]);
+        let e = assert_err(
+            &main_of(BA, &format!("del b[{idx}]")),
+            &["indices must be integers"],
+        );
         assert!(e.span.is_some(), "{e:?}");
     }
 }
@@ -210,7 +230,11 @@ fn bytearray_slice_store_bound_flags() {
         ("[1:None:None]", "1,0,0"),
     ] {
         let src = main_of(BA, &format!("b{form} = b\"\""));
-        assert_eq!(seq_slice_flags(&src, "zap_bytearray_set_slice"), vec![flags], "{form}");
+        assert_eq!(
+            seq_slice_flags(&src, "zap_bytearray_set_slice"),
+            vec![flags],
+            "{form}"
+        );
     }
 }
 
@@ -227,8 +251,20 @@ fn bytearray_slice_store_in_a_chain_and_in_a_try() {
 
 #[test]
 fn slice_del_calls_the_container_runtime() {
-    for form in ["[1:3]", "[::2]", "[::-1]", "[:]", "[-2:]", "[None:None]", "[5:1]"] {
-        assert_call(&main_of(BA, &format!("del b{form}")), "zap_bytearray_del_slice", true);
+    for form in [
+        "[1:3]",
+        "[::2]",
+        "[::-1]",
+        "[:]",
+        "[-2:]",
+        "[None:None]",
+        "[5:1]",
+    ] {
+        assert_call(
+            &main_of(BA, &format!("del b{form}")),
+            "zap_bytearray_del_slice",
+            true,
+        );
         assert_call(
             &main_of("list[int64] xs = [1, 2, 3]", &format!("del xs{form}")),
             "zap_list_del_slice",
@@ -252,7 +288,11 @@ fn slice_del_bound_flags() {
         ("[None:2:None]", "0,1,0"),
     ] {
         let src = main_of("list[int64] xs = [1, 2, 3]", &format!("del xs{form}"));
-        assert_eq!(seq_slice_flags(&src, "zap_list_del_slice"), vec![flags], "{form}");
+        assert_eq!(
+            seq_slice_flags(&src, "zap_list_del_slice"),
+            vec![flags],
+            "{form}"
+        );
     }
 }
 
@@ -260,13 +300,33 @@ fn slice_del_bound_flags() {
 fn slice_del_reject_cells_are_located_errors() {
     for (decl, base, needles) in [
         ("str s = \"abc\"", "s", &["immutable", "slice deletion"][..]),
-        ("bytes s = b\"abc\"", "s", &["immutable", "slice deletion"][..]),
-        ("tuple[int64] s = tuple[int64]([1])", "s", &["immutable"][..]),
+        (
+            "bytes s = b\"abc\"",
+            "s",
+            &["immutable", "slice deletion"][..],
+        ),
+        (
+            "tuple[int64] s = tuple[int64]([1])",
+            "s",
+            &["immutable"][..],
+        ),
         ("auto s = (1, 2)", "s", &["immutable"][..]),
         ("auto s = range(3)", "s", &["immutable"][..]),
-        ("deque[int64] s = deque[int64]([1])", "s", &["does not support slice deletion"][..]),
-        ("dict[int64, int64] s = {1: 1}", "s", &["does not support slice deletion"][..]),
-        ("auto s = array[f64]([1.0])", "s", &["does not support slice deletion"][..]),
+        (
+            "deque[int64] s = deque[int64]([1])",
+            "s",
+            &["does not support slice deletion"][..],
+        ),
+        (
+            "dict[int64, int64] s = {1: 1}",
+            "s",
+            &["does not support slice deletion"][..],
+        ),
+        (
+            "auto s = array[f64]([1.0])",
+            "s",
+            &["does not support slice deletion"][..],
+        ),
         ("Optional[list[int64]] s = [1]", "s", &["possibly-None"][..]),
     ] {
         let e = assert_err(&main_of(decl, &format!("del {base}[0:1]")), needles);
@@ -292,10 +352,127 @@ fn list_mutation_cells_are_unchanged() {
         "zap_deque_del",
         true,
     );
+}
+
+// --- array region stores (#2671, #2682, #2685) --------------------------------
+
+/// Every runtime call in `main`, by name only.
+fn main_calls(src: &str) -> Vec<String> {
+    calls(func(&lower_ok(src), "main"))
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect()
+}
+
+#[test]
+fn array_slice_store_writes_through_an_axis0_view() {
+    let a = "auto a = array[i64]([1, 2, 3, 4])";
+    for form in ["[1:3]", "[::2]", "[::-1]", "[:]", "[None:2]", "[4:0:-2]", "[100:]"] {
+        let src = main_of(a, &format!("a{form} = array[i64]([9])"));
+        assert_call(&src, "zap_array_slice_axis", true);
+        assert_call(&src, "zap_array_assign_array", true);
+        // A scalar fill cannot raise: a plain call.
+        let src = main_of(a, &format!("a{form} = 0"));
+        assert_call(&src, "zap_array_assign_scalar", false);
+    }
+    for rhs in ["2.5", "True", "uint8(3)", "int32(-1)"] {
+        assert_call(&main_of(a, &format!("a[0:2] = {rhs}")), "zap_array_assign_scalar", false);
+    }
+    // Every dtype, and a rank-2 axis-0 window.
+    for d in ["f64", "f32", "i32", "i8", "u8", "u64", "bool"] {
+        let src = main_of(&format!("auto x = array[{d}]([1, 0])"), "x[0:1] = 1");
+        assert_call(&src, "zap_array_assign_scalar", false);
+    }
+    let src = main_of("auto m = array[i64]([[1, 2], [3, 4]])", "m[0:1] = array[i64]([5, 6])");
+    assert_call(&src, "zap_array_assign_array", true);
+}
+
+#[test]
+fn array_slice_store_bound_flags() {
+    for (form, flags) in [
+        ("[1:3]", "1,1,0"),
+        ("[:]", "0,0,0"),
+        ("[::2]", "0,0,1"),
+        ("[None:2:None]", "0,1,0"),
+    ] {
+        let src = main_of("auto a = array[i64]([1, 2, 3])", &format!("a{form} = 0"));
+        assert_eq!(seq_slice_flags(&src, "zap_array_slice_axis"), vec![flags], "{form}");
+    }
+}
+
+#[test]
+fn array_region_index_store_builds_the_read_view() {
+    let m = "auto m = array[i64]([[1, 2, 3], [4, 5, 6]])";
+    // A slice axis (#2682).
+    let c = main_calls(&main_of(m, "m[:, 0] = array[i64]([7, 8])"));
+    assert!(c.contains(&"zap_array_slice_axis".to_string()), "{c:?}");
+    assert!(c.contains(&"zap_array_index_axis".to_string()), "{c:?}");
+    assert!(c.contains(&"zap_array_assign_array".to_string()), "{c:?}");
+    for stmt in ["m[0:1, 0] = 5", "m[1, ::2] = 0", "m[:, :] = 1", "m[:, 1:] = 2.5"] {
+        let c = main_calls(&main_of(m, stmt));
+        assert!(c.contains(&"zap_array_assign_scalar".to_string()), "{stmt}: {c:?}");
+    }
+    // A partial integer index: the row view (#2685).
+    let c = main_calls(&main_of(m, "m[0] = array[i64]([7, 8, 9])"));
+    assert!(c.contains(&"zap_array_row".to_string()), "{c:?}");
+    assert!(c.contains(&"zap_array_assign_array".to_string()), "{c:?}");
+    let c = main_calls(&main_of(
+        "auto t = array[i64]([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])",
+        "t[0, 1] = 0",
+    ));
+    assert!(c.contains(&"zap_array_assign_scalar".to_string()), "{c:?}");
+    // A full integer index keeps the single-slot store.
+    let c = main_calls(&main_of(m, "m[1, 2] = 0"));
+    assert!(c.iter().any(|f| f == "zap_array_set_i64"), "{c:?}");
+    assert!(!c.iter().any(|f| f.starts_with("zap_array_assign")), "{c:?}");
+    let c = main_calls(&main_of("auto a = array[i64]([1])", "a[0] = 3"));
+    assert!(c.iter().any(|f| f == "zap_array_set_i64"), "{c:?}");
+}
+
+#[test]
+fn array_region_aug_assign_combines_and_writes_back() {
+    let m = "auto m = array[i64]([[1, 2, 3], [4, 5, 6]])";
+    for stmt in ["m[0] += 1", "m[:, 2] *= 2", "m[0, 1:] -= array[i64]([1, 1])"] {
+        let c = main_calls(&main_of(m, stmt));
+        assert!(c.contains(&"zap_array_assign_array".to_string()), "{stmt}: {c:?}");
+    }
+    // The scalar-slot read-modify-write is unchanged.
+    let c = main_calls(&main_of(m, "m[1, 1] += 1"));
+    assert!(c.iter().any(|f| f == "zap_array_get_i64"), "{c:?}");
+    assert!(!c.iter().any(|f| f.starts_with("zap_array_assign")), "{c:?}");
+}
+
+#[test]
+fn array_region_chained_store() {
+    let src = main_of(
+        "auto m = array[i64]([[1, 2], [3, 4]])\nauto n = array[i64]([[0, 0], [0, 0]])",
+        "m[0] = n[:, 1] = 3",
+    );
+    let c = main_calls(&src);
+    assert_eq!(
+        c.iter().filter(|f| *f == "zap_array_assign_scalar").count(),
+        2,
+        "{c:?}"
+    );
+}
+
+#[test]
+fn array_region_mixed_index_array_is_an_error() {
     let e = assert_err(
-        &main_of("auto a = array[i64]([1, 2])", "a[0:1] = array[i64]([3])"),
-        &["slice assignment to a value of type array", "not supported yet"],
+        &main_of(
+            "auto m = array[i64]([[1, 2], [3, 4]])\nauto ix = array[i64]([0])",
+            "m[ix, 0:1] = 5",
+        ),
+        &["index array combined with other axes"],
     );
     assert!(e.span.is_some(), "{e:?}");
-    assert!(!e.message.contains("a array"), "{e:?}");
+}
+
+#[test]
+fn array_slice_del_is_still_rejected() {
+    let e = assert_err(
+        &main_of("auto a = array[i64]([1, 2])", "del a[0:1]"),
+        &["does not support slice deletion", "array"],
+    );
+    assert!(e.span.is_some(), "{e:?}");
 }

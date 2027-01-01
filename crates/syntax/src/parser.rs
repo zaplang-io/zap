@@ -14850,7 +14850,15 @@ def main():
         // `del xs[a:b]`, `del xs[::2]`, `del xs[:]` and a chained base all
         // parse to a `Del` with an `Expr::Slice` target; the capability table
         // decides the container in sema.
-        for tgt in ["xs[0:2]", "xs[::2]", "xs[:]", "xs[1:]", "xs[:-1]", "g.xs[0:1]", "m[0][1:2]"] {
+        for tgt in [
+            "xs[0:2]",
+            "xs[::2]",
+            "xs[:]",
+            "xs[1:]",
+            "xs[:-1]",
+            "g.xs[0:1]",
+            "m[0][1:2]",
+        ] {
             let src = format!("def main():\n    del {tgt}\n");
             let (m, perrs, _lerrs) = parse_str(&src);
             assert!(perrs.is_empty(), "{tgt}: {perrs:?}");
@@ -14858,7 +14866,13 @@ def main():
                 panic!("fn");
             };
             assert!(
-                matches!(&f.body.stmts[0], Stmt::Del { target: Expr::Slice { .. }, .. }),
+                matches!(
+                    &f.body.stmts[0],
+                    Stmt::Del {
+                        target: Expr::Slice { .. },
+                        ..
+                    }
+                ),
                 "{tgt}: {:?}",
                 f.body.stmts[0]
             );

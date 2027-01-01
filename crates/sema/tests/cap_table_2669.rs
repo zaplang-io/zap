@@ -1,6 +1,8 @@
 //! The capability table's mutation rows for the byte and list sequences, as
 //! sema reads them (epic #2645): `del b[i]` on a bytearray (#2669), slice
-//! assignment into a bytearray (#2671) and `del c[lo:hi:step]` (#2683).
+//! assignment into a bytearray or a numeric array (#2671), array region stores
+//! through a slice axis (#2682) or a partial integer index (#2685), and
+//! `del c[lo:hi:step]` (#2683).
 //!
 //! These pin the FRONT END: positive guards for every new `Lower` cell; one
 //! test per `Reject` cell asserting its code, its location and its source type
@@ -113,18 +115,32 @@ fn bytearray_del_non_integer_index_is_zap4024_at_the_index() {
 #[test]
 fn del_of_an_optional_bytearray_is_zap4102() {
     let src = prog("Optional[bytearray] o = bytearray(b\"a\")", "del o[0]");
-    assert_one(&src, "ZAP4102", "o", &["possibly-None", "Optional[bytearray]"]);
+    assert_one(
+        &src,
+        "ZAP4102",
+        "o",
+        &["possibly-None", "Optional[bytearray]"],
+    );
 }
 
 #[test]
 fn immutable_byte_sequences_still_reject_del() {
     for (decl, base, ty) in [
         ("bytes s = b\"ab\"", "s", "bytes"),
-        ("bytes o = b\"ab\"\nbytesview s = o.view()", "s", "bytesview"),
+        (
+            "bytes o = b\"ab\"\nbytesview s = o.view()",
+            "s",
+            "bytesview",
+        ),
         ("auto s = array[f64]([1.0])", "s", "array[f64]"),
     ] {
         let src = prog(decl, &format!("del {base}[0]"));
-        assert_one(&src, "ZAP4024", base, &[ty, "does not support item deletion"]);
+        assert_one(
+            &src,
+            "ZAP4024",
+            base,
+            &[ty, "does not support item deletion"],
+        );
     }
 }
 
@@ -145,12 +161,20 @@ fn bytearray_slice_store_accepts_bytes_like_and_int_lists() {
         "[255, 0]",
         "[256]",
     ] {
-        for form in ["[1:3]", "[:]", "[::2]", "[::-1]", "[None:2]", "[4:0:-2]", "[100:]"] {
+        for form in [
+            "[1:3]", "[:]", "[::2]", "[::-1]", "[None:2]", "[4:0:-2]", "[100:]",
+        ] {
             assert_ok(&prog(BA, &format!("b{form} = {rhs}")));
         }
     }
-    assert_ok(&prog(&format!("{BA}\nlist[int32] ns = [int32(1)]"), "b[0:1] = ns"));
-    assert_ok(&prog(&format!("{BA}\nint64 lo = 1\nint64 st = 2"), "b[lo::st] = b\"x\""));
+    assert_ok(&prog(
+        &format!("{BA}\nlist[int32] ns = [int32(1)]"),
+        "b[0:1] = ns",
+    ));
+    assert_ok(&prog(
+        &format!("{BA}\nint64 lo = 1\nint64 st = 2"),
+        "b[lo::st] = b\"x\"",
+    ));
 }
 
 #[test]
@@ -169,27 +193,24 @@ fn bytearray_slice_store_rejects_other_values_at_the_value() {
         ("auto v = (1, 2)", "(int64, int64)"),
     ] {
         let src = prog(&format!("{BA}\n{decl}"), "b[0:1] = v");
-        assert_one(&src, "ZAP4001", "v", &[ty, "slice of bytearray", "list[int]"]);
+        assert_one(
+            &src,
+            "ZAP4001",
+            "v",
+            &[ty, "slice of bytearray", "list[int]"],
+        );
     }
 }
 
 #[test]
 fn bytearray_slice_store_non_integer_bound_is_zap4024_at_the_bound() {
     let src = prog(&format!("{BA}\nfloat64 bad = 0.5"), "b[bad:] = b\"x\"");
-    assert_one(&src, "ZAP4024", "bad", &["slice indices must be integers or None", "float64"]);
-}
-
-#[test]
-fn array_slice_store_is_still_not_supported_yet() {
-    let src = prog("auto a = array[i64]([1, 2])", "a[0:1] = array[i64]([3])");
-    let errs = sema_errors(&src);
-    assert_eq!(errs.len(), 1, "{errs:?}");
-    assert_eq!(errs[0].0, "ZAP4024", "{errs:?}");
-    assert!(
-        errs[0].1.contains("slice assignment to a value of type array"),
-        "{errs:?}"
+    assert_one(
+        &src,
+        "ZAP4024",
+        "bad",
+        &["slice indices must be integers or None", "float64"],
     );
-    assert!(!errs[0].1.contains("a array"), "{errs:?}");
 }
 
 // --- del c[lo:hi:step] (#2683) -----------------------------------------------
@@ -203,11 +224,23 @@ fn slice_del_is_accepted_on_lists_and_bytearrays() {
         "list[list[int64]] b = [[1]]",
         "list[Optional[int64]] b = [None]",
     ] {
-        for form in ["[1:3]", "[:]", "[::2]", "[::-1]", "[-2:]", "[None:None:None]", "[5:1]", "[100:]"] {
+        for form in [
+            "[1:3]",
+            "[:]",
+            "[::2]",
+            "[::-1]",
+            "[-2:]",
+            "[None:None:None]",
+            "[5:1]",
+            "[100:]",
+        ] {
             assert_ok(&prog(decl, &format!("del b{form}")));
         }
     }
-    assert_ok(&prog("list[int64] xs = [1]\nint64 lo = 0\nint64 st = -1", "del xs[lo::st]"));
+    assert_ok(&prog(
+        "list[int64] xs = [1]\nint64 lo = 0\nint64 st = -1",
+        "del xs[lo::st]",
+    ));
     // Generic code: decided on the concrete type after specialization.
     assert_ok(
         "def drop[T](list[T] xs):\n    del xs[0:1]\n\ndef main():\n    list[int64] xs = [1, 2]\n    drop(xs)\n",
@@ -223,7 +256,11 @@ fn slice_del_of_an_immutable_sequence_is_zap4024() {
         ("auto s = (1, 2)", "s", "(int64, int64)"),
         ("auto s = range(3)", "s", "range"),
         ("str o = \"ab\"\nstrview s = o.view()", "s", "strview"),
-        ("bytes o = b\"ab\"\nbytesview s = o.view()", "s", "bytesview"),
+        (
+            "bytes o = b\"ab\"\nbytesview s = o.view()",
+            "s",
+            "bytesview",
+        ),
     ] {
         let src = prog(decl, &format!("del {base}[0:1]"));
         assert_one(&src, "ZAP4024", base, &[ty, "immutable", "slice deletion"]);
@@ -240,7 +277,12 @@ fn slice_del_of_an_unsliceable_value_is_zap4024() {
         ("int64 s = 1", "s", "int64"),
     ] {
         let src = prog(decl, &format!("del {base}[0:1]"));
-        assert_one(&src, "ZAP4024", base, &[ty, "does not support slice deletion"]);
+        assert_one(
+            &src,
+            "ZAP4024",
+            base,
+            &[ty, "does not support slice deletion"],
+        );
     }
 }
 
@@ -260,8 +302,16 @@ fn slice_del_non_integer_bound_is_zap4024_at_the_bound() {
         ("Optional[int64] bad = 1", "Optional[int64]"),
     ] {
         for form in ["[bad:]", "[:bad]", "[::bad]"] {
-            let src = prog(&format!("list[int64] xs = [1]\n{decl}"), &format!("del xs{form}"));
-            assert_one(&src, "ZAP4024", "bad", &["slice indices must be integers or None", ty]);
+            let src = prog(
+                &format!("list[int64] xs = [1]\n{decl}"),
+                &format!("del xs{form}"),
+            );
+            assert_one(
+                &src,
+                "ZAP4024",
+                "bad",
+                &["slice indices must be integers or None", ty],
+            );
         }
     }
 }
@@ -273,4 +323,79 @@ fn del_of_a_name_is_still_a_parse_error() {
         perrs.iter().any(|e| e.code.to_string() == "ZAP2013"),
         "{perrs:?}"
     );
+}
+
+// --- array region stores (#2671, #2682, #2685) --------------------------------
+
+const M: &str = "auto m = array[i64]([[1, 2, 3], [4, 5, 6]])";
+
+#[test]
+fn array_region_stores_accept_scalars_and_arrays() {
+    let a = "auto a = array[i64]([1, 2, 3, 4])";
+    for form in ["[1:3]", "[::2]", "[::-1]", "[:]", "[None:2]", "[100:]"] {
+        for rhs in ["0", "2.5", "True", "uint8(1)", "array[i64]([9])", "array[f64]([1.0, 2.0])", "a", "a[::-1]"] {
+            assert_ok(&prog(a, &format!("a{form} = {rhs}")));
+        }
+    }
+    for stmt in [
+        "m[:, 0] = array[i64]([7, 8])",
+        "m[0] = 0",
+        "m[1] = array[i64]([1, 2, 3])",
+        "m[:, 1:] = array[i64]([9, 9])",
+        "m[0:1, :] = array[i64]([[4, 5, 6]])",
+        "m[1, ::2] = 0.5",
+        "m[0:2] = array[i64]([10, 20, 30])",
+        "m[0] += 1",
+        "m[:, 2] *= 2",
+        "m[0, 1:] -= array[i64]([1, 1])",
+    ] {
+        assert_ok(&prog(M, stmt));
+    }
+    assert_ok(&prog(
+        &format!("{M}\nauto n = array[i64]([[0, 0, 0], [0, 0, 0]])"),
+        "m[0] = n[1] = 3",
+    ));
+    assert_ok(&prog(&format!("{M}\nint64 lo = 1\nint64 st = 2"), "m[lo::st] = 0"));
+}
+
+#[test]
+fn array_region_rejects_a_non_numeric_value_at_the_value() {
+    for (decl, ty) in [
+        ("list[int64] v = [1, 2]", "list[int64]"),
+        ("str v = \"x\"", "str"),
+        ("bytes v = b\"x\"", "bytes"),
+        ("Optional[int64] v = 1", "Optional[int64]"),
+        ("auto v = (1, 2)", "(int64, int64)"),
+    ] {
+        for target in ["a[0:2]", "m[:, 0]", "m[0]", "m[0, 1:]"] {
+            let src = prog(
+                &format!("auto a = array[i64]([1, 2, 3])\n{M}\n{decl}"),
+                &format!("{target} = v"),
+            );
+            assert_one(&src, "ZAP4001", "v", &[ty, "a region of array", "numeric scalar or an array"]);
+        }
+    }
+}
+
+#[test]
+fn array_scalar_slot_store_keeps_its_rule() {
+    // A full integer index is one element: an array value is not a scalar.
+    let src = prog(&format!("{M}\nstr v = \"x\""), "m[0, 1] = v");
+    assert_one(&src, "ZAP4001", "v", &["numeric scalar"]);
+    assert_ok(&prog(M, "m[1, 2] = 7"));
+}
+
+#[test]
+fn array_mixed_index_array_store_is_zap4024_at_the_index_array() {
+    let src = prog(&format!("{M}\nauto ix = array[i64]([0])"), "m[ix, 0:1] = 5");
+    assert_one(&src, "ZAP4024", "ix", &["index array combined with other axes"]);
+    // A lone index array or mask still scatters (#510).
+    assert_ok(&prog(&format!("{M}\nauto ix = array[i64]([0])"), "m[ix] = 5"));
+    assert_ok(&prog("auto a = array[i64]([1, 2])", "a[a > 1] = 0"));
+}
+
+#[test]
+fn array_region_non_integer_slice_bound_is_zap4024() {
+    let src = prog("auto a = array[i64]([1, 2])\nfloat64 bad = 0.5", "a[bad:] = 0");
+    assert_one(&src, "ZAP4024", "bad", &["slice indices must be integers or None", "float64"]);
 }

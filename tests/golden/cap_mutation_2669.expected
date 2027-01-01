@@ -1,3 +1,38 @@
+== case: array_region_store_2671 ==
+1 9 8 4 5 6 9 8
+0 9 0 4 0 6
+6 5 4 3 2 1
+6 5 4 3 7 7
+2 2
+6 2 2
+7 8 2
+1 1 2
+ValueError could not broadcast input array from shape (3,) into shape (2,)
+ValueError slice step cannot be zero
+1 1 2 2 2 2
+1 1 2 3 4 5
+5 4 3 2 1 1
+1.0 2.0 2.5
+1.0 3.0 3.0
+True True True
+True False False
+7 250 3
+0 4 0 6 0
+7 2 3 8 5 6
+0 0 0 8 5 6
+0 0 0 1 2 3
+0 9 9 1 9 9
+4 5 6 1 9 9
+4 5 6 0 9 0
+5 6 7 0 9 0
+5 6 14 0 9 0
+10 20 30 10 20 30
+1 1 1 2 2 2
+3 2 0 3
+ValueError could not broadcast input array from shape (3,) into shape (2,)
+ValueError could not broadcast input array from shape (2,3) into shape (3,)
+ValueError could not broadcast input array from shape (3,) into shape (2,2)
+3 3 3 2 2 2
 == case: bytearray_del_2669 ==
 [98, 99, 100, 101, 102]
 [98, 99, 100, 101]

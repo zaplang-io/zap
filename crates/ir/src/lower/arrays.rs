@@ -326,40 +326,10 @@ impl<'a> FnLower<'a> {
         Ok((arr, ty))
     }
 
-    /// Evaluate the axis indices of an array subscript, for an assignment target.
-    /// `m[i, j]` arrives as an `Expr::Tuple`; `a[i]` as a single expression. Each
-    /// index must be an integer; a sliced assignment target is not supported (a
-    /// sliced read goes through `lower_array_tuple`). Returns one `i64` index
-    /// value per axis supplied.
-    fn array_axis_indices(&mut self, index: &Expr) -> Result<Vec<Value>, LowerError> {
-        let parts: Vec<&Expr> = match index {
-            Expr::Tuple(elems, _) => elems.iter().collect(),
-            other => vec![other],
-        };
-        let mut out = Vec::with_capacity(parts.len());
-        for p in parts {
-            if matches!(p, Expr::Slice { .. } | Expr::SliceSpec { .. }) {
-                return Err(err(
-                    "assigning to a sliced array index (a strided-view store) is not \
-                     supported yet (#502); index all axes with integers",
-                ));
-            }
-            let (iv, it) = self.expr(p)?;
-            if it.int_width().is_none() {
-                return Err(err("array indices must be integers"));
-            }
-            out.push(self.coerce_index(iv, it));
-        }
-        if out.is_empty() {
-            return Err(err("an array index requires at least one integer index"));
-        }
-        Ok(out)
-    }
-
     /// Fold a sequence of leading axis indices into successive **row views**
     /// (`zap_array_row`), each reducing the rank by one (#500). Returns the final
     /// (lower-rank) array value; an empty `idxs` returns `arr` unchanged.
-    fn array_fold_rows(&mut self, arr: Value, d: Dtype, ndim: u8, idxs: &[Value]) -> Value {
+    pub(super) fn array_fold_rows(&mut self, arr: Value, d: Dtype, ndim: u8, idxs: &[Value]) -> Value {
         let mut cur = arr;
         let mut rank = ndim;
         for &i in idxs {
@@ -1007,40 +977,157 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// Resolve an N-D array subscript to the `(array, flat element index)` naming
-    /// a single scalar slot, for `m[i, j] = v` / augmented assignment — read or
-    /// written by the caller through `zap_array_get/set_<dtype>` (which address
-    /// storage via `zap_array_phys_nd`). The index is evaluated exactly once.
-    /// Only a full index names a slot; assigning a partial index (a whole-row
-    /// store) is a documented follow-up (#501/#511). Rank 1 is the element
-    /// index directly; rank >= 2 computes the flat offset inline (#894) instead
-    /// of folding through an allocated rank-1 row view.
-    pub(super) fn array_scalar_slot(
+    /// Resolve the target of an array subscript store `a[index] = v` (or the
+    /// write of `a[index] OP= v`), evaluating the index exactly once. A full
+    /// integer index names one scalar slot, `(array, flat element index)`, as
+    /// before. Any other basic index (a partial integer index, a slice axis, or
+    /// both) names a REGION: the same view a read of `a[index]` builds
+    /// (`zap_array_row` / `zap_array_slice_axis` / `zap_array_index_axis`,
+    /// sharing `a`'s buffer), which the caller writes through (#2682, #2685).
+    /// An index array mixed with other axes is not supported as a store target
+    /// (a lone index array or mask is the scatter path, #510).
+    pub(super) fn array_store_target(
         &mut self,
         arr: Value,
+        d: Dtype,
         ndim: u8,
         index: &Expr,
-    ) -> Result<(Value, Value), LowerError> {
-        let idxs = self.array_axis_indices(index)?;
-        let k = idxs.len();
-        let n = ndim as usize;
-        if k > n {
-            return Err(err(format!(
-                "too many indices for a {n}-dimensional array ({k} given)"
-            )));
+    ) -> Result<ArrayStoreTarget, LowerError> {
+        enum Part {
+            Slice((Value, Value), (Value, Value), (Value, Value)),
+            Int(Value),
         }
-        if k < n {
-            return Err(err(format!(
-                "assigning to a partial index of a {n}-dimensional array (a whole-row store) \
-                 is not supported yet; index all {n} axes"
-            )));
-        }
-        let flat = if n == 1 {
-            idxs[0]
-        } else {
-            self.array_full_flat_index(arr, ndim, &idxs)
+        let parts: Vec<&Expr> = match index {
+            Expr::Tuple(elems, _) => elems.iter().collect(),
+            other => vec![other],
         };
-        Ok((arr, flat))
+        let n = ndim as usize;
+        if parts.len() > n {
+            return Err(err(format!(
+                "too many indices for a {n}-dimensional array ({} given)",
+                parts.len()
+            )));
+        }
+        if parts.is_empty() {
+            return Err(err("an array index requires at least one integer index"));
+        }
+        let mut cls = Vec::with_capacity(parts.len());
+        let mut has_slice = false;
+        for p in parts {
+            match p {
+                Expr::SliceSpec { lo, hi, step, .. } => {
+                    let lo = self.array_slice_bound(lo.as_deref(), None)?;
+                    let hi = self.array_slice_bound(hi.as_deref(), None)?;
+                    let st = self.array_slice_bound(step.as_deref(), None)?;
+                    has_slice = true;
+                    cls.push(Part::Slice(lo, hi, st));
+                }
+                Expr::Slice { lo, hi, .. } => {
+                    let lo = self.array_slice_bound(lo.as_deref(), None)?;
+                    let hi = self.array_slice_bound(hi.as_deref(), None)?;
+                    let st = (self.iconst(Ty::I64, 0), self.iconst(Ty::I64, 0));
+                    has_slice = true;
+                    cls.push(Part::Slice(lo, hi, st));
+                }
+                other => {
+                    let (iv, it) = self.expr(other)?;
+                    if matches!(it, Ty::Array(..)) {
+                        return Err(err_at(
+                            "assigning through an index array combined with other axes is \
+                             not supported yet; index with integers and slices, or with a \
+                             single index array or mask",
+                            expr_span(other),
+                        ));
+                    }
+                    if it.int_width().is_none() {
+                        return Err(err("array indices must be integers"));
+                    }
+                    cls.push(Part::Int(self.coerce_index(iv, it)));
+                }
+            }
+        }
+        if !has_slice {
+            let idxs: Vec<Value> = cls
+                .iter()
+                .map(|p| match p {
+                    Part::Int(v) => *v,
+                    Part::Slice(..) => unreachable!("no slice part here"),
+                })
+                .collect();
+            if idxs.len() == n {
+                let flat = if n == 1 {
+                    idxs[0]
+                } else {
+                    self.array_full_flat_index(arr, ndim, &idxs)
+                };
+                return Ok(ArrayStoreTarget::Slot(arr, flat));
+            }
+            let view = self.array_fold_rows(arr, d, ndim, &idxs);
+            return Ok(ArrayStoreTarget::Region(view, ndim - idxs.len() as u8));
+        }
+        // The basic-slicing view of `lower_array_tuple`: each slice keeps its
+        // axis, each integer drops one.
+        let mut cur = arr;
+        let mut rank = ndim;
+        let mut cur_axis: i64 = 0;
+        for part in cls {
+            match part {
+                Part::Slice(lo, hi, step) => {
+                    let axis = self.iconst(Ty::I64, cur_axis);
+                    let v = self.new_value(Ty::Array(d, rank));
+                    // A zero step raises a catchable `ValueError` (#1566).
+                    self.throwing_call(
+                        Some(v),
+                        "zap_array_slice_axis",
+                        vec![cur, axis, lo.0, hi.0, step.0, lo.1, hi.1, step.1],
+                    );
+                    cur = v;
+                    cur_axis += 1;
+                }
+                Part::Int(i) => {
+                    let axis = self.iconst(Ty::I64, cur_axis);
+                    rank -= 1;
+                    let nv = self.new_value(Ty::Array(d, rank));
+                    // Out-of-range raises a catchable `IndexError` (#1566).
+                    self.throwing_call(Some(nv), "zap_array_index_axis", vec![cur, axis, i]);
+                    cur = nv;
+                }
+            }
+        }
+        Ok(ArrayStoreTarget::Region(cur, rank))
+    }
+
+    /// Write the evaluated value `(v, vt)` into the array region `view` (#2671,
+    /// #2682, #2685), with NumPy semantics: a numeric scalar fills it
+    /// (`zap_array_assign_scalar`, which cannot raise); an array broadcasts to
+    /// its shape (`zap_array_assign_array`, a `throwing_call`: a shape that does
+    /// not broadcast raises a catchable `ValueError`). The region never changes
+    /// shape, and the runtime snapshots an array value first, so a value that
+    /// overlaps the region (`a[1:] = a[:-1]`) reads the old elements.
+    pub(super) fn array_region_assign(
+        &mut self,
+        view: Value,
+        v: Value,
+        vt: Ty,
+    ) -> Result<(), LowerError> {
+        match vt {
+            Ty::Array(..) => {
+                self.throwing_call(None, "zap_array_assign_array", vec![view, v]);
+                Ok(())
+            }
+            _ if vt.is_float() || vt.int_width().is_some() => {
+                let (si, sf, isf) = self.array_scalar_words(v, vt);
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_array_assign_scalar".to_string(),
+                    args: vec![view, si, sf, isf],
+                });
+                Ok(())
+            }
+            _ => Err(err(
+                "an array region assignment requires a numeric scalar or an array",
+            )),
+        }
     }
 
     /// Lower an array attribute read (#500): `a.ndim` (the static rank, a
@@ -2392,4 +2479,13 @@ impl<'a> FnLower<'a> {
         self.throwing_call(Some(dest), "zap_array_matmul", vec![l, r, code]);
         Ok((dest, out_ty))
     }
+}
+
+/// Where an array subscript store writes (`FnLower::array_store_target`).
+pub(super) enum ArrayStoreTarget {
+    /// A full integer index: `(array, flat element index)`, written with
+    /// `zap_array_set_<dtype>`.
+    Slot(Value, Value),
+    /// A basic-index region: a view sharing the array's buffer, and its rank.
+    Region(Value, u8),
 }

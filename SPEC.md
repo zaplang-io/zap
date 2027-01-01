@@ -2485,10 +2485,19 @@ A bare `array[T]` type annotation denotes a rank-1 array; N-D values arise
 through inference (`auto`). List-variable/iterable `array[T]` construction,
 a fully dynamic-rank (runtime-tuple) constructor shape, element-wise unary
 negation and integer-array (non-mask) bitwise operations, floor division
-`//`/modulo `%`, `keepdims` reductions, broadcasting in assignment or
-partial-index (whole-row) stores, assigning through a sliced index (a
-strided-view store), and explicit N-D type annotations are unsupported. Semantic
-or lowering diagnostics reject these forms.
+`//`/modulo `%`, `keepdims` reductions, assigning through an index array
+combined with other axes (`m[ix, 0:1] = v`), and explicit N-D type annotations
+are unsupported. Semantic or lowering diagnostics reject these forms.
+
+A **region store** writes through the view a read of the same subscript builds
+(#2671, #2682, #2685): `a[i:j:k] = v`, `m[:, 0] = v`, `m[1, ::2] = v` and the
+whole-row `m[0] = v`, plus their `OP=` forms. As in NumPy the region keeps its
+shape, a numeric scalar fills it, and an array broadcasts to it (trailing axes
+align, a size-1 axis stretches, leading size-1 axes of the value are dropped).
+A shape that does not broadcast raises a catchable `ValueError`. Values cast to
+the target dtype: a float truncates into an integer dtype, and a bool is
+`v != 0`. The value is read in full before the store, so `a[1:] = a[:-1]`
+shifts correctly. A list value is a compile error: wrap it as `array[T](xs)`.
 
 ```python
 auto a = array[f64]([1, 2, 3])

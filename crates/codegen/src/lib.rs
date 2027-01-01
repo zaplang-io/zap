@@ -4675,6 +4675,15 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), p.into()],
             None,
         );
+        // Region stores through a basic-index view (#2671, #2682, #2685):
+        // `view = scalar` (value as i64 + f64 words and an is-float flag) and
+        // `view = array` (NumPy broadcast; a shape mismatch raises ValueError).
+        self.declare_rt(
+            "zap_array_assign_scalar",
+            &[p.into(), i.into(), f.into(), i.into()],
+            None,
+        );
+        self.declare_rt("zap_array_assign_array", &[p.into(), p.into()], None);
         // where(cond, x, y) + nonzero (#510, D-0175): 3-way broadcast select,
         // scalar->1-elem-array wrappers, and the per-axis nonzero gather that the
         // 1-arg where(cond) packs into a tuple.

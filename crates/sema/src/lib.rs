@@ -7072,6 +7072,34 @@ impl Checker {
         // numeric array element a numeric scalar (#2642): the representation
         // lowering converts, so a `str` / `bytes` / struct value is a located
         // error here rather than a late, unlocated one.
+        // What an array subscript store writes (#2682 / #2685), from the
+        // index syntax and the array's rank: `Some(true)` a region (a slice
+        // axis, or fewer integer axes than the rank), `Some(false)` one
+        // scalar slot, `None` a scatter (an index array or mask) or an
+        // unknown rank, which keep their own handling.
+        let array_region = match (target, &bt) {
+            (Expr::Slice { .. }, Ty::Array(..)) => Some(true),
+            (Expr::Index { index, .. }, Ty::Array(_, rank)) => {
+                let parts: Vec<&Expr> = match index.as_ref() {
+                    Expr::Tuple(parts, _) => parts.iter().collect(),
+                    other => vec![other],
+                };
+                if parts
+                    .iter()
+                    .any(|p| matches!(p, Expr::Slice { .. } | Expr::SliceSpec { .. }))
+                {
+                    Some(true)
+                } else if parts
+                    .iter()
+                    .any(|p| matches!(self.infer_silent(p), Ty::Array(..) | Ty::Unknown))
+                {
+                    None
+                } else {
+                    rank.map(|r| parts.len() < r as usize)
+                }
+            }
+            _ => None,
+        };
         if let Expr::Index { .. } = target {
             let int_like = |t: &Ty| {
                 matches!(t, Ty::Unknown | Ty::Py | Ty::Bool)
@@ -7080,19 +7108,20 @@ impl Checker {
             let float_like = |t: &Ty| matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat);
             let bad = match &bt {
                 Ty::ByteArray => !int_like(vt),
-                // Only a scalar element slot: a whole-row store, a mask or
-                // gather scatter, and a rank-unknown target keep their own
-                // handling.
-                Ty::Array(..) if !matches!(tt, Ty::Array(..) | Ty::Unknown) => {
-                    !int_like(vt) && !float_like(vt)
-                }
+                // Only a scalar element slot: a region store is checked
+                // below; a mask or gather scatter and a rank-unknown target
+                // keep their own handling.
+                Ty::Array(..) if array_region == Some(false) => !int_like(vt) && !float_like(vt),
                 _ => false,
             };
             if bad {
                 let want = if matches!(bt, Ty::ByteArray) {
                     "an int byte value".to_string()
                 } else {
-                    format!("a numeric scalar ({})", tt.display())
+                    match tt {
+                        Ty::Unknown => "a numeric scalar".to_string(),
+                        _ => format!("a numeric scalar ({})", tt.display()),
+                    }
                 };
                 self.error(
                     ErrorCode::ZAP4001,
@@ -7105,6 +7134,57 @@ impl Checker {
                 );
                 return;
             }
+        }
+        // A numeric array region (`a[i:j] = v`, `m[:, 0] = v`, `m[0] = v`;
+        // #2671 / #2682 / #2685) takes a numeric scalar, which fills it, or an
+        // array, which broadcasts to it at run time (NumPy). A list, a str or a
+        // struct value is a located error here.
+        // An index array mixed with other axes (`m[ix, 0:1] = v`) has no
+        // store lowering yet; a lone index array or mask scatters (#510).
+        if let (Expr::Index { index, .. }, Ty::Array(..)) = (target, &bt) {
+            if let Expr::Tuple(parts, _) = index.as_ref() {
+                for part in parts {
+                    if matches!(part, Expr::Slice { .. } | Expr::SliceSpec { .. }) {
+                        continue;
+                    }
+                    if let Ty::Array(..) = self.infer_silent(part) {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "assigning through an index array combined with other axes is \
+                             not supported yet; index with integers and slices, or with a \
+                             single index array or mask"
+                                .to_string(),
+                            expr_span(part),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        if array_region == Some(true) {
+            let ok = matches!(
+                vt,
+                Ty::Unknown
+                    | Ty::Py
+                    | Ty::Bool
+                    | Ty::Array(..)
+                    | Ty::Float64
+                    | Ty::Float32
+                    | Ty::UntypedFloat
+            ) || (vt.is_int() && !matches!(vt, Ty::Bigint));
+            if !ok {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!(
+                        "cannot assign value of type {} to a region of {}: it takes a \
+                         numeric scalar or an array (wrap a list as `array[T](xs)`)",
+                        vt.display(),
+                        bt.display(),
+                    ),
+                    expr_span(value),
+                );
+            }
+            return;
         }
         // A bytearray slice store takes a bytes-like value or a `list[int]`
         // (#2671): CPython raises TypeError for anything else (an `int`, a
