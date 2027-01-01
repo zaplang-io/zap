@@ -804,7 +804,16 @@ ordinary identifier in every other position.
 ```python
 del d[key]       # remove a dict entry by key
 del xs[i]        # remove a list element by index (negatives count from the end)
+del b[i]         # remove a bytearray byte by index (#2669)
+del xs[lo:hi]    # remove a range of a list or bytearray (#2683)
+del xs[::2]      # remove every selected index of an extended slice
 ```
+
+A slice `del` follows Python: a unit slice removes a contiguous range, an
+extended slice removes each selected index with no length rule, an empty
+selection is a no-op, and a zero step raises a catchable `ValueError`. Only
+`list` and `bytearray` take it; an immutable sequence, a `deque`, a `dict`,
+a `set` and a numeric `array` are located compile errors.
 
 It is scoped to subscript targets and reuses the collection's own storage
 operation, so its behavior matches element *access*: a missing dict key is a

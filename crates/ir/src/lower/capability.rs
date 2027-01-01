@@ -13,7 +13,7 @@ use super::*;
 use zapc_sema_types::cap::{
     self, Cap, ContainsStrategy, IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy,
     IndexShape, IterStrategy, LenStrategy, Shape, SliceBoundPos, SliceForm, SliceGetStrategy,
-    SliceSetStrategy,
+    SliceDelStrategy, SliceSetStrategy,
 };
 
 impl<'a> FnLower<'a> {
@@ -400,6 +400,8 @@ pub(super) enum SubscriptRow {
     SliceLoad,
     /// `c[lo:hi:step] = ys`.
     SliceStore,
+    /// `del c[lo:hi:step]` (#2683).
+    SliceDel,
 }
 
 impl SubscriptRow {
@@ -407,7 +409,7 @@ impl SubscriptRow {
         match self {
             SubscriptRow::Load | SubscriptRow::SliceLoad => "__getitem__",
             SubscriptRow::Store | SubscriptRow::SliceStore => "__setitem__",
-            SubscriptRow::Del => "__delitem__",
+            SubscriptRow::Del | SubscriptRow::SliceDel => "__delitem__",
         }
     }
 
@@ -418,6 +420,7 @@ impl SubscriptRow {
             SubscriptRow::Del => "del",
             SubscriptRow::SliceLoad => "slice",
             SubscriptRow::SliceStore => "slice assignment",
+            SubscriptRow::SliceDel => "slice deletion",
         }
     }
 
@@ -437,7 +440,11 @@ impl SubscriptRow {
                 "slicing is only supported on str, bytes, bytearray, list, and array values"
             }
             SubscriptRow::SliceStore => {
-                "a sliced assignment target `xs[lo:hi] = ys` is only supported on a list"
+                "a sliced assignment target `xs[lo:hi] = ys` is only supported on a list \
+                 or a bytearray"
+            }
+            SubscriptRow::SliceDel => {
+                "del of a slice `del xs[lo:hi]` is only supported on a list or a bytearray"
             }
         }
     }
@@ -563,6 +570,18 @@ impl<'a> FnLower<'a> {
         let (shape, record) = self.subscript_shape(bty);
         let cell = cap::slice_set_container_cap(shape, form);
         self.subscript_choose(SubscriptRow::SliceStore, cell, shape, record, bty, base)
+    }
+
+    /// `del c[lo:hi:step]`: the slice-`del` row on the container (#2683).
+    pub(super) fn slice_del_strategy(
+        &self,
+        bty: Ty,
+        base: &Expr,
+        form: SliceForm,
+    ) -> Result<SliceDelStrategy, LowerError> {
+        let (shape, record) = self.subscript_shape(bty);
+        let cell = cap::slice_del_container_cap(shape, form);
+        self.subscript_choose(SubscriptRow::SliceDel, cell, shape, record, bty, base)
     }
 
     /// The bound rule of a slice cell (#2643), run on an evaluated bound of

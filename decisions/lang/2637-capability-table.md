@@ -16,7 +16,8 @@ module and the `len` / `in` rows; CAP-2 (#2642) the subscript load / store /
 `del` rows; CAP-3 (#2643) the slice load / store rows; CAP-4 (#2644) the
 iteration and collection element support rows. The borrowed-view cells were
 amended by decisions/lang/2668-view-index-slice-iter.md (#2668, #2670, #2676,
-#2677).
+#2677). The byte / list mutation cells were amended by #2669 (`del b[i]`),
+#2671 (bytearray slice store) and #2683 (the slice-`del` row).
 
 ## Decision
 
@@ -106,7 +107,7 @@ constant index and a dunder argument are left to assignability in code.
 | `Deque` | `zap_deque_get_*` | `zap_deque_set_*` | `zap_deque_del` |
 | `Dict` | `zap_dict_index_*` (any key) | `zap_dict_set_*` | `zap_dict_del_*` |
 | `Str` / `Bytes` | codepoint `char` / byte `int64` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
-| `ByteArray` | `zap_bytearray_get` | `zap_bytearray_set` | **Reject** ZAP4024 (not implemented) |
+| `ByteArray` | `zap_bytearray_get` | `zap_bytearray_set` | `zap_bytearray_del_at` (#2669) |
 | `Range` | `zap_range_get` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
 | `Array` | scalar or rank-reduced view (int / mask / gather / axes) | element store or scatter | **Reject** ZAP4024 |
 | `Tuple` | constant field (ZAP4050 / ZAP4051 in code) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
@@ -129,33 +130,34 @@ one-shot `SubscriptOp`, which only the outermost subscript of the target takes.
 
 ### The slice rows (CAP-3)
 
-Slice load `c[lo:hi:step]` and store `c[lo:hi:step] = ys` share one key:
+Slice load `c[lo:hi:step]`, store `c[lo:hi:step] = ys` and `del c[lo:hi:step]`
+(#2683) share one key:
 (container `Shape`, `SliceForm`, the `IndexShape` of each written bound). They
 reuse CAP-2's index-shape vocabulary for the bounds. `SliceForm` is `Unit`
 when the step is absent, the literal `None` or the constant `1`, and
 `Stepped` otherwise. Only a borrowed view reads it. A cell is the container
-half (`slice_{get,set}_container_cap`), then `slice_bound_cap` on every
+half (`slice_{get,set,del}_container_cap`), then `slice_bound_cap` on every
 written bound. Every strategy takes integer bounds: `Int` and `Dynamic` pass,
 and an `Array`, `Axes` or `Other` bound is ZAP4024 at the bound ("slice
 indices must be integers or None, not float64"). A literal `None` bound is an
 omitted bound, as in Python (`s[None:2]` is `s[:2]`), and never reaches the
 table.
 
-| Shape | load | store |
-|---|---|---|
-| `Str` | `zap_str_slice`, by codepoint | **Reject** ZAP4024 (immutable) |
-| `Bytes` | `zap_bytes_slice` | **Reject** ZAP4024 (immutable) |
-| `ByteArray` | `zap_bytearray_slice` | **Reject** ZAP4024 (not supported yet) |
-| `List` | `zap_list_slice` (a copy) | `zap_list_set_slice` (splice / extended) |
-| `VarTuple` | `zap_list_slice`, relabelled `tuple[T, ...]` | **Reject** ZAP4024 (immutable) |
-| `Array` | a view: `zap_array_slice` (1-D unit) or `zap_array_slice_axis` | **Reject** ZAP4024 (not supported yet) |
-| `Tuple` | the kept fields, chosen at compile time (constant bounds, ZAP4051) | **Reject** ZAP4024 (immutable) |
-| `StrView` / `BytesView` | `Unit`: a sub-view (`v.view(lo, hi)`); `Stepped`: an owned `str` / `bytes` copy (#2670) | **Reject** ZAP4024 (immutable) |
-| `Range` | **Reject** ZAP4024 (not supported yet, #2662) | **Reject** ZAP4024 (immutable) |
-| `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 |
-| `Struct` / `Exception` | **Reject** ZAP4071 (no slice objects, #1391) | **Reject** ZAP4071 |
-| `Deque` / `Dict` / `Set` / `OSet` / `Heap` / `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4024 | **Reject** ZAP4024 |
-| `Iface` / `Dynamic` | `Defer` | `Defer` |
+| Shape | load | store | `del` |
+|---|---|---|---|
+| `Str` | `zap_str_slice`, by codepoint | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
+| `Bytes` | `zap_bytes_slice` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
+| `ByteArray` | `zap_bytearray_slice` | `zap_bytearray_set_slice` (splice / extended, from bytes, bytearray or `list[int]`, #2671) | `zap_bytearray_del_slice` |
+| `List` | `zap_list_slice` (a copy) | `zap_list_set_slice` (splice / extended) | `zap_list_del_slice` |
+| `VarTuple` | `zap_list_slice`, relabelled `tuple[T, ...]` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
+| `Array` | a view: `zap_array_slice` (1-D unit) or `zap_array_slice_axis` | **Reject** ZAP4024 (not supported yet) | **Reject** ZAP4024 (fixed shape) |
+| `Tuple` | the kept fields, chosen at compile time (constant bounds, ZAP4051) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
+| `StrView` / `BytesView` | `Unit`: a sub-view (`v.view(lo, hi)`); `Stepped`: an owned `str` / `bytes` copy (#2670) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
+| `Range` | **Reject** ZAP4024 (not supported yet, #2662) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
+| `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 | **Reject** ZAP4102 |
+| `Struct` / `Exception` | **Reject** ZAP4071 (no slice objects, #1391) | **Reject** ZAP4071 | **Reject** ZAP4071 |
+| `Deque` / `Dict` / `Set` / `OSet` / `Heap` / `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4024 | **Reject** ZAP4024 | **Reject** ZAP4024 |
+| `Iface` / `Dynamic` | `Defer` | `Defer` | `Defer` |
 
 The `str`, `bytes`, `bytearray`, list and array strategies raise a catchable
 `ValueError` on a zero step at run time. A fixed tuple's slice needs constant
@@ -166,8 +168,14 @@ A zero step there is a compile error (ZAP4024). A struct's `__getitem__` takes
 an index value and Zap has no slice object, so a struct is rejected whether or
 not it defines the dunder (#1391 decides slice objects). The opaque handles
 keep their per-family message ("a tls handle cannot be sliced"). A slice
-aug-assignment (`xs[1:3] += ys`) keeps the load row (#2628), and
-`del xs[a:b]` is a parse error (ZAP2013), so neither has a row.
+aug-assignment (`xs[1:3] += ys`) keeps the load row (#2628), so it has no row.
+A slice `del` has no length rule (an extended slice removes every selected
+index), and a bytearray slice store's right-hand side is checked in code
+(bytes, bytearray or `list[int]`, else ZAP4001 at the value), as a list
+splice's element type is. Both runtime calls raise a catchable `ValueError` on
+a zero step, and the bytearray store also raises it on an extended-slice length
+mismatch or a byte outside `0..=255`, after the slice is resolved (CPython's
+order).
 
 ### The iteration row (CAP-4)
 

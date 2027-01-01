@@ -722,7 +722,6 @@ fn del_unsupported_shapes_are_zap4024() {
     for (decl, base, ty) in [
         ("str s = \"ab\"", "s", "str"),
         ("bytes b = b\"ab\"", "b", "bytes"),
-        ("auto ba = bytearray(b\"ab\")", "ba", "bytearray"),
         ("auto t = (1, 2)", "t", "(int64, int64)"),
         ("tuple[int64] t = tuple[int64]([1])", "t", "tuple[int64]"),
         ("auto r = range(3)", "r", "range"),

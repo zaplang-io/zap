@@ -327,3 +327,193 @@ void *zap_bytearray_slice(void *ap, int64_t lo, int64_t hi, int64_t step,
     }
     return out;
 }
+
+/* Raise the CPython ValueError for a byte outside 0..=255. */
+static void zap_bytearray_byte_range_err(void) {
+    const char *m = "byte must be in range(0, 256)";
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+}
+
+/* Resolve `[lo:hi:step]` against a length `n`, Python-style (PySlice_AdjustIndices):
+ * writes the first selected index, the step, and the number of selected indices. A
+ * zero step raises a catchable ValueError. Shared by the bytearray slice store and
+ * slice `del` (#2671, #2683). */
+static void zap_seq_slice_span(int64_t n, int64_t lo, int64_t hi, int64_t step,
+                               int64_t has_lo, int64_t has_hi, int64_t has_step,
+                               int64_t *start_out, int64_t *step_out, int64_t *count_out) {
+    int64_t st = has_step ? step : 1;
+    if (st == 0) {
+        const char *m = "slice step cannot be zero";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    int64_t start;
+    int64_t stop;
+    if (st > 0) {
+        start = has_lo ? zap_slice_pos(lo, n) : 0;
+        stop = has_hi ? zap_slice_pos(hi, n) : n;
+    } else {
+        start = has_lo ? zap_slice_neg(lo, n) : n - 1;
+        stop = has_hi ? zap_slice_neg(hi, n) : -1;
+    }
+    int64_t count = 0;
+    if (st > 0 && start < stop) {
+        count = (stop - start - 1) / st + 1;
+    } else if (st < 0 && start > stop) {
+        count = (start - stop - 1) / (-st) + 1;
+    }
+    *start_out = start;
+    *step_out = st;
+    *count_out = count;
+}
+
+/* The right-hand side of a bytearray slice store, as a fresh atomic snapshot of
+ * its bytes. `kind` is 0 for `bytes` (a ZapStr), 1 for `bytearray`, 2 for
+ * `list[int]` (each element validated to 0..=255, else ValueError). CPython
+ * resolves the slice first (a zero step wins over a bad byte), so the caller
+ * resolves it before taking the snapshot. Snapshotting makes
+ * a self-aliasing store (`b[1:3] = b`) and the in-place tail shift safe. */
+static const char *zap_bytearray_rhs_snapshot(void *yp, int64_t kind, int64_t *len_out) {
+    int64_t m;
+    const char *src = NULL;
+    if (kind == 2) {
+        ZapList *l = (ZapList *)yp;
+        m = l->len;
+        for (int64_t i = 0; i < m; i++) {
+            if (l->data[i] < 0 || l->data[i] > 255) {
+                zap_bytearray_byte_range_err();
+            }
+        }
+    } else if (kind == 1) {
+        m = ((ZapByteArray *)yp)->len;
+    } else {
+        m = ((ZapStr *)yp)->len;
+    }
+    *len_out = m;
+    if (m <= 0) {
+        return NULL;
+    }
+    char *buf = (char *)zap_buf(m);
+    /* Read the source AFTER the allocation: a moving collection may have
+     * relocated its buffer. */
+    if (kind == 2) {
+        ZapList *l = (ZapList *)yp;
+        for (int64_t i = 0; i < m; i++) {
+            buf[i] = (char)(unsigned char)l->data[i];
+        }
+    } else if (kind == 1) {
+        memcpy(buf, ((ZapByteArray *)yp)->data, (size_t)m);
+    } else {
+        memcpy(buf, ((ZapStr *)yp)->data, (size_t)m);
+    }
+    src = buf;
+    return src;
+}
+
+/* `b[lo:hi:step] = ys` (#2671, Python semantics). A unit slice splices: the region
+ * is replaced by all of `ys`, so the bytearray may grow or shrink, and an empty
+ * region is a pure insertion. An extended slice (step != 1) needs exactly as many
+ * bytes as it selects, else a catchable ValueError. See
+ * `zap_bytearray_rhs_snapshot` for `kind`. */
+void zap_bytearray_set_slice(void *ap, void *yp, int64_t kind, int64_t lo, int64_t hi,
+                             int64_t step, int64_t has_lo, int64_t has_hi,
+                             int64_t has_step) {
+    ZapByteArray *a = (ZapByteArray *)ap;
+    int64_t n = a->len;
+    int64_t start;
+    int64_t st;
+    int64_t count;
+    zap_seq_slice_span(n, lo, hi, step, has_lo, has_hi, has_step, &start, &st, &count);
+    int64_t m;
+    const char *src = zap_bytearray_rhs_snapshot(yp, kind, &m);
+    if (st == 1) {
+        /* `count` is the region length; an empty region inserts at `start`. */
+        int64_t stop = start + count;
+        int64_t newlen = n - count + m;
+        zap_bytearray_reserve(a, newlen);
+        if (n - stop > 0 && m != count) {
+            memmove(a->data + start + m, a->data + stop, (size_t)(n - stop));
+        }
+        if (m > 0) {
+            memcpy(a->data + start, src, (size_t)m);
+        }
+        a->len = newlen;
+        return;
+    }
+    if (count != m) {
+        char msg[128];
+        int msglen = snprintf(msg, sizeof(msg),
+                              "attempt to assign bytes of size %lld to extended slice of "
+                              "size %lld",
+                              (long long)m, (long long)count);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, msglen));
+    }
+    for (int64_t j = 0, k = start; j < count; j++, k += st) {
+        a->data[k] = src[j];
+    }
+}
+
+/* `del b[i]` (#2669): remove the byte at `i`, shifting the tail left. Negative
+ * indices count from the end; out of range raises a catchable IndexError, the same
+ * as a read `b[i]`. */
+void zap_bytearray_del_at(void *ap, int64_t idx) {
+    ZapByteArray *a = (ZapByteArray *)ap;
+    int64_t i = zap_bytearray_norm(a, idx);
+    if (a->len - i - 1 > 0) {
+        memmove(a->data + i, a->data + i + 1, (size_t)(a->len - i - 1));
+    }
+    a->len--;
+}
+
+/* Remove the selected indices of a word / byte sequence in place, keeping the
+ * order of the rest: `keep` is the compaction cursor. Written once as a macro body
+ * so the list (8-byte words) and bytearray (bytes) versions stay identical. */
+#define ZAP_DEL_STRIDED(DATA, LEN, START, ST, COUNT)                                  \
+    do {                                                                              \
+        int64_t lo_ = (ST) > 0 ? (START) : (START) + ((COUNT) - 1) * (ST);            \
+        int64_t ast_ = (ST) > 0 ? (ST) : -(ST);                                        \
+        int64_t hi_ = lo_ + ((COUNT) - 1) * ast_;                                     \
+        int64_t keep_ = lo_;                                                          \
+        for (int64_t k_ = lo_; k_ < (LEN); k_++) {                                    \
+            if (k_ <= hi_ && (k_ - lo_) % ast_ == 0) {                                \
+                continue;                                                             \
+            }                                                                         \
+            (DATA)[keep_++] = (DATA)[k_];                                             \
+        }                                                                             \
+    } while (0)
+
+/* `del b[lo:hi:step]` (#2683): remove every selected byte. No length rule; a zero
+ * step raises a catchable ValueError; an empty selection is a no-op. */
+void zap_bytearray_del_slice(void *ap, int64_t lo, int64_t hi, int64_t step,
+                             int64_t has_lo, int64_t has_hi, int64_t has_step) {
+    ZapByteArray *a = (ZapByteArray *)ap;
+    int64_t start;
+    int64_t st;
+    int64_t count;
+    zap_seq_slice_span(a->len, lo, hi, step, has_lo, has_hi, has_step, &start, &st, &count);
+    if (count == 0) {
+        return;
+    }
+    ZAP_DEL_STRIDED(a->data, a->len, start, st, count);
+    a->len -= count;
+}
+
+/* `del xs[lo:hi:step]` (#2683): the list twin of `zap_bytearray_del_slice`. The
+ * vacated tail words are cleared so the collector does not pin the removed
+ * referents. Element-kind-agnostic (it moves uniform 8-byte words). */
+void zap_list_del_slice(void *lp, int64_t lo, int64_t hi, int64_t step, int64_t has_lo,
+                        int64_t has_hi, int64_t has_step) {
+    ZapList *l = (ZapList *)lp;
+    int64_t start;
+    int64_t st;
+    int64_t count;
+    zap_seq_slice_span(l->len, lo, hi, step, has_lo, has_hi, has_step, &start, &st, &count);
+    if (count == 0) {
+        return;
+    }
+    ZAP_DEL_STRIDED(l->data, l->len, start, st, count);
+    for (int64_t k = l->len - count; k < l->len; k++) {
+        l->data[k] = 0;
+    }
+    l->len -= count;
+}
+#undef ZAP_DEL_STRIDED

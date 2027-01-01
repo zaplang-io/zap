@@ -553,10 +553,13 @@ assign        ::= bind_target "=" { bind_target "=" } expr ;
                      is the ordinary single assignment. *)
 aug_assign    ::= target aug_op expr ;
 subst_assign  ::= target "~=" subst_regex ;    (* in-place substitution, D-0010 *)
-del_stmt      ::= "del" index_target ;
-                  (* Element removal `del d[k]` / `del xs[i]` (#595). Scoped to
-                     SUBSCRIPT targets: a dict entry removed by key, a list
-                     element removed by index — it reuses the collection's own
+del_stmt      ::= "del" ( index_target | slice_target ) ;
+                  (* Element removal `del d[k]` / `del xs[i]` (#595) and slice
+                     removal `del xs[lo:hi:step]` (#2683, list and bytearray;
+                     a unit slice removes a range, an extended slice every
+                     selected index, with no length rule). Scoped to
+                     SUBSCRIPT / SLICE targets: a dict entry removed by key, a
+                     list element removed by index — it reuses the collection's own
                      storage operation, so a missing dict key is a no-op (as the
                      non-raising dict read `d[k]` is; real KeyError is #22) and an
                      out-of-range list index raises the same IndexError as a read.
@@ -566,6 +569,7 @@ del_stmt      ::= "del" index_target ;
                      immediately followed by another identifier, and stays an
                      ordinary identifier everywhere else. *)
 index_target  ::= target ;                     (* must resolve to an `atom trailer+` ending in "[" expr "]" *)
+slice_target  ::= target ;                     (* must resolve to an `atom trailer+` ending in a "[" lo ":" hi [ ":" step ] "]" slice *)
 aug_op        ::= "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "**=" | "@="
                 | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
                   (* Operator overloading (D-0047) is semantic, not grammatical:

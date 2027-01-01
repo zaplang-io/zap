@@ -569,7 +569,7 @@ fn expected_del(shape: Shape, idx: IndexShape, dunder: bool) -> IndexCell<IndexD
     match shape {
         Shape::Str => cont(DEL_UNSUPPORTED),
         Shape::Bytes => cont(DEL_UNSUPPORTED),
-        Shape::ByteArray => cont(DEL_UNSUPPORTED),
+        Shape::ByteArray => int(ByteArrayByte),
         Shape::StrView => cont(DEL_UNSUPPORTED),
         Shape::BytesView => cont(DEL_UNSUPPORTED),
         Shape::List => int(ListElem),
@@ -738,6 +738,7 @@ fn strategy_index_positions_are_pinned() {
         (D::ListElem, IndexPos::Integer),
         (D::DequeElem, IndexPos::Integer),
         (D::DictKey, IndexPos::Key),
+        (D::ByteArrayByte, IndexPos::Integer),
         (D::Dunder, IndexPos::Dunder),
     ] {
         assert_eq!(s.index_pos(), p, "{s:?}");
@@ -995,7 +996,7 @@ fn expected_slice_set(
     match shape {
         Shape::Str => cont(SLICE_SET_IMMUTABLE),
         Shape::Bytes => cont(SLICE_SET_IMMUTABLE),
-        Shape::ByteArray => cont(SLICE_SET_NOT_YET),
+        Shape::ByteArray => lower_or_idx(SliceSetStrategy::ByteArraySplice, expected_bound(bound)),
         Shape::StrView => cont(SLICE_SET_IMMUTABLE),
         Shape::BytesView => cont(SLICE_SET_IMMUTABLE),
         Shape::List => lower_or_idx(SliceSetStrategy::ListSplice, expected_bound(bound)),
@@ -1018,6 +1019,96 @@ fn expected_slice_set(
         Shape::Handle => cont(SLICE_SET_UNSUPPORTED),
         Shape::Dynamic => Ok(Cap::Defer),
         Shape::Other => cont(SLICE_SET_UNSUPPORTED),
+    }
+}
+
+fn expected_slice_del(
+    shape: Shape,
+    _form: SliceForm,
+    bound: IndexShape,
+) -> IndexCell<SliceDelStrategy> {
+    let cont = |r| Err((At::Container, r));
+    match shape {
+        Shape::Str => cont(SLICE_DEL_IMMUTABLE),
+        Shape::Bytes => cont(SLICE_DEL_IMMUTABLE),
+        Shape::ByteArray => lower_or_idx(SliceDelStrategy::ByteArrayDel, expected_bound(bound)),
+        Shape::StrView => cont(SLICE_DEL_IMMUTABLE),
+        Shape::BytesView => cont(SLICE_DEL_IMMUTABLE),
+        Shape::List => lower_or_idx(SliceDelStrategy::ListDel, expected_bound(bound)),
+        Shape::VarTuple => cont(SLICE_DEL_IMMUTABLE),
+        Shape::Tuple => cont(SLICE_DEL_IMMUTABLE),
+        Shape::Dict => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Set => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::OSet => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Heap => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Deque => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Array => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Range => cont(SLICE_DEL_IMMUTABLE),
+        Shape::Optional => cont(SLICE_OPTIONAL),
+        Shape::Struct => cont(SLICE_STRUCT),
+        Shape::Exception => cont(SLICE_STRUCT),
+        Shape::Iface => Ok(Cap::Defer),
+        Shape::Scalar => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Fn => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Chan => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Handle => cont(SLICE_DEL_UNSUPPORTED),
+        Shape::Dynamic => Ok(Cap::Defer),
+        Shape::Other => cont(SLICE_DEL_UNSUPPORTED),
+    }
+}
+
+#[test]
+fn every_shape_form_and_bound_has_exactly_one_slice_del_decision() {
+    for shape in Shape::ALL {
+        for form in SliceForm::ALL {
+            for bound in IndexShape::ALL {
+                assert_eq!(
+                    slice_del_cap(shape, form, bound),
+                    expected_slice_del(shape, form, bound),
+                    "slice del cell for {shape:?}[{bound:?}] ({form:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn slice_del_lowers_exactly_where_slice_store_lowers() {
+    // #2683: every container that splices a slice also deletes one (a
+    // deletion is the splice of an empty right-hand side, plus the extended
+    // form), and no other container does.
+    for shape in Shape::ALL {
+        for form in SliceForm::ALL {
+            for bound in IndexShape::ALL {
+                let del = matches!(slice_del_cap(shape, form, bound), Ok(Cap::Lower(_)));
+                let set = matches!(slice_set_cap(shape, form, bound), Ok(Cap::Lower(_)));
+                let array = shape == Shape::Array;
+                assert_eq!(del, set && !array, "{shape:?}[{bound:?}] ({form:?})");
+            }
+        }
+    }
+}
+
+#[test]
+fn mutable_byte_and_list_sequences_take_every_mutation_row() {
+    // #2669 / #2671 / #2683: `list` and `bytearray` lower element store,
+    // element del, slice store and slice del; the immutable byte sequences
+    // lower none of them.
+    for shape in [Shape::List, Shape::ByteArray] {
+        assert!(matches!(index_set_container_cap(shape, false), Cap::Lower(_)));
+        assert!(matches!(index_del_container_cap(shape, false), Cap::Lower(_)));
+        for form in SliceForm::ALL {
+            assert!(matches!(slice_set_container_cap(shape, form), Cap::Lower(_)));
+            assert!(matches!(slice_del_container_cap(shape, form), Cap::Lower(_)));
+        }
+    }
+    for shape in [Shape::Bytes, Shape::BytesView, Shape::Str, Shape::StrView] {
+        assert!(matches!(index_set_container_cap(shape, false), Cap::Reject(_)));
+        assert!(matches!(index_del_container_cap(shape, false), Cap::Reject(_)));
+        for form in SliceForm::ALL {
+            assert!(matches!(slice_set_container_cap(shape, form), Cap::Reject(_)));
+            assert!(matches!(slice_del_container_cap(shape, form), Cap::Reject(_)));
+        }
     }
 }
 
@@ -1069,6 +1160,11 @@ fn the_slice_form_only_matters_for_a_view() {
                 slice_set_cap(shape, SliceForm::Stepped, bound),
                 "{shape:?}[{bound:?}]"
             );
+            assert_eq!(
+                slice_del_cap(shape, SliceForm::Unit, bound),
+                slice_del_cap(shape, SliceForm::Stepped, bound),
+                "{shape:?}[{bound:?}]"
+            );
         }
     }
 }
@@ -1104,10 +1200,12 @@ fn slice_strategy_bound_positions_are_pinned() {
     ] {
         assert_eq!(s.bound_pos(), p, "{s:?}");
     }
-    assert_eq!(
-        SliceSetStrategy::ListSplice.bound_pos(),
-        SliceBoundPos::Integer
-    );
+    for s in [SliceSetStrategy::ListSplice, SliceSetStrategy::ByteArraySplice] {
+        assert_eq!(s.bound_pos(), SliceBoundPos::Integer, "{s:?}");
+    }
+    for s in [SliceDelStrategy::ListDel, SliceDelStrategy::ByteArrayDel] {
+        assert_eq!(s.bound_pos(), SliceBoundPos::Integer, "{s:?}");
+    }
 }
 
 #[test]
@@ -1154,6 +1252,7 @@ fn slice_rejects() -> Vec<(Shape, SliceForm, IndexShape, At, Reject)> {
                 for r in [
                     slice_get_cap(shape, form, bound).err(),
                     slice_set_cap(shape, form, bound).err(),
+                    slice_del_cap(shape, form, bound).err(),
                 ]
                 .into_iter()
                 .flatten()
@@ -1208,6 +1307,10 @@ fn slice_defer_is_only_for_shapes_without_a_static_answer() {
                     slice_set_cap(shape, form, bound) == Ok(Cap::Defer),
                     undecided
                 );
+                assert_eq!(
+                    slice_del_cap(shape, form, bound) == Ok(Cap::Defer),
+                    undecided
+                );
             }
         }
     }
@@ -1223,6 +1326,10 @@ fn optional_is_never_sliceable() {
             );
             assert_eq!(
                 slice_set_cap(Shape::Optional, form, bound),
+                Err((At::Container, SLICE_OPTIONAL))
+            );
+            assert_eq!(
+                slice_del_cap(Shape::Optional, form, bound),
                 Err((At::Container, SLICE_OPTIONAL))
             );
         }
@@ -1253,9 +1360,18 @@ fn slice_reject_messages_render() {
         SLICE_SET_IMMUTABLE.render("str"),
         "a value of type str is immutable and does not support slice assignment (`x[a:b] = ys`)"
     );
+    // #2671: no "a array[i64]" article slip.
     assert_eq!(
-        SLICE_SET_NOT_YET.render("bytearray"),
-        "slice assignment to a bytearray is not supported yet (`x[a:b] = ys`)"
+        SLICE_SET_NOT_YET.render("array[i64]"),
+        "slice assignment to a value of type array[i64] is not supported yet (`x[a:b] = ys`)"
+    );
+    assert_eq!(
+        SLICE_DEL_IMMUTABLE.render("bytes"),
+        "a value of type bytes is immutable and does not support slice deletion (`del x[a:b]`)"
+    );
+    assert_eq!(
+        SLICE_DEL_UNSUPPORTED.render("deque[int64]"),
+        "a value of type deque[int64] does not support slice deletion (`del x[a:b]`)"
     );
 }
 

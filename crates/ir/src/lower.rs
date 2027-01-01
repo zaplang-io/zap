@@ -88,8 +88,8 @@ mod exceptions;
 mod capability;
 use capability::{lower_slice_form, SubscriptRow};
 use zapc_sema_types::cap::{
-    IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy, SliceForm, SliceGetStrategy,
-    SliceSetStrategy,
+    IndexDelStrategy, IndexGetStrategy, IndexPos, IndexSetStrategy, SliceDelStrategy, SliceForm,
+    SliceGetStrategy, SliceSetStrategy,
 };
 
 /// Interns anonymous tuple layouts (D-0049). A tuple is a by-value aggregate laid
@@ -23959,6 +23959,9 @@ impl<'a> FnLower<'a> {
         let (bv, bty) = self.expr(base)?;
         // The slice-store row of the capability table (#2643) on the target.
         let strategy = self.slice_set_strategy(bty, base, lower_slice_form(step))?;
+        if let (SliceSetStrategy::ByteArraySplice, Ty::ByteArray) = (strategy, bty) {
+            return self.store_bytearray_slice(bv, lo, hi, step, rv, rt);
+        }
         let (SliceSetStrategy::ListSplice, Ty::List(elem)) = (strategy, bty) else {
             unreachable!("the slice store cell {strategy:?} does not match {bty:?}")
         };
@@ -23982,6 +23985,75 @@ impl<'a> FnLower<'a> {
             "zap_list_set_slice",
             vec![bv, rv, lo_v, hi_v, st_v, has_lo, has_hi, has_st],
         );
+        Ok(())
+    }
+
+    /// `b[lo:hi:step] = ys` on a `bytearray` (#2671), the right-hand side
+    /// `(rv, rt)` already evaluated: a `bytes`, a `bytearray` (possibly `b`
+    /// itself) or a `list[int]`, which the runtime snapshots first. A unit
+    /// slice splices (the bytearray may grow or shrink); an extended slice
+    /// needs a same-length right-hand side. Both a length mismatch and a
+    /// `list[int]` element outside 0..=255 raise a catchable `ValueError`, so
+    /// this is a `throwing_call`.
+    fn store_bytearray_slice(
+        &mut self,
+        bv: Value,
+        lo: Option<&Expr>,
+        hi: Option<&Expr>,
+        step: Option<&Expr>,
+        rv: Value,
+        rt: Ty,
+    ) -> Result<(), LowerError> {
+        // The runtime's right-hand-side kind: 0 = bytes, 1 = bytearray,
+        // 2 = list[int].
+        let kind = match rt {
+            Ty::Bytes => 0,
+            Ty::ByteArray => 1,
+            Ty::List(e) if e.ty().int_width().is_some() => 2,
+            _ => {
+                return Err(err(
+                    "the right-hand side of a bytearray slice assignment must be bytes, a \
+                     bytearray, or a list[int]",
+                ))
+            }
+        };
+        let kind = self.iconst(Ty::I64, kind);
+        let row = Some(SubscriptRow::SliceStore);
+        let (lo_v, has_lo) = self.slice_bound(lo, row)?;
+        let (hi_v, has_hi) = self.slice_bound(hi, row)?;
+        let (st_v, has_st) = self.slice_bound(step, row)?;
+        self.throwing_call(
+            None,
+            "zap_bytearray_set_slice",
+            vec![bv, rv, kind, lo_v, hi_v, st_v, has_lo, has_hi, has_st],
+        );
+        Ok(())
+    }
+
+    /// Lower `del base[lo:hi:step]` (#2683): remove every element the slice
+    /// selects from a `list` or a `bytearray`. A unit slice removes a
+    /// contiguous range; an extended slice removes each selected index, with
+    /// no length rule. A zero step raises a catchable `ValueError`, so the
+    /// runtime call is a `throwing_call`.
+    fn lower_slice_del(
+        &mut self,
+        base: &Expr,
+        lo: Option<&Expr>,
+        hi: Option<&Expr>,
+        step: Option<&Expr>,
+    ) -> Result<(), LowerError> {
+        let (bv, bty) = self.expr(base)?;
+        let strategy = self.slice_del_strategy(bty, base, lower_slice_form(step))?;
+        let func = match (strategy, bty) {
+            (SliceDelStrategy::ListDel, Ty::List(_)) => "zap_list_del_slice",
+            (SliceDelStrategy::ByteArrayDel, Ty::ByteArray) => "zap_bytearray_del_slice",
+            (s, t) => unreachable!("the slice del cell {s:?} does not match {t:?}"),
+        };
+        let row = Some(SubscriptRow::SliceDel);
+        let (lo_v, has_lo) = self.slice_bound(lo, row)?;
+        let (hi_v, has_hi) = self.slice_bound(hi, row)?;
+        let (st_v, has_st) = self.slice_bound(step, row)?;
+        self.throwing_call(None, func, vec![bv, lo_v, hi_v, st_v, has_lo, has_hi, has_st]);
         Ok(())
     }
 
@@ -24144,6 +24216,15 @@ impl<'a> FnLower<'a> {
                 self.cap_check_index(del, IndexPos::Integer, ty, index)?;
                 let index = self.coerce_index(iv, ty);
                 self.throwing_call(None, "zap_deque_del", vec![bv, index]);
+                Ok(())
+            }
+            (IndexDelStrategy::ByteArrayByte, Ty::ByteArray) => {
+                // `del b[i]` (#2669): negatives count from the end; out of
+                // range raises a catchable IndexError, like a read `b[i]`.
+                let (iv, it) = self.expr(index)?;
+                self.cap_check_index(del, IndexPos::Integer, it, index)?;
+                let iv = self.coerce_index(iv, it);
+                self.throwing_call(None, "zap_bytearray_del_at", vec![bv, iv]);
                 Ok(())
             }
             (IndexDelStrategy::Dunder, Ty::Struct(sid)) => {

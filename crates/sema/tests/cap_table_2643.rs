@@ -647,12 +647,6 @@ fn store_immutable_sequences_are_rejected() {
 fn store_not_yet_and_unsupported_shapes() {
     for (decl, base, ty, needle) in [
         (
-            "bytearray ba = bytearray(b\"abc\")",
-            "ba",
-            "bytearray",
-            "not supported yet",
-        ),
-        (
             "auto arr = array[f64]([1.0, 2.0])",
             "arr",
             "array",

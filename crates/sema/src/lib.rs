@@ -7106,6 +7106,23 @@ impl Checker {
                 return;
             }
         }
+        // A bytearray slice store takes a bytes-like value or a `list[int]`
+        // (#2671): CPython raises TypeError for anything else (an `int`, a
+        // `str`), and lowering picks the runtime conversion from this set.
+        if let (Expr::Slice { .. }, Ty::ByteArray) = (target, &bt) {
+            if !self.bytearray_extend_operand_ok(vt) {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!(
+                        "cannot assign value of type {} to a slice of bytearray: it takes \
+                         bytes, a bytearray, or a list[int]",
+                        vt.display(),
+                    ),
+                    expr_span(value),
+                );
+            }
+            return;
+        }
         let builtin = match target {
             Expr::Index { .. } => matches!(bt, Ty::List(_) | Ty::Deque(_) | Ty::Dict(..)),
             _ => matches!(bt, Ty::List(_)),
@@ -10480,11 +10497,11 @@ impl Checker {
                 }
             }
             Stmt::Del { target, .. } => {
-                // `del d[k]` / `del xs[i]` (#595). The parser guarantees the
-                // target is a subscript; inferring it type-checks the base and
-                // the key/index exactly as the corresponding read `d[k]` would,
-                // which is also what the removal lowering reuses. The `del` row
-                // of the capability table decides the container (#2642).
+                // `del d[k]` / `del xs[i]` (#595) / `del xs[a:b]` (#2683). The
+                // parser guarantees the target is a subscript or a slice;
+                // inferring it type-checks the base and the key/index/bounds.
+                // The `del` rows of the capability table decide the container
+                // (#2642, #2683).
                 self.infer_subscript_target(target, SubscriptOp::Del);
             }
             Stmt::AugAssign {
@@ -13936,11 +13953,12 @@ impl Checker {
     /// target is checked against the capability-table row(s) of `op`
     /// (#2642); any other target is inferred as before.
     fn infer_subscript_target(&mut self, target: &Expr, op: SubscriptOp) -> Ty {
-        // A slice target is a store (`xs[a:b] = ys`) or, for every other
-        // statement, the load row it always used (slice aug-assignment is
-        // #2628, `del xs[a:b]` is a parse error).
+        // A slice target is a store (`xs[a:b] = ys`), a deletion
+        // (`del xs[a:b]`, #2683) or, for an aug-assignment, the load row it
+        // always used (slice aug-assignment is #2628).
         if matches!(target, Expr::Index { .. })
-            || (matches!(target, Expr::Slice { .. }) && op == SubscriptOp::Store)
+            || (matches!(target, Expr::Slice { .. })
+                && matches!(op, SubscriptOp::Store | SubscriptOp::Del))
         {
             self.subscript_op = Some(op);
         }
@@ -14011,8 +14029,8 @@ impl Checker {
     /// type. `bounds` is `[lo, hi, step]`; an omitted bound and a literal
     /// `None` are "no bound" (Python's `s[None:2]` is `s[:2]`, #2661).
     ///
-    /// Only `Load` and `Store` reach here: a slice aug-assignment keeps the
-    /// load row (#2628) and `del xs[a:b]` does not parse.
+    /// `Load`, `Store` and `Del` (#2683) reach here: a slice aug-assignment
+    /// keeps the load row (#2628). A `Del` returns `Unit`.
     fn check_slice(
         &mut self,
         base: &Expr,
@@ -14021,8 +14039,8 @@ impl Checker {
         op: SubscriptOp,
     ) -> Ty {
         use zapc_sema_types::cap::{
-            slice_bound_cap, slice_get_container_cap, slice_set_container_cap,
-            static_slice_indices, Cap, SliceGetStrategy as G,
+            slice_bound_cap, slice_del_container_cap, slice_get_container_cap,
+            slice_set_container_cap, static_slice_indices, Cap, SliceGetStrategy as G,
         };
         let b = self.infer(base);
         // Every bound is inferred for its side effects and recorded type,
@@ -14038,6 +14056,15 @@ impl Checker {
         let form = slice_form(bounds[2]);
         let (pos, get) = if op == SubscriptOp::Store {
             match slice_set_container_cap(shape, form) {
+                Cap::Lower(s) => (Some(s.bound_pos()), None),
+                Cap::Reject(r) => {
+                    self.error(r.code, r.render(&b.display()), expr_span(base));
+                    return Ty::Unknown;
+                }
+                Cap::Defer => (None, None),
+            }
+        } else if op == SubscriptOp::Del {
+            match slice_del_container_cap(shape, form) {
                 Cap::Lower(s) => (Some(s.bound_pos()), None),
                 Cap::Reject(r) => {
                     self.error(r.code, r.render(&b.display()), expr_span(base));
@@ -14074,8 +14101,12 @@ impl Checker {
         }
         if op == SubscriptOp::Store {
             // A list splice: the right-hand side is checked as a list of the
-            // target's type (`check_element_store`).
+            // target's type; a bytearray splice takes bytes, a bytearray or a
+            // `list[int]` (`check_element_store`).
             return b;
+        }
+        if op == SubscriptOp::Del {
+            return Ty::Unit;
         }
         match (get, &b) {
             (Some(G::StrCodepoints), _) => Ty::Str,
