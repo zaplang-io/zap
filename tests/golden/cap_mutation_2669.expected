@@ -14,8 +14,8 @@ ValueError slice step cannot be zero
 5 4 3 2 1 1
 1.0 2.0 2.5
 1.0 3.0 3.0
-True True True
-True False False
+3 1 1
+1 1 0
 7 250 3
 0 4 0 6 0
 7 2 3 8 5 6

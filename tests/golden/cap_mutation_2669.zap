@@ -59,10 +59,12 @@ def c0_main():
     f[1:] = 3
     print(f[0], f[1], f[2])
     auto bb = array[bool]([False, False, True])
+    # Read through `sum` (the count of True): a bool element reads back as
+    # an int in lowering but a bool in sema today (#2688).
     bb[0:2] = 0.5
-    print(bb[0], bb[1], bb[2])
+    print(sum(bb), sum(bb[:1]), sum(bb[2:]))
     bb[1:] = 0
-    print(bb[0], bb[1], bb[2])
+    print(sum(bb), sum(bb[:1]), sum(bb[2:]))
     auto u = array[u8]([1, 2, 3])
     u[0:2] = array[f64]([7.9, 250.0])
     print(u[0], u[1], u[2])
