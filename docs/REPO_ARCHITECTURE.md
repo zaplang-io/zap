@@ -56,6 +56,15 @@ build/test on any host. Only `zapc_codegen` needs LLVM.
  native executable
 ```
 
+**Output order is deterministic and follows the source** (#2673,
+decisions/tooling/2673-deterministic-lowering-order.md). The same input gives
+byte-identical `zap ir` output on every run: the front end, mono and lowering
+emit items, functions, structs and globals in declaration or request order, and
+never iterate a `HashMap`/`HashSet` into emitted output (use a `BTreeMap` keyed
+by a declaration-ordered id, a `Vec`, or sort first). Guarded by
+`crates/ir/tests/ir_determinism_2673.rs` and
+`crates/driver/tests/ir_determinism_2673.rs`.
+
 Monomorphization queues direct calls on known generic instances. Lowering can
 request more method bodies after it resolves calls, function addresses, and
 interface tables. It repeats specialization and lowering until all referenced
