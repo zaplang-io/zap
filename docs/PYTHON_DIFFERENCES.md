@@ -494,20 +494,53 @@ few deliberate departures:
   per matrix and cannot form a rectangular stack), and a rank > 2 operand is a
   clear compile-time error.
 
-### Numeric-array region stores (#2671, #2682, #2685, compared against NumPy)
+### Numeric-array region and advanced-index stores (#2671, #2682, #2685, #2686, compared against NumPy)
 
 `a[i:j:k] = v`, `m[:, 0] = v` and `m[0] = v` (and their `OP=` forms) write
 through the same view a read builds, with NumPy's rules: the region keeps its
 shape, a scalar fills it, an array broadcasts to it, a mismatch raises
-`ValueError` with NumPy's message, and values cast to the target dtype. Where
-Zap differs:
+`ValueError` with NumPy's message, and values cast to the target dtype.
+
+A store through an index array or a mask, alone or with other axes (`a[ix] =
+v`, `a[mk] = v`, `m[ix, 0:1] = v`, `m[0, ix] = v`, `m[ix, jx] = v`, and their
+`OP=` forms; #2686, #2689, #2690), writes the elements a read of the same
+subscript selects, with NumPy's rules: a value array broadcasts to the
+selection's shape (`shape mismatch: value array of shape (3,) could not be
+broadcast to indexing result of shape (2,2)`), every index is checked before
+anything is written (`index 5 is out of bounds for axis 0 with size 3`), the
+last write wins for a duplicate index, an overlapping value reads the old
+elements, and `a[ix] += v` combines a duplicate index once. A mask must match
+the axes it consumes (NumPy's IndexError, #2691). Where Zap differs:
 
 - **The value must be a numeric scalar or an array.** NumPy also takes a list
   (`a[0:2] = [1, 2]`); Zap reports a located `ZAP4001` and asks for
   `array[T](xs)`, since a list is not an array type.
-- **An index array mixed with other axes** (`m[ix, 0:1] = v`) is a located
-  `ZAP4024` for now. A lone index array or mask scatters as in NumPy (#510).
+- **A full-rank mask store with the wrong value length** (`a[mk] = v` where
+  `mk.ndim == a.ndim`) raises the general `shape mismatch: value array of
+  shape (3,) could not be broadcast to indexing result of shape (2,)`
+  `ValueError`. NumPy's boolean fast path words it `NumPy boolean array
+  indexing assignment cannot assign 3 input values to the 2 output values
+  where the mask is true`.
+- **Index arrays that do not broadcast together** (`m[[0, 1], [0, 1, 2]]`)
+  raise `ValueError: advanced index arrays could not be broadcast together`.
+  NumPy raises `IndexError: shape mismatch: indexing arrays could not be
+  broadcast together with shapes (2,) (3,)`.
 - **A complex value** is not accepted as the scalar of a region store.
+
+### `range` slicing and rendering (#2662, #2692)
+
+`r[a:b:k]` is a new `range`, not a list, as in CPython: `range(10)[2:8:2]` is
+`range(2, 8, 2)`, and `range(0, 20, 2)[::-1]` is `range(18, -2, -2)`. A range
+renders as CPython's `range(start, stop[, step])` in `print`, `str`, `repr`,
+f-strings and container displays, with the `stop` as written. A zero step
+raises `ValueError`. A `range` is int64-bounded, so:
+
+- **A result bound or step outside int64 raises `OverflowError`** (`range
+  slice bounds do not fit in int64`). CPython has big-int bounds:
+  `range(-2**63, 2**63 - 1, 2**63 - 1)[::-1]` is `range(9223372036854775806,
+  -18446744073709551615, -9223372036854775807)` there.
+- **Slicing a range longer than int64 raises `OverflowError`**, as `len()` of
+  it does.
 
 ### `bigint` ↔ fixed-width integer conversion (#2283, #552)
 

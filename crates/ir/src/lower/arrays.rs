@@ -514,10 +514,9 @@ impl<'a> FnLower<'a> {
         // Detect by lowering the lone subscript once; a scalar integer index or
         // a view is handled inline here (reusing the already-evaluated value so
         // the index runs exactly once).
-        if !matches!(
-            index,
-            Expr::Tuple(..) | Expr::Slice { .. } | Expr::SliceSpec { .. }
-        ) {
+        // `a[ix[0:1]]`: the index is a slice EXPRESSION, a value like any
+        // other (#2696); a bare slice part is only ever a `SliceSpec`.
+        if !matches!(index, Expr::Tuple(..) | Expr::SliceSpec { .. }) {
             let (iv, it) = self.expr(index)?;
             if let Ty::Array(idt, ind) = it {
                 return self.lower_array_single_advanced(arr, d, ndim, iv, idt, ind);
@@ -579,13 +578,9 @@ impl<'a> FnLower<'a> {
                     has_slice = true;
                     cls.push(IdxPart::Slice { lo, hi, step: st });
                 }
-                Expr::Slice { lo, hi, .. } => {
-                    let lo = self.array_slice_bound(lo.as_deref(), None)?;
-                    let hi = self.array_slice_bound(hi.as_deref(), None)?;
-                    let st = (self.iconst(Ty::I64, 0), self.iconst(Ty::I64, 0));
-                    has_slice = true;
-                    cls.push(IdxPart::Slice { lo, hi, step: st });
-                }
+                // A slice EXPRESSION part (`m[ix[0:1], 0]`) is an ordinary
+                // value, evaluated below: only a `SliceSpec` is a bare axis
+                // slice (the parser never leaves one inside an index, #2696).
                 other => {
                     let (v, t) = self.expr(other)?;
                     if let Ty::Array(idt, ind) = t {
@@ -684,6 +679,32 @@ impl<'a> FnLower<'a> {
         ndim: u8,
         cls: Vec<IdxPart>,
     ) -> Result<(Value, Ty), LowerError> {
+        let sel = self.fancy_select(arr, ndim, cls)?;
+        Ok(self.fancy_read(sel, d))
+    }
+
+    /// Read an advanced selection: a fresh copy (`zap_array_fancy`, which
+    /// raises IndexError / ValueError, so a `throwing_call`).
+    pub(super) fn fancy_read(&mut self, sel: FancySel, d: Dtype) -> (Value, Ty) {
+        let out = Ty::Array(d, sel.rank);
+        let dest = self.new_value(out);
+        self.throwing_call(
+            Some(dest),
+            "zap_array_fancy",
+            vec![sel.arr, sel.spec, sel.ndim, sel.adv],
+        );
+        (dest, out)
+    }
+
+    /// Resolve an advanced subscript `a[p0, p1, ...]` (#510) into a
+    /// [`FancySel`]: the per-axis spec buffer and the index-array list that
+    /// `zap_array_fancy` and the advanced stores (#2686) read.
+    pub(super) fn fancy_select(
+        &mut self,
+        arr: Value,
+        ndim: u8,
+        cls: Vec<IdxPart>,
+    ) -> Result<FancySel, LowerError> {
         let n = ndim as usize;
         let zero = self.iconst(Ty::I64, 0);
         let mut spec: Vec<[Value; 7]> = (0..n).map(|_| [zero; 7]).collect();
@@ -720,6 +741,10 @@ impl<'a> FnLower<'a> {
                         if axis + k > n {
                             return Err(err("boolean index spans more axes than the array has"));
                         }
+                        // The mask's shape must match the axes it consumes
+                        // (NumPy's IndexError), before it is expanded (#2686).
+                        let first = self.iconst(Ty::I64, axis as i64);
+                        self.throwing_call(None, "zap_array_mask_axes_check", vec![arr, v, first]);
                         for t in 0..k {
                             let axc = self.iconst(Ty::I64, t as i64);
                             let nz = self.new_value(Ty::Array(Dtype::I64, 1));
@@ -783,14 +808,59 @@ impl<'a> FnLower<'a> {
             }
         }
         let ndim_v = self.iconst(Ty::I64, ndim as i64);
-        let out = Ty::Array(d, rank);
-        let dest = self.new_value(out);
-        self.throwing_call(
-            Some(dest),
-            "zap_array_fancy",
-            vec![arr, buf, ndim_v, adv_list],
-        );
-        Ok((dest, out))
+        Ok(FancySel {
+            arr,
+            spec: buf,
+            ndim: ndim_v,
+            adv: adv_list,
+            rank,
+        })
+    }
+
+    /// Write the evaluated value `(v, vt)` into an advanced selection (#2686),
+    /// with NumPy semantics: a numeric scalar fills every selected element
+    /// (`zap_array_fancy_assign_scalar`); an array broadcasts to the
+    /// selection's shape (`zap_array_fancy_assign_array`; a shape that does not
+    /// broadcast raises NumPy's ValueError). Both bounds-check every index
+    /// first (IndexError, nothing written), so both are `throwing_call`s. A
+    /// duplicate index is written in order (the last write wins), and the
+    /// value is snapshotted first, so an overlapping value reads the old
+    /// elements.
+    pub(super) fn fancy_assign(
+        &mut self,
+        sel: FancySel,
+        v: Value,
+        vt: Ty,
+    ) -> Result<(), LowerError> {
+        let FancySel {
+            arr,
+            spec,
+            ndim,
+            adv,
+            ..
+        } = sel;
+        match vt {
+            Ty::Array(..) => {
+                self.throwing_call(
+                    None,
+                    "zap_array_fancy_assign_array",
+                    vec![arr, spec, ndim, adv, v],
+                );
+                Ok(())
+            }
+            _ if vt.is_float() || vt.int_width().is_some() => {
+                let (si, sf, isf) = self.array_scalar_words(v, vt);
+                self.throwing_call(
+                    None,
+                    "zap_array_fancy_assign_scalar",
+                    vec![arr, spec, ndim, adv, si, sf, isf],
+                );
+                Ok(())
+            }
+            _ => Err(err(
+                "an advanced-index assignment requires a numeric scalar or an array",
+            )),
+        }
     }
 
     /// Lower a single advanced subscript `a[ix]` where `ix` is an array (#510,
@@ -937,52 +1007,6 @@ impl<'a> FnLower<'a> {
         Ok((dest, out_ty))
     }
 
-    /// Lower an advanced-index assignment `a[ix] = value` (#510, D-0175) where
-    /// `ix` is an array. A boolean mask fills (scalar) or scatters (array of
-    /// values) the selected elements; an integer index array scatters by index.
-    /// The write goes into `a`'s real storage (so the runtime maps each slot
-    /// through `zap_array_phys_nd`), and may raise a catchable IndexError/
-    /// ValueError, so the kernels are `throwing_call`s. `value` is lowered once.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn lower_array_advanced_assign(
-        &mut self,
-        target: Value,
-        _d: Dtype,
-        ndim: u8,
-        ix: Value,
-        ix_dtype: Dtype,
-        ix_ndim: u8,
-        value: &Expr,
-    ) -> Result<(), LowerError> {
-        let (v, vt) = self.expr(value)?;
-        let is_mask = matches!(ix_dtype, Dtype::Bool);
-        if is_mask && ix_ndim > ndim {
-            return Err(err("boolean index has more dimensions than the array"));
-        }
-        let (scalar_fn, array_fn) = if is_mask {
-            (
-                "zap_array_mask_assign_scalar",
-                "zap_array_mask_assign_array",
-            )
-        } else {
-            ("zap_array_scatter_scalar", "zap_array_scatter_array")
-        };
-        match vt {
-            Ty::Array(..) => {
-                self.throwing_call(None, array_fn, vec![target, ix, v]);
-                Ok(())
-            }
-            _ if vt.is_float() || vt.int_width().is_some() => {
-                let (si, sf, isf) = self.array_scalar_words(v, vt);
-                self.throwing_call(None, scalar_fn, vec![target, ix, si, sf, isf]);
-                Ok(())
-            }
-            _ => Err(err(
-                "advanced-index assignment requires a numeric scalar or an array of values",
-            )),
-        }
-    }
-
     /// Resolve the target of an array subscript store `a[index] = v` (or the
     /// write of `a[index] OP= v`), evaluating the index exactly once. A full
     /// integer index names one scalar slot, `(array, flat element index)`, as
@@ -990,8 +1014,9 @@ impl<'a> FnLower<'a> {
     /// both) names a REGION: the same view a read of `a[index]` builds
     /// (`zap_array_row` / `zap_array_slice_axis` / `zap_array_index_axis`,
     /// sharing `a`'s buffer), which the caller writes through (#2682, #2685).
-    /// An index array mixed with other axes is not supported as a store target
-    /// (a lone index array or mask is the scatter path, #510).
+    /// A subscript with an index array or a mask among its parts is an
+    /// advanced SELECTION (#2686), written element by element in the order a
+    /// read of the same subscript returns them.
     pub(super) fn array_store_target(
         &mut self,
         arr: Value,
@@ -1002,6 +1027,7 @@ impl<'a> FnLower<'a> {
         enum Part {
             Slice((Value, Value), (Value, Value), (Value, Value)),
             Int(Value),
+            Adv(Value, Dtype, u8),
         }
         let parts: Vec<&Expr> = match index {
             Expr::Tuple(elems, _) => elems.iter().collect(),
@@ -1019,6 +1045,7 @@ impl<'a> FnLower<'a> {
         }
         let mut cls = Vec::with_capacity(parts.len());
         let mut has_slice = false;
+        let mut has_adv = false;
         for p in parts {
             match p {
                 Expr::SliceSpec { lo, hi, step, .. } => {
@@ -1028,36 +1055,47 @@ impl<'a> FnLower<'a> {
                     has_slice = true;
                     cls.push(Part::Slice(lo, hi, st));
                 }
-                Expr::Slice { lo, hi, .. } => {
-                    let lo = self.array_slice_bound(lo.as_deref(), None)?;
-                    let hi = self.array_slice_bound(hi.as_deref(), None)?;
-                    let st = (self.iconst(Ty::I64, 0), self.iconst(Ty::I64, 0));
-                    has_slice = true;
-                    cls.push(Part::Slice(lo, hi, st));
-                }
+                // A slice expression part is a value, as on the read path (#2696).
                 other => {
                     let (iv, it) = self.expr(other)?;
-                    if matches!(it, Ty::Array(..)) {
-                        return Err(err_at(
-                            "assigning through an index array combined with other axes is \
-                             not supported yet; index with integers and slices, or with a \
-                             single index array or mask",
-                            expr_span(other),
-                        ));
+                    if let Ty::Array(idt, ind) = it {
+                        // An index array or mask (#2686): the whole subscript
+                        // is an advanced selection, resolved below.
+                        has_adv = true;
+                        cls.push(Part::Adv(iv, idt, ind));
+                        continue;
                     }
                     if it.int_width().is_none() {
-                        return Err(err("array indices must be integers"));
+                        return Err(err_at(
+                            "array indices must be integers, slices, or index arrays",
+                            expr_span(other),
+                        ));
                     }
                     cls.push(Part::Int(self.coerce_index(iv, it)));
                 }
             }
+        }
+        if has_adv {
+            // The spec a read of the same subscript builds (#510): the
+            // selected elements are the ones `a[index]` returns, in order.
+            let parts = cls
+                .into_iter()
+                .map(|p| match p {
+                    Part::Slice(lo, hi, step) => IdxPart::Slice { lo, hi, step },
+                    Part::Int(v) => IdxPart::Int(v, Ty::I64),
+                    Part::Adv(v, idt, ind) => IdxPart::Adv(v, idt, ind),
+                })
+                .collect();
+            return Ok(ArrayStoreTarget::Fancy(
+                self.fancy_select(arr, ndim, parts)?,
+            ));
         }
         if !has_slice {
             let idxs: Vec<Value> = cls
                 .iter()
                 .map(|p| match p {
                     Part::Int(v) => *v,
-                    Part::Slice(..) => unreachable!("no slice part here"),
+                    Part::Slice(..) | Part::Adv(..) => unreachable!("no slice part here"),
                 })
                 .collect();
             if idxs.len() == n {
@@ -1098,6 +1136,7 @@ impl<'a> FnLower<'a> {
                     self.throwing_call(Some(nv), "zap_array_index_axis", vec![cur, axis, i]);
                     cur = nv;
                 }
+                Part::Adv(..) => unreachable!("an advanced subscript returned above"),
             }
         }
         Ok(ArrayStoreTarget::Region(cur, rank))
@@ -2494,4 +2533,24 @@ pub(super) enum ArrayStoreTarget {
     Slot(Value, Value),
     /// A basic-index region: a view sharing the array's buffer, and its rank.
     Region(Value, u8),
+    /// An advanced selection (#2686): a subscript with an index array or a
+    /// mask among its parts (`a[ix]`, `m[ix, 0:1]`, `m[0, ix]`). Not a view:
+    /// the selection is the array plus the resolved spec a read of the same
+    /// subscript builds (`zap_array_fancy`), written with
+    /// `zap_array_fancy_assign_{scalar,array}`.
+    Fancy(FancySel),
+}
+
+/// A resolved advanced subscript of an array (#510, #2686): the array, the
+/// per-axis spec buffer, the array's static rank as a value, the list of index
+/// arrays, and the rank of the selection. Built once; a read and a write of
+/// the same subscript (`m[ix, 0:1] += v`) share it, so each index is
+/// evaluated exactly once.
+#[derive(Clone, Copy)]
+pub(super) struct FancySel {
+    pub arr: Value,
+    pub spec: Value,
+    pub ndim: Value,
+    pub adv: Value,
+    pub rank: u8,
 }

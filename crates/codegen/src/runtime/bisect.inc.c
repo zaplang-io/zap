@@ -184,11 +184,15 @@ void zap_bisect_insort_right_fn(void *l, void *x, int64_t lo, int64_t hi, void *
 }
 
 /* First-class ranges store arithmetic metadata only. Unsigned distance and
- * step magnitude cover the full int64 domain without overflow or __int128. */
+ * step magnitude cover the full int64 domain without overflow or __int128.
+ * `stop` is kept as written (or as a slice computed it) only so the value
+ * renders like CPython's `range(start, stop[, step])` (#2662); `len` is what
+ * every other operation reads. */
 typedef struct {
     int64_t start;
     int64_t step;
     uint64_t len;
+    int64_t stop;
 } ZapRange;
 
 void *zap_range_new(int64_t start, int64_t stop, int64_t step) {
@@ -203,7 +207,7 @@ void *zap_range_new(int64_t start, int64_t stop, int64_t step) {
         len = 1 + ((uint64_t)start - (uint64_t)stop - 1) / (0 - (uint64_t)step);
     }
     ZapRange *r = zap_buf(sizeof(*r));
-    *r = (ZapRange){start, step, len};
+    *r = (ZapRange){start, step, len, stop};
     return r;
 }
 
@@ -256,4 +260,101 @@ int64_t zap_range_get(void *range, int64_t index) {
     int64_t result;
     memcpy(&result, &bits, sizeof(result));
     return result;
+}
+
+/* One slice bound resolved against a length `n`, like CPython's
+ * PySlice_AdjustIndices: a negative bound counts from the end, and a bound
+ * past either end clamps to it (to -1 / n - 1 for a negative step). */
+static int64_t zap_range_slice_bound(int64_t v, int64_t n, int64_t step) {
+    if (v < 0) {
+        v += n;
+        if (v < 0) {
+            v = step < 0 ? -1 : 0;
+        }
+    } else if (v >= n) {
+        v = step < 0 ? n - 1 : n;
+    }
+    return v;
+}
+
+/* `r.start + i * r.step` into `*out`; nonzero when the exact value is
+ * outside int64. `i` may be -1 or `len` (a slice's bound just past an end),
+ * where `i * r.step` alone can leave int64 though the sum does not. */
+static int zap_range_at(const ZapRange *r, int64_t i, int64_t *out) {
+#ifdef __SIZEOF_INT128__
+    __int128 v = (__int128)r->start + (__int128)i * (__int128)r->step;
+    if (v < INT64_MIN || v > INT64_MAX) {
+        return 1;
+    }
+    *out = (int64_t)v;
+    return 0;
+#else
+    int64_t off;
+    return __builtin_mul_overflow(i, r->step, &off) || __builtin_add_overflow(r->start, off, out);
+#endif
+}
+
+static _Noreturn void zap_range_slice_overflow(void) {
+    const char msg[] = "range slice bounds do not fit in int64";
+    zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    abort(); /* unreachable: zap_panic_typed unwinds */
+}
+
+/* `r[lo:hi:step]` (#2662): a new range, like CPython's `compute_slice` in
+ * rangeobject.c. The slice is resolved against `len(r)` into index bounds
+ * `i0`, `i1` and step `k`; the result is
+ * `range(r.start + i0 * r.step, r.start + i1 * r.step, r.step * k)`, whose
+ * length is the number of selected indices. A zero step raises ValueError. A
+ * range longer than int64, or a result bound or step outside int64 (CPython has
+ * no such limit), raises OverflowError. */
+void *zap_range_slice(void *range, int64_t lo, int64_t hi, int64_t step, int64_t has_lo,
+                      int64_t has_hi, int64_t has_step) {
+    const ZapRange *r = range;
+    int64_t k = has_step ? step : 1;
+    if (k == 0) {
+        const char msg[] = "slice step cannot be zero";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    }
+    int64_t n = zap_range_len(range);
+    int64_t i0;
+    int64_t i1;
+    if (k > 0) {
+        i0 = has_lo ? zap_range_slice_bound(lo, n, k) : 0;
+        i1 = has_hi ? zap_range_slice_bound(hi, n, k) : n;
+    } else {
+        i0 = has_lo ? zap_range_slice_bound(lo, n, k) : n - 1;
+        i1 = has_hi ? zap_range_slice_bound(hi, n, k) : -1;
+    }
+    uint64_t count = 0;
+    if (k > 0 && i0 < i1) {
+        count = 1 + ((uint64_t)i1 - (uint64_t)i0 - 1) / (uint64_t)k;
+    } else if (k < 0 && i0 > i1) {
+        count = 1 + ((uint64_t)i0 - (uint64_t)i1 - 1) / (0 - (uint64_t)k);
+    }
+    int64_t start;
+    int64_t stop;
+    int64_t nstep;
+    if (zap_range_at(r, i0, &start) || zap_range_at(r, i1, &stop) ||
+        __builtin_mul_overflow(r->step, k, &nstep)) {
+        zap_range_slice_overflow();
+    }
+    ZapRange *out = zap_buf(sizeof(*out));
+    *out = (ZapRange){start, nstep, count, stop};
+    return out;
+}
+
+/* `str(r)` / `repr(r)` / `print(r)` (#2662): CPython's form, `range(0, 5)`
+ * for a unit step and `range(0, 10, 2)` otherwise. */
+void *zap_range_repr(void *range) {
+    const ZapRange *r = range;
+    char buf[96];
+    int len;
+    if (r->step == 1) {
+        len = snprintf(buf, sizeof(buf), "range(%lld, %lld)", (long long)r->start,
+                       (long long)r->stop);
+    } else {
+        len = snprintf(buf, sizeof(buf), "range(%lld, %lld, %lld)", (long long)r->start,
+                       (long long)r->stop, (long long)r->step);
+    }
+    return zap_str_new(buf, (size_t)len);
 }

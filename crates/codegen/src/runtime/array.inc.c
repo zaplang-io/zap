@@ -4421,16 +4421,34 @@ void *zap_array_lognot(void *ap) {
 static void zap_array_index_err(const char *m) {
     zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(m, (int64_t)strlen(m)));
 }
-static void mask_check(const ZapArray *a, const ZapArray *m) {
-    if (m->ndim > a->ndim) {
+/* A mask consumes `m->ndim` axes of `a` from `axis`: each must match, or
+ * IndexError with NumPy's message. */
+static void mask_check_at(const ZapArray *a, const ZapArray *m, int64_t axis) {
+    if (axis + m->ndim > a->ndim) {
         zap_array_index_err("boolean index has more dimensions than the array");
     }
     for (int64_t k = 0; k < m->ndim; k++) {
-        if (m->dims[k] != a->dims[k]) {
-            zap_array_index_err(
-                "boolean index did not match the indexed array: dimension mismatch");
+        if (m->dims[k] != a->dims[axis + k]) {
+            char msg[192];
+            int len = snprintf(msg, sizeof(msg),
+                               "boolean index did not match indexed array along axis %lld; "
+                               "size of axis is %lld but size of corresponding boolean axis "
+                               "is %lld",
+                               (long long)(axis + k), (long long)a->dims[axis + k],
+                               (long long)m->dims[k]);
+            if (len > (int)sizeof(msg) - 1) {
+                len = (int)sizeof(msg) - 1;
+            }
+            zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(msg, len));
         }
     }
+}
+static void mask_check(const ZapArray *a, const ZapArray *m) { mask_check_at(a, m, 0); }
+/* A mask part of a multi-axis subscript (`m[mk, 0]`, `m[0:1, mk]`, #2686)
+ * consumes `mask.ndim` axes of `a` starting at `axis`; its shape must match
+ * them, or NumPy raises IndexError. */
+void zap_array_mask_axes_check(void *ap, void *mp, int64_t axis) {
+    mask_check_at((const ZapArray *)ap, (const ZapArray *)mp, axis);
 }
 static int64_t mask_block(const ZapArray *a, const ZapArray *m) {
     int64_t b = 1;
@@ -4474,84 +4492,31 @@ void *zap_array_mask_select(void *ap, void *mp) {
     return res;
 }
 
-/* `a[mask] = scalar` (weak scalar word si/sf) — fill every selected slot. */
-void zap_array_mask_assign_scalar(void *ap, void *mp, int64_t si, double sf,
-                                  int64_t is_float) {
-    ZapArray *a = (ZapArray *)ap;
-    ZapArray *m = (ZapArray *)zap_array_contig(mp);
-    mask_check(a, m);
-    int64_t block = mask_block(a, m);
-    int64_t mcount = zap_array_count_of(m);
-    int af = zap_dt_is_float(a->dtype);
-    for (int64_t i = 0; i < mcount; i++) {
-        if (!mm_load_i(m, i)) {
-            continue;
-        }
-        for (int64_t j = 0; j < block; j++) {
-            int64_t phys = zap_array_phys_nd(a, i * block + j);
-            if (af) {
-                arr_store_f(a, phys, is_float ? sf : (double)si);
-            } else {
-                arr_store_i(a, phys, is_float ? (int64_t)sf : si);
-            }
-        }
-    }
-}
-
-/* `a[mask] = values` — values must have exactly `#True * block` elements (the
- * selection's element count), or be a single element (broadcast fill). */
-void zap_array_mask_assign_array(void *ap, void *mp, void *vp) {
-    ZapArray *a = (ZapArray *)ap;
-    ZapArray *m = (ZapArray *)zap_array_contig(mp);
-    mask_check(a, m);
-    int64_t block = mask_block(a, m);
-    int64_t mcount = zap_array_count_of(m);
-    int64_t ntrue = mask_ntrue(m);
-    ZapArray *v = (ZapArray *)zap_array_contig(vp);
-    int64_t vcount = zap_array_count_of(v);
-    int64_t need = ntrue * block;
-    int vscalar = (vcount == 1);
-    if (!vscalar && vcount != need) {
-        zap_panic_typed(
-            ZAP_EXC_VALUE_ERROR,
-            zap_str_new("cannot assign the input values to the masked selection: "
-                        "count mismatch",
-                        61));
-    }
-    int af = zap_dt_is_float(a->dtype);
-    int64_t sel = 0;
-    for (int64_t i = 0; i < mcount; i++) {
-        if (!mm_load_i(m, i)) {
-            continue;
-        }
-        for (int64_t j = 0; j < block; j++) {
-            int64_t phys = zap_array_phys_nd(a, i * block + j);
-            int64_t vidx = vscalar ? 0 : (sel * block + j);
-            if (af) {
-                arr_store_f(a, phys, mm_load_f(v, vidx));
-            } else {
-                arr_store_i(a, phys, mm_load_i(v, vidx));
-            }
-        }
-        sel++;
-    }
-}
+/* `a[mask] = v` is an advanced selection (`zap_array_fancy_assign_*`,
+ * #2686): the lowering expands the mask with `zap_array_nonzero_axis`. */
 
 /* --- fancy integer-array indexing (#510, D-0175) -------------------------
  * `a[idx]` gathers along axis 0: the result is `idx.shape + a.shape[1:]`, a
  * fresh COPY. Each index wraps once for negatives (Python/NumPy) and is bounds-
- * checked against axis 0 (a catchable IndexError). Assignment scatters back into
- * `a`'s real storage (mapped through `zap_array_phys_nd`); duplicate indices
- * resolve last-write-wins, matching NumPy (not `add.at` accumulation). */
-static int64_t fancy_axis0(int64_t j, int64_t n0) {
-    if (j < 0) {
-        j += n0;
+ * checked against axis 0 (a catchable IndexError). Assignment through an index
+ * array is an advanced selection (`zap_array_fancy_assign_*`, #2686). */
+/* `j` resolved against axis `ax` of size `n` (a negative index counts from the
+ * end), or IndexError with NumPy's message. */
+static int64_t fancy_axis_index(int64_t j, int64_t ax, int64_t n) {
+    int64_t k = j < 0 ? j + n : j;
+    if (k < 0 || k >= n) {
+        char msg[128];
+        int len = snprintf(msg, sizeof(msg), "index %lld is out of bounds for axis %lld with size %lld",
+                           (long long)j, (long long)ax, (long long)n);
+        if (len > (int)sizeof(msg) - 1) {
+            len = (int)sizeof(msg) - 1;
+        }
+        zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(msg, len));
     }
-    if (j < 0 || j >= n0) {
-        zap_array_index_err("fancy index out of bounds for axis 0");
-    }
-    return j;
+    return k;
 }
+
+static int64_t fancy_axis0(int64_t j, int64_t n0) { return fancy_axis_index(j, 0, n0); }
 
 void *zap_array_take(void *ap, void *ip) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
@@ -4579,68 +4544,6 @@ void *zap_array_take(void *ap, void *ip) {
                (size_t)block * esz);
     }
     return res;
-}
-
-/* `a[idx] = scalar` — set the gathered block of every indexed row. */
-void zap_array_scatter_scalar(void *ap, void *ip, int64_t si, double sf,
-                              int64_t is_float) {
-    ZapArray *a = (ZapArray *)ap;
-    ZapArray *idx = (ZapArray *)zap_array_contig(ip);
-    int64_t n0 = a->dims[0];
-    int64_t block = 1;
-    for (int64_t k = 1; k < a->ndim; k++) {
-        block *= a->dims[k];
-    }
-    int64_t icount = zap_array_count_of(idx);
-    int af = zap_dt_is_float(a->dtype);
-    for (int64_t ii = 0; ii < icount; ii++) {
-        int64_t j = fancy_axis0(mm_load_i(idx, ii), n0);
-        for (int64_t t = 0; t < block; t++) {
-            int64_t phys = zap_array_phys_nd(a, j * block + t);
-            if (af) {
-                arr_store_f(a, phys, is_float ? sf : (double)si);
-            } else {
-                arr_store_i(a, phys, is_float ? (int64_t)sf : si);
-            }
-        }
-    }
-}
-
-/* `a[idx] = values` — values has `idx.count * block` elements (the gather's
- * element count), or a single element (broadcast fill). */
-void zap_array_scatter_array(void *ap, void *ip, void *vp) {
-    ZapArray *a = (ZapArray *)ap;
-    ZapArray *idx = (ZapArray *)zap_array_contig(ip);
-    int64_t n0 = a->dims[0];
-    int64_t block = 1;
-    for (int64_t k = 1; k < a->ndim; k++) {
-        block *= a->dims[k];
-    }
-    int64_t icount = zap_array_count_of(idx);
-    ZapArray *v = (ZapArray *)zap_array_contig(vp);
-    int64_t vcount = zap_array_count_of(v);
-    int64_t need = icount * block;
-    int vscalar = (vcount == 1);
-    if (!vscalar && vcount != need) {
-        zap_panic_typed(
-            ZAP_EXC_VALUE_ERROR,
-            zap_str_new("cannot assign the input values to the fancy selection: "
-                        "count mismatch",
-                        60));
-    }
-    int af = zap_dt_is_float(a->dtype);
-    for (int64_t ii = 0; ii < icount; ii++) {
-        int64_t j = fancy_axis0(mm_load_i(idx, ii), n0);
-        for (int64_t t = 0; t < block; t++) {
-            int64_t phys = zap_array_phys_nd(a, j * block + t);
-            int64_t vidx = vscalar ? 0 : (ii * block + t);
-            if (af) {
-                arr_store_f(a, phys, mm_load_f(v, vidx));
-            } else {
-                arr_store_i(a, phys, mm_load_i(v, vidx));
-            }
-        }
-    }
 }
 
 /* --- region stores through a basic-index view (#2671, #2682, #2685) -------
@@ -4803,37 +4706,52 @@ static void fancy_slice_norm(int64_t n, int64_t lo, int64_t hi, int64_t step,
     *o_len = len;
 }
 
-void *zap_array_fancy(void *ap, void *specp, int64_t ndim, void *advp) {
-    ZapArray *a = (ZapArray *)ap; /* read-only; mapped via phys_nd (handles views) */
-    int64_t *spec = (int64_t *)specp;
-    ZapList *adv = (ZapList *)advp;
-    int64_t *kstart = (int64_t *)zap_buf(ndim * 8);
-    int64_t *kstep = (int64_t *)zap_buf(ndim * 8);
-    int64_t *klen = (int64_t *)zap_buf(ndim * 8);
-    int64_t *fixed = (int64_t *)zap_buf(ndim * 8);
-    int64_t *tag = (int64_t *)zap_buf(ndim * 8);
-    int64_t *advg = (int64_t *)zap_buf(ndim * 8);
+/* The resolved selection of `a[p0, p1, ...]`: every axis's kind and bounds,
+ * the broadcast shape of the index arrays, and the result's axes. A read
+ * (`zap_array_fancy`) and a store (`zap_array_fancy_assign_*`, #2686) walk the
+ * same plan, so a store writes exactly the elements a read of the same
+ * subscript returns. */
+typedef struct {
+    ZapArray *a;
+    ZapList *adv;
+    int64_t ndim;
+    int64_t *kstart, *kstep, *klen, *fixed, *tag, *advg;
+    int64_t b;        /* rank of the broadcast index shape */
+    int64_t rndim;    /* rank of the result */
+    int64_t *rk_kind; /* per result axis: 0 = kept axis, 1 = index axis */
+    int64_t *rk_val;  /* the source axis, or the index-shape axis */
+    int64_t *rdims;
+    int64_t total;    /* element count of the result */
+    int64_t *srcco, *bco;
+} ZapFancyPlan;
+
+static void fancy_plan_build(ZapFancyPlan *p, ZapArray *a, int64_t *spec, int64_t ndim,
+                             ZapList *adv) {
+    p->a = a;
+    p->adv = adv;
+    p->ndim = ndim;
+    p->kstart = (int64_t *)zap_buf(ndim * 8);
+    p->kstep = (int64_t *)zap_buf(ndim * 8);
+    p->klen = (int64_t *)zap_buf(ndim * 8);
+    p->fixed = (int64_t *)zap_buf(ndim * 8);
+    p->tag = (int64_t *)zap_buf(ndim * 8);
+    p->advg = (int64_t *)zap_buf(ndim * 8);
+    int64_t *kstart = p->kstart, *kstep = p->kstep, *klen = p->klen;
+    int64_t *tag = p->tag;
     int64_t G = 0, adv_first = -1, adv_last = -1;
     for (int64_t ax = 0; ax < ndim; ax++) {
         int64_t *r = spec + ax * 7;
         int64_t n = a->dims[ax];
         tag[ax] = r[0];
         if (r[0] == 3) {
-            advg[ax] = r[1];
+            p->advg[ax] = r[1];
             if (adv_first < 0) {
                 adv_first = ax;
             }
             adv_last = ax;
             G++;
         } else if (r[0] == 2) {
-            int64_t j = r[1];
-            if (j < 0) {
-                j += n;
-            }
-            if (j < 0 || j >= n) {
-                zap_array_index_err("index out of bounds for the indexed axis");
-            }
-            fixed[ax] = j;
+            p->fixed[ax] = fancy_axis_index(r[1], ax, n);
         } else if (r[0] == 1) {
             fancy_slice_norm(n, r[1], r[2], r[3], r[4], r[5], r[6], &kstart[ax],
                              &kstep[ax], &klen[ax]);
@@ -4842,6 +4760,14 @@ void *zap_array_fancy(void *ap, void *specp, int64_t ndim, void *advp) {
             kstep[ax] = 1;
             klen[ax] = n;
         }
+    }
+    /* An index array may be a strided view (`a[ix[::-1]]`, `m[jx[1:], 1]`); the
+     * walk below reads it with canonical row-major strides, so a strided one is
+     * compacted to a contiguous copy first. The list is the lowering's own
+     * temporary (rooted, and reused by the read and the write of an `OP=`), and
+     * the copy holds the same indices, so it replaces its entry in place. */
+    for (int64_t g = 0; g < G; g++) {
+        adv->data[g] = (int64_t)(intptr_t)zap_array_contig((void *)(uintptr_t)adv->data[g]);
     }
     /* broadcast the advanced index arrays to shape B */
     int64_t b = 0;
@@ -4882,7 +4808,7 @@ void *zap_array_fancy(void *ap, void *specp, int64_t ndim, void *advp) {
     if (rndim < 1) {
         rndim = 1;
     }
-    int64_t *rk_kind = (int64_t *)zap_buf(rndim * 8); /* 0 = kept axis, 1 = B axis */
+    int64_t *rk_kind = (int64_t *)zap_buf(rndim * 8);
     int64_t *rk_val = (int64_t *)zap_buf(rndim * 8);
     int64_t *rdims = (int64_t *)zap_buf(rndim * 8);
     int64_t ri = 0;
@@ -4931,65 +4857,181 @@ void *zap_array_fancy(void *ap, void *specp, int64_t ndim, void *advp) {
     for (int64_t k = 0; k < rndim; k++) {
         total *= rdims[k];
     }
-    ZapArray *res = (ZapArray *)zap_array_new_nd(a->dtype, rndim, total);
-    for (int64_t k = 0; k < rndim; k++) {
-        res->dims[k] = rdims[k];
+    p->b = b;
+    p->rndim = rndim;
+    p->rk_kind = rk_kind;
+    p->rk_val = rk_val;
+    p->rdims = rdims;
+    p->total = total;
+    p->srcco = (int64_t *)zap_buf(ndim * 8);
+    p->bco = (int64_t *)zap_buf(bb * 8);
+}
+
+/* The physical slot of `a` that result element `f` (row-major over the
+ * result's dims) selects. An index outside its axis raises IndexError. */
+static int64_t fancy_plan_phys(ZapFancyPlan *p, int64_t f) {
+    ZapArray *a = p->a;
+    int64_t ndim = p->ndim, b = p->b;
+    int64_t *srcco = p->srcco, *bco = p->bco;
+    int64_t rem = f;
+    for (int64_t k = 0; k < b; k++) {
+        bco[k] = 0;
+    }
+    for (int64_t ax = 0; ax < ndim; ax++) {
+        if (p->tag[ax] == 2) {
+            srcco[ax] = p->fixed[ax];
+        }
+    }
+    for (int64_t rax = p->rndim - 1; rax >= 0; rax--) {
+        int64_t c = rem % p->rdims[rax];
+        rem /= p->rdims[rax];
+        if (p->rk_kind[rax] == 0) {
+            int64_t ax = p->rk_val[rax];
+            srcco[ax] = p->kstart[ax] + c * p->kstep[ax];
+        } else {
+            bco[p->rk_val[rax]] = c;
+        }
+    }
+    for (int64_t ax = 0; ax < ndim; ax++) {
+        if (p->tag[ax] != 3) {
+            continue;
+        }
+        ZapArray *ia = (ZapArray *)(uintptr_t)p->adv->data[p->advg[ax]];
+        int64_t off = 0;
+        for (int64_t k = 0; k < b; k++) {
+            int64_t iax = k - (b - ia->ndim);
+            if (iax >= 0 && ia->dims[iax] != 1) {
+                off += bco[k] * zap_array_axis_stride(ia, iax);
+            }
+        }
+        srcco[ax] = fancy_axis_index(mm_load_i(ia, off), ax, a->dims[ax]);
+    }
+    int64_t lf = 0;
+    for (int64_t ax = 0; ax < ndim; ax++) {
+        lf = lf * a->dims[ax] + srcco[ax];
+    }
+    return zap_array_phys_nd(a, lf);
+}
+
+void *zap_array_fancy(void *ap, void *specp, int64_t ndim, void *advp) {
+    ZapArray *a = (ZapArray *)ap; /* read-only; mapped via phys_nd (handles views) */
+    ZapFancyPlan p;
+    fancy_plan_build(&p, a, (int64_t *)specp, ndim, (ZapList *)advp);
+    ZapArray *res = (ZapArray *)zap_array_new_nd(a->dtype, p.rndim, p.total);
+    for (int64_t k = 0; k < p.rndim; k++) {
+        res->dims[k] = p.rdims[k];
     }
     size_t esz = zap_array_elem_size(a->dtype);
     char *rd = (char *)res->data;
     char *ad = (char *)a->data;
-    int64_t *srcco = (int64_t *)zap_buf(ndim * 8);
-    int64_t *bco = (int64_t *)zap_buf(bb * 8);
-    for (int64_t f = 0; f < total; f++) {
-        int64_t rem = f;
-        for (int64_t k = 0; k < b; k++) {
-            bco[k] = 0;
-        }
-        for (int64_t ax = 0; ax < ndim; ax++) {
-            if (tag[ax] == 2) {
-                srcco[ax] = fixed[ax];
-            }
-        }
-        for (int64_t rax = rndim - 1; rax >= 0; rax--) {
-            int64_t c = rem % rdims[rax];
-            rem /= rdims[rax];
-            if (rk_kind[rax] == 0) {
-                int64_t ax = rk_val[rax];
-                srcco[ax] = kstart[ax] + c * kstep[ax];
-            } else {
-                bco[rk_val[rax]] = c;
-            }
-        }
-        for (int64_t ax = 0; ax < ndim; ax++) {
-            if (tag[ax] != 3) {
-                continue;
-            }
-            ZapArray *ia = (ZapArray *)(uintptr_t)adv->data[advg[ax]];
-            int64_t off = 0;
-            for (int64_t k = 0; k < b; k++) {
-                int64_t iax = k - (b - ia->ndim);
-                if (iax >= 0 && ia->dims[iax] != 1) {
-                    off += bco[k] * zap_array_axis_stride(ia, iax);
-                }
-            }
-            int64_t j = mm_load_i(ia, off);
-            int64_t n = a->dims[ax];
-            if (j < 0) {
-                j += n;
-            }
-            if (j < 0 || j >= n) {
-                zap_array_index_err("fancy index out of bounds");
-            }
-            srcco[ax] = j;
-        }
-        int64_t lf = 0;
-        for (int64_t ax = 0; ax < ndim; ax++) {
-            lf = lf * a->dims[ax] + srcco[ax];
-        }
-        int64_t phys = zap_array_phys_nd(a, lf);
+    for (int64_t f = 0; f < p.total; f++) {
+        int64_t phys = fancy_plan_phys(&p, f);
         memcpy(rd + (size_t)f * esz, ad + (size_t)phys * esz, esz);
     }
     return res;
+}
+
+/* --- stores through an advanced subscript (#2686) -------------------------
+ * `a[ix] = v`, `m[ix, 0:1] = v`, `m[0, ix] = v`, `m[ix, jx] = v` and (through a
+ * read, a combine and this store) their `OP=` forms, with NumPy semantics: the
+ * selected elements are the ones a read of the same subscript returns, in the
+ * same order. Every index is bounds-checked before anything is written (an
+ * out-of-range index raises IndexError and leaves `a` unchanged). A duplicate
+ * index is written once per occurrence, in order, so the last write wins. The
+ * values cast to `a`'s dtype as a region store casts them. */
+
+/* Every selected physical slot, in result order, after the bounds checks. */
+static int64_t *fancy_plan_slots(ZapFancyPlan *p) {
+    int64_t *slots = (int64_t *)zap_buf((p->total > 0 ? p->total : 1) * 8);
+    for (int64_t f = 0; f < p->total; f++) {
+        slots[f] = fancy_plan_phys(p, f);
+    }
+    return slots;
+}
+
+void zap_array_fancy_assign_scalar(void *ap, void *specp, int64_t ndim, void *advp,
+                                   int64_t si, double sf, int64_t is_float) {
+    ZapArray *a = (ZapArray *)ap;
+    ZapFancyPlan p;
+    fancy_plan_build(&p, a, (int64_t *)specp, ndim, (ZapList *)advp);
+    int64_t *slots = fancy_plan_slots(&p);
+    for (int64_t f = 0; f < p.total; f++) {
+        zap_region_put(a, slots[f], si, sf, is_float);
+    }
+}
+
+/* `a[sel] = src`: `src` broadcasts to the selection's shape like NumPy (its
+ * leading size-1 axes beyond the selection's rank are dropped, a size-1 axis
+ * stretches, any other mismatch raises NumPy's ValueError). `src` is
+ * snapshotted first, so a value that overlaps `a` (`a[ix] = a`, `a[ix] =
+ * a[::-1]`) reads the values from before the store. */
+void zap_array_fancy_assign_array(void *ap, void *specp, int64_t ndim, void *advp,
+                                  void *sp) {
+    ZapArray *a = (ZapArray *)ap;
+    ZapArray *src = (ZapArray *)sp;
+    ZapFancyPlan p;
+    fancy_plan_build(&p, a, (int64_t *)specp, ndim, (ZapList *)advp);
+    int64_t nd = p.rndim;
+    int64_t lead = 0;
+    while (src->ndim - lead > nd && src->dims[lead] == 1) {
+        lead++;
+    }
+    int64_t ns = src->ndim - lead;
+    int ok = ns <= nd;
+    for (int64_t k = 0; ok && k < ns; k++) {
+        int64_t sd = src->dims[lead + k];
+        ok = sd == 1 || sd == p.rdims[nd - ns + k];
+    }
+    if (!ok) {
+        char msg[256];
+        int len = snprintf(msg, sizeof(msg), "shape mismatch: value array of shape ");
+        zap_region_shape_str(msg, &len, (int)sizeof(msg), src->dims, src->ndim);
+        if (len < (int)sizeof(msg)) {
+            len += snprintf(msg + len, sizeof(msg) - (size_t)len,
+                            " could not be broadcast to indexing result of shape ");
+        }
+        zap_region_shape_str(msg, &len, (int)sizeof(msg), p.rdims, nd);
+        if (len > (int)sizeof(msg) - 1) {
+            len = (int)sizeof(msg) - 1;
+        }
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, len));
+    }
+    int64_t *slots = fancy_plan_slots(&p);
+    int64_t scount = zap_array_count_of(src);
+    size_t esz = zap_array_elem_size(src->dtype);
+    ZapArray *snap = (ZapArray *)zap_array_new_nd(src->dtype, 1, scount);
+    const char *sd = (const char *)src->data;
+    char *cd = (char *)snap->data;
+    for (int64_t i = 0; i < scount; i++) {
+        memcpy(cd + (size_t)i * esz, sd + (size_t)zap_array_phys_nd(src, i) * esz, esz);
+    }
+    int same = a->dtype == src->dtype;
+    int sf = zap_dt_is_float(src->dtype);
+    int scx = src->dtype == DTYPE_COMPLEX;
+    char *dd = (char *)a->data;
+    for (int64_t i = 0; i < p.total; i++) {
+        int64_t rem = i, sidx = 0, smul = 1;
+        for (int64_t k = nd - 1; k >= 0; k--) {
+            int64_t c = rem % p.rdims[k];
+            rem /= p.rdims[k];
+            int64_t sk = k - (nd - ns);
+            if (sk >= 0) {
+                int64_t sdim = src->dims[lead + sk];
+                sidx += (sdim == 1 ? 0 : c) * smul;
+                smul *= sdim;
+            }
+        }
+        int64_t phys = slots[i];
+        if (same) {
+            memcpy(dd + (size_t)phys * esz, cd + (size_t)sidx * esz, esz);
+        } else if (scx) {
+            zap_region_put(a, phys, 0, ((const double *)snap->data)[2 * sidx], 1);
+        } else if (sf) {
+            zap_region_put(a, phys, 0, mm_load_f(snap, sidx), 1);
+        } else {
+            zap_region_put(a, phys, mm_load_i(snap, sidx), 0.0, 0);
+        }
+    }
 }
 
 /* --- where(cond, x, y) + nonzero (#510, D-0175) --------------------------

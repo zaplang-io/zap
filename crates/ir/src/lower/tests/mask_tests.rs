@@ -173,25 +173,29 @@ fn full_shape_2d_mask_selects() {
 
 #[test]
 fn masked_scalar_assignment_clips() {
-    // `a[a < 0] = 0` -> mask-assign-scalar (raising on shape mismatch).
+    // `a[a < 0] = 0` -> an advanced selection (#2686): the mask's shape is
+    // checked, expanded with nonzero, and the selection filled (raising).
     let s = "def main():\n    auto a = array[i64]([-1, 2, -3, 4])\n    \
                  a[a < 0] = 0\n    print(a[0])\n";
-    assert!(is_invoked(s, "zap_array_mask_assign_scalar"));
-    assert!(!has(s, "zap_array_mask_assign_array"));
+    assert!(is_invoked(s, "zap_array_mask_axes_check"));
+    assert!(has(s, "zap_array_nonzero_axis"));
+    assert!(is_invoked(s, "zap_array_fancy_assign_scalar"));
+    assert!(!has(s, "zap_array_fancy_assign_array"));
 }
 
 #[test]
 fn masked_array_assignment_scatters() {
     let s = "def main():\n    auto a = array[i64]([1, 2, 3, 4])\n    \
                  auto vals = array[i64]([7, 8])\n    a[a > 2] = vals\n    print(a[0])\n";
-    assert!(is_invoked(s, "zap_array_mask_assign_array"));
+    // NumPy-broadcast into the selection (#2686).
+    assert!(is_invoked(s, "zap_array_fancy_assign_array"));
 }
 
 #[test]
 fn masked_float_assignment_lowers() {
     let s = "def main():\n    auto a = array[f64]([1.0, -2.0, 3.0])\n    \
                  a[a < 0.0] = 9.0\n    print(a[1])\n";
-    assert!(is_invoked(s, "zap_array_mask_assign_scalar"));
+    assert!(is_invoked(s, "zap_array_fancy_assign_scalar"));
 }
 
 // --- Fork 4a: fancy integer-array gather / scatter (#510) ---
@@ -215,7 +219,9 @@ fn nd_array_gather_on_axis0() {
 #[test]
 fn fancy_scalar_scatter_assignment() {
     let s = format!("{A1}auto idx = array[i64]([0, 2])\n    a[idx] = 9\n    print(a[0])\n");
-    assert!(is_invoked(&s, "zap_array_scatter_scalar"));
+    // An advanced selection store (#2686), bounds-checked (IndexError).
+    assert!(is_invoked(&s, "zap_array_fancy_assign_scalar"));
+    assert!(!has(&s, "zap_array_scatter_scalar"));
 }
 
 #[test]
@@ -224,7 +230,9 @@ fn fancy_array_scatter_assignment() {
         "{A1}auto idx = array[i64]([0, 2])\n    auto v = array[i64]([7, 8])\n    \
              a[idx] = v\n    print(a[0])\n"
     );
-    assert!(is_invoked(&s, "zap_array_scatter_array"));
+    // NumPy-broadcast into the selection (#2686): ValueError / IndexError.
+    assert!(is_invoked(&s, "zap_array_fancy_assign_array"));
+    assert!(!has(&s, "zap_array_scatter_array"));
 }
 
 // --- Fork 5: where(cond, x, y) + nonzero (#510) ---

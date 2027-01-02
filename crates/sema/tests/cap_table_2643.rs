@@ -433,14 +433,14 @@ fn load_exception_is_zap4071() {
 }
 
 #[test]
-fn load_range_is_not_supported_yet() {
-    let src = prog("auto rg = range(10)", "print(rg[1:3])");
-    assert_one(
-        &src,
-        "ZAP4024",
-        "rg",
-        &["range", "not supported yet", "#2662"],
-    );
+fn load_range_is_a_range() {
+    // A located rejection until #2662; a range slice is now a `range`, typed
+    // as one (`crates/sema/tests/cap_table_2662.rs` pins the rest).
+    assert_ok(&prog(
+        "auto rg = range(10)",
+        "range r2 = rg[1:3]
+print(len(r2))",
+    ));
 }
 
 #[test]

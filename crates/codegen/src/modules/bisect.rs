@@ -29,6 +29,22 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into(), i.into()],
         Some(i.into()),
     );
+    // `r[lo:hi:step]` (#2662): (range, lo, hi, step, has_lo, has_hi, has_step).
+    cg.declare_rt(
+        "zap_range_slice",
+        &[
+            p.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+        ],
+        Some(p.into()),
+    );
+    // `str(r)` / `repr(r)` / `print(r)` (#2662): `range(0, 10, 2)`.
+    cg.declare_rt("zap_range_repr", &[p.into()], Some(p.into()));
     for (suffix, value) in [
         ("i64", i.into()),
         ("ptr", p.into()),

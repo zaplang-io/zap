@@ -130,7 +130,16 @@ limits bound type growth in the worklists and the number of lowering rounds.
   sema's cell was decided (through `backstop()`), skipping operands the
   compiler synthesized (rooted at a `$` name). The generated grid in
   `crates/sema_types/src/cap/tests.rs` pins every `(row, Shape)` cell;
-  `cap/tests_iter_elem.rs` the iteration and element cells.
+  `cap/tests_iter_elem.rs` the iteration and element cells. An array store
+  whose subscript has an index array or a mask among its parts (#2686) is one
+  advanced selection in `src/lower/arrays.rs`: `fancy_select` builds the spec
+  that the `zap_array_fancy` read of the same subscript uses, and
+  `fancy_assign` / `fancy_read` write and read it
+  (`zap_array_fancy_assign_{scalar,array}` in `runtime/array.inc.c`, sharing the
+  read's `ZapFancyPlan`), which `array_store_target`'s `ArrayStoreTarget::Fancy`
+  hands the plain, `OP=` and chained store paths. The range slice runtime
+  (`zap_range_slice`, `zap_range_repr`) lives with `ZapRange` in
+  `runtime/bisect.inc.c`, tested against CPython by `tests/zapbisect_test.c`.
 - The module linker retains stdlib imports for alias resolution and prelude
   discovery. This also covers a module used only in an f-string replacement
   field, which sema and lowering parse from the literal's contents (#2445).

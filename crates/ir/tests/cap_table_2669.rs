@@ -491,15 +491,17 @@ fn array_region_chained_store() {
 }
 
 #[test]
-fn array_region_mixed_index_array_is_an_error() {
-    let e = assert_err(
+fn array_region_mixed_index_array_is_an_advanced_store() {
+    // A located error until #2686; an advanced-selection store now
+    // (`crates/ir/tests/cap_table_2686.rs` pins the rest).
+    assert_call(
         &main_of(
             "auto m = array[i64]([[1, 2], [3, 4]])\nauto ix = array[i64]([0])",
             "m[ix, 0:1] = 5",
         ),
-        &["index array combined with other axes"],
+        "zap_array_fancy_assign_scalar",
+        true,
     );
-    assert!(e.span.is_some(), "{e:?}");
 }
 
 #[test]
