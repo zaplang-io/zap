@@ -459,12 +459,11 @@ fn int_in_a_bytesview_is_a_byte_value_probe() {
 }
 
 #[test]
-fn a_bool_probe_into_a_bytesview_is_rejected_like_bytes() {
-    // `True in b` is not a byte probe for `bytes` either.
+fn a_bool_probe_into_a_bytesview_is_a_byte_value_like_bytes() {
+    // `True in b` is the byte value 1 for `bytes` and a bytesview alike
+    // (#2700, see cap_table_2667).
     for decl in [BV, "bytes v = b\"hello\""] {
-        let errs = sema_errors(&prog(decl, "print(True in v)"));
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert_eq!(errs[0].0, "ZAP4021", "{errs:?}");
+        assert_ok(&prog(decl, "print(True in v, False not in v)"));
     }
 }
 

@@ -13917,6 +13917,28 @@ impl Checker {
             Cap::Defer => return Ty::Bool,
             Cap::Lower(s) => s,
         };
+        // The byte-like and array containers' probe rule is part of the table
+        // (#2667, #2679, #2700): an integer / bool byte value or a bytes-like
+        // subsequence for `bytes` / `bytearray` / `bytesview`, a real scalar
+        // for `array`. An out-of-range byte value is a runtime ValueError.
+        let probe = zapc_sema_types::cap::sema_probe_shape(l, |n| {
+            !(self.enums.contains_key(n)
+                || self.structs.contains_key(n)
+                || self.interfaces.contains_key(n)
+                || self.is_exception_name(n))
+        });
+        if let Some(cell) = zapc_sema_types::cap::contains_probe_cap(strategy, probe) {
+            if let Err(rej) = cell {
+                let kind = match strategy {
+                    C::BytesProbe => "bytes",
+                    C::ByteArrayScan => "bytearray",
+                    C::BytesViewProbe => "bytesview",
+                    _ => "array",
+                };
+                self.error(ErrorCode::ZAP4021, rej.render(kind, &l.display()), span);
+            }
+            return Ty::Bool;
+        }
         // An array probe into a container is element-wise array arithmetic
         // territory (#2627), typed as before.
         if matches!(l, Ty::Array(..)) {
@@ -13928,7 +13950,6 @@ impl Checker {
         // An exception value stands for its message in a text probe (#2070).
         let l_exc = matches!(self.cap_shape(l), zapc_sema_types::cap::Shape::Exception);
         let text = |t: &Ty| matches!(t, Ty::Str | Ty::Char | Ty::StrView) || l_exc;
-        let byte_int = |t: &Ty| t.is_int() && !matches!(t, Ty::Bigint);
         let probe_err = |what: &str| (ErrorCode::ZAP4021, what.to_string());
         let bad = match strategy {
             C::SetMember | C::OSetMember => {
@@ -13987,24 +14008,6 @@ impl Checker {
             ))),
             C::ViewSubstring if !text(l) => Some(probe_err(&format!(
                 "'in <strview>' requires a str, char or strview on the left, found {}",
-                l.display()
-            ))),
-            // `bytesview`: the `bytes` rule over the window (#2677).
-            C::BytesViewProbe if !byte_int(l) && !matches!(l, Ty::Bytes | Ty::BytesView) => {
-                Some(probe_err(&format!(
-                    "'in <bytesview>' requires an int (a byte value) or bytes / a bytesview \
-                     (a subsequence) on the left, found {}",
-                    l.display()
-                )))
-            }
-            // `bytes`: an integer byte value or a `bytes` subsequence (#1355).
-            C::BytesProbe if !byte_int(l) && !matches!(l, Ty::Bytes) => Some(probe_err(&format!(
-                "'in <bytes>' requires an int (a byte value) or bytes (a subsequence) on \
-                 the left, found {}",
-                l.display()
-            ))),
-            C::ByteArrayScan if !byte_int(l) => Some(probe_err(&format!(
-                "'in <bytearray>' requires an int (a byte value) on the left, found {}",
                 l.display()
             ))),
             C::RangeProbe if !(l.is_numeric() && !matches!(l, Ty::Complex)) => {
@@ -14090,6 +14093,17 @@ impl Checker {
             } else {
                 None
             }
+        })
+    }
+
+    /// The compile-time value of a fixed tuple's index or slice bound
+    /// (#2672, #2699): the shared folder `cap::const_tuple_int`, with
+    /// `len(name)` answered by a fixed-tuple binding's arity. Lowering calls
+    /// the same folder, so the stages pick the same fields.
+    fn tuple_const(&self, e: &Expr) -> Option<i64> {
+        zapc_sema_types::cap::const_tuple_int(e, &|n| match self.lookup(n) {
+            Some(Ty::Tuple(fields)) => Some(fields.len()),
+            _ => None,
         })
     }
 
@@ -14213,7 +14227,7 @@ impl Checker {
                     let Some(e) = e.filter(|e| !is_none_bound(e)) else {
                         continue;
                     };
-                    match const_slice_int(e) {
+                    match self.tuple_const(e) {
                         Some(v) => vals[k] = Some(v),
                         None => {
                             self.error(
@@ -14331,8 +14345,15 @@ impl Checker {
             let Ty::Tuple(elems) = &b else {
                 unreachable!("a TupleField cell is a fixed tuple")
             };
-            return match const_index(index) {
-                Some(k) if (k as usize) < elems.len() => elems[k as usize].clone(),
+            // The index is any constant the shared folder folds (#2699): a
+            // negative index counts from the end, as in Python.
+            return match self.tuple_const(index) {
+                Some(k) if zapc_sema_types::cap::static_tuple_index(elems.len(), k).is_some() => {
+                    self.infer(index);
+                    let i = zapc_sema_types::cap::static_tuple_index(elems.len(), k)
+                        .expect("checked in range");
+                    elems[i].clone()
+                }
                 Some(k) => {
                     self.error(
                         ErrorCode::ZAP4050,

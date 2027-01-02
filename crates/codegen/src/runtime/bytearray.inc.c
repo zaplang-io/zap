@@ -334,6 +334,18 @@ static void zap_bytearray_byte_range_err(void) {
     zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
 }
 
+/* The range check of an integer byte probe `x in <bytes-like>` (#2679): CPython
+ * raises `ValueError: byte must be in range(0, 256)` for a probe outside
+ * 0..=255, before it scans (so also on an empty container). Returns `v`, the
+ * checked probe, so the scan depends on it. Shared by bytes, bytearray and
+ * bytesview. */
+int64_t zap_byte_probe_check(int64_t v) {
+    if (v < 0 || v > 255) {
+        zap_bytearray_byte_range_err();
+    }
+    return v;
+}
+
 /* Resolve `[lo:hi:step]` against a length `n`, Python-style (PySlice_AdjustIndices):
  * writes the first selected index, the step, and the number of selected indices. A
  * zero step raises a catchable ValueError. Shared by the bytearray slice store and

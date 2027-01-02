@@ -337,15 +337,16 @@ fn tuple_slice_bounds_must_be_constants() {
         ("[k:]", "k"),
         ("[:k]", "k"),
         ("[::k]", "k"),
-        ("[0:len(t)]", "len(t)"),
+        ("[0:len(xs)]", "len(xs)"),
     ] {
-        let src = prog(decl, &format!("print(t{form})"));
+        let src = prog(
+            &format!("{decl}\nlist[int64] xs = [1]"),
+            &format!("print(t{form})"),
+        );
         assert_one(&src, "ZAP4051", at, &["compile-time-constant"]);
     }
-    // `True` is an integer bound elsewhere, but not a constant integer
-    // literal: a tuple slice needs a literal.
-    let src = prog(decl, "print(t[True:])");
-    assert_one(&src, "ZAP4051", "True", &["compile-time-constant"]);
+    // `True` and `len(t)` fold to constants since #2672 (cap_table_2667).
+    assert_ok(&prog(decl, "print(t[True:], t[0:len(t)])"));
 }
 
 #[test]

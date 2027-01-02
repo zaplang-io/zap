@@ -2370,9 +2370,15 @@ impl<'a> FnLower<'a> {
         r: Value,
         rt: Ty,
     ) -> Result<(Value, Ty), LowerError> {
-        use zapc_sema_types::cap::{Cap, ContainsStrategy as C};
-        // An array probe is element-wise array territory (#2627): unchanged.
-        if matches!(lt, Ty::Array(..)) {
+        use zapc_sema_types::cap::{Cap, ContainsStrategy as C, ProbeUse};
+        // An array probe into a container other than a byte-like one or an
+        // array is element-wise array territory (#2627): unchanged.
+        if matches!(lt, Ty::Array(..))
+            && !matches!(
+                self.contains_cell(lt, rt),
+                Cap::Lower(C::ArrayScan | C::BytesProbe | C::ByteArrayScan | C::BytesViewProbe)
+            )
+        {
             return self.array_binop(AstBin::In, l, lt, r, rt);
         }
         let strategy = match self.contains_cell(lt, rt) {
@@ -2388,6 +2394,71 @@ impl<'a> FnLower<'a> {
                 )))
             }
         };
+        // The byte-like and array probe rule is part of the table (#2667,
+        // #2679, #2700), read on lowering's own probe type.
+        if let Some(cell) = zapc_sema_types::cap::contains_probe_cap(strategy, self.probe_shape(lt))
+        {
+            let kind = match strategy {
+                C::BytesProbe => "bytes",
+                C::ByteArrayScan => "bytearray",
+                C::BytesViewProbe => "bytesview",
+                _ => "array",
+            };
+            let used = match cell {
+                Ok(u) => u,
+                Err(rej) => return Err(err(rej.render(kind, &self.cap_display(lt, None)))),
+            };
+            return match (strategy, used) {
+                (_, ProbeUse::Dynamic) => Err(err(format!(
+                    "'in' on {kind} needs a probe whose type is known"
+                ))),
+                (C::ArrayScan, _) => self.contains_array(l, lt, r),
+                (_, ProbeUse::Subsequence) if lt == Ty::Bytes && rt == Ty::Bytes => {
+                    let raw = self.new_value(Ty::I64);
+                    self.emit(Inst::Call {
+                        dest: Some(raw),
+                        func: "zap_str_contains".to_string(),
+                        args: vec![r, l],
+                    });
+                    Ok((self.nonzero(raw), Ty::I1))
+                }
+                (_, ProbeUse::Subsequence) => self.bytes_like_contains(r, rt, l, lt),
+                (C::BytesProbe, _) => {
+                    let needle = self.byte_probe(l, lt, kind)?;
+                    self.contains_bytes(needle, r)
+                }
+                (C::ByteArrayScan, _) => {
+                    let needle = self.byte_probe(l, lt, kind)?;
+                    let result = self.contains_result_slot();
+                    self.iterate_bytearray(r, |s, byte, _| {
+                        let eq = s.new_value(Ty::I1);
+                        s.emit(Inst::ICmp {
+                            dest: eq,
+                            pred: CmpPred::Eq,
+                            lhs: byte,
+                            rhs: needle,
+                        });
+                        s.contains_found_if(eq, result);
+                        Ok(())
+                    })?;
+                    let d = self.load(result, Ty::I1);
+                    Ok((d, Ty::I1))
+                }
+                // `x in <bytesview>` (#2677): a byte-value scan of the window,
+                // `zap_bytesview_has_byte` (no copy).
+                _ => {
+                    let needle = self.byte_probe(l, lt, kind)?;
+                    let (base, off, len) = self.text_triple(r, rt);
+                    let raw = self.new_value(Ty::I64);
+                    self.emit(Inst::Call {
+                        dest: Some(raw),
+                        func: "zap_bytesview_has_byte".to_string(),
+                        args: vec![base, off, len, needle],
+                    });
+                    Ok((self.nonzero(raw), Ty::I1))
+                }
+            };
+        }
         match strategy {
             C::ExcMessage => {
                 let m = self.exc_message(r);
@@ -2498,26 +2569,6 @@ impl<'a> FnLower<'a> {
                 };
                 self.view_contains(r, rt, l, lt)
             }
-            // `x in <bytesview>` (#2677): the `bytes` rule over the window. A
-            // `bytes` / `bytesview` probe is a subsequence search of the
-            // borrowed bytes; an integer probe is a byte-value scan of the
-            // window, `zap_bytesview_has_byte` (no copy).
-            C::BytesViewProbe => {
-                let probe_is_text =
-                    lt == Ty::Bytes || matches!(lt, Ty::Struct(sid) if self.is_bytesview_sid(sid));
-                if probe_is_text {
-                    return self.view_contains(r, rt, l, lt);
-                }
-                let needle = self.byte_probe(l, lt, "bytesview")?;
-                let (base, off, len) = self.text_triple(r, rt);
-                let raw = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(raw),
-                    func: "zap_bytesview_has_byte".to_string(),
-                    args: vec![base, off, len, needle],
-                });
-                Ok((self.nonzero(raw), Ty::I1))
-            }
             // Key membership: `k in <dict>` -> `zap_dict_contains_*`,
             // normalized to a bool (ticket #299). The key kind selects the
             // entry point; a struct key passes its `__hash__`/`__eq__` as the
@@ -2583,32 +2634,10 @@ impl<'a> FnLower<'a> {
                 let d = self.oset_contains(r, l, lt, elem)?;
                 Ok((d, Ty::I1))
             }
-            // Membership: `x in <bytes>` (#1355). An `int` left operand tests
-            // byte-value membership — the byte values `for b in data` yields,
-            // 0..=255 — via a linear scan reading each byte with
-            // `zap_bytes_index` (so `85 in b"UTC"` is true, `0 in b"UTC"`
-            // false). A `bytes` left operand tests subsequence membership via
-            // `zap_str_contains`, a byte-level search (bytes share `str`'s
-            // buffer). `not in` reuses this and negates.
-            C::BytesProbe => self.contains_bytes(l, lt, r),
-            // `x in <bytearray>` (#2641): byte-value membership, a scan of the
-            // bytes `for b in data` yields.
-            C::ByteArrayScan => {
-                let needle = self.byte_probe(l, lt, "bytearray")?;
-                let result = self.contains_result_slot();
-                self.iterate_bytearray(r, |s, byte, _| {
-                    let eq = s.new_value(Ty::I1);
-                    s.emit(Inst::ICmp {
-                        dest: eq,
-                        pred: CmpPred::Eq,
-                        lhs: byte,
-                        rhs: needle,
-                    });
-                    s.contains_found_if(eq, result);
-                    Ok(())
-                })?;
-                let d = self.load(result, Ty::I1);
-                Ok((d, Ty::I1))
+            // The byte-like containers and `array` read their probe rule
+            // above (`contains_probe_cap`).
+            C::BytesProbe | C::ByteArrayScan | C::BytesViewProbe | C::ArrayScan => {
+                unreachable!("the probe rule handled {strategy:?}")
             }
             // `x in range(...)` (#2641): an integer probe is O(1) arithmetic in
             // `zap_range_contains`, like CPython; any other number compares
@@ -2755,18 +2784,100 @@ impl<'a> FnLower<'a> {
         Ok((self.nonzero(raw), Ty::I1))
     }
 
-    /// An integer byte-value probe widened to `int64`; any other probe type is
-    /// rejected (sema reports it first).
+    /// An integer or `bool` byte-value probe widened to `int64` (#2641,
+    /// #2700). A probe that can hold a value outside 0..=255 is range-checked
+    /// first by `zap_byte_probe_check`, which raises CPython's `ValueError:
+    /// byte must be in range(0, 256)` (#2679); a `bool` or `uint8` always
+    /// fits. Any other probe type is rejected (sema reports it first).
     fn byte_probe(&mut self, l: Value, lt: Ty, what: &str) -> Result<Value, LowerError> {
-        if !matches!(
-            lt,
-            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
-        ) {
-            return Err(err(format!(
-                "'in' on {what} expects an int (a byte value) on the left"
-            )));
+        match lt {
+            Ty::I1 | Ty::U8 => Ok(self.coerce(l, lt, Ty::I64)),
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U16 | Ty::U32 | Ty::U64 => {
+                let v = self.coerce(l, lt, Ty::I64);
+                let checked = self.new_value(Ty::I64);
+                self.throwing_call(Some(checked), "zap_byte_probe_check", vec![v]);
+                Ok(checked)
+            }
+            _ => Err(err(format!(
+                "'in' on {what} expects an int or bool (a byte value) on the left"
+            ))),
         }
-        Ok(self.coerce(l, lt, Ty::I64))
+    }
+
+    /// `needle in haystack` over two bytes-like values (#2700): a subsequence
+    /// search of the probe's bytes, `zap_strview_contains` over the two byte
+    /// ranges. A `bytearray` side is read through a `bytes` snapshot
+    /// (`zap_bytearray_to_bytes`), since its buffer is not a `ZapStr`.
+    fn bytes_like_contains(
+        &mut self,
+        haystack: Value,
+        ht: Ty,
+        needle: Value,
+        nt: Ty,
+    ) -> Result<(Value, Ty), LowerError> {
+        let (haystack, ht) = self.bytes_like_text(haystack, ht);
+        let (needle, nt) = self.bytes_like_text(needle, nt);
+        self.view_contains(haystack, ht, needle, nt)
+    }
+
+    /// A `bytearray` as a `bytes` snapshot; `bytes` / `bytesview` unchanged.
+    fn bytes_like_text(&mut self, v: Value, t: Ty) -> (Value, Ty) {
+        if t != Ty::ByteArray {
+            return (v, t);
+        }
+        let b = self.new_value(Ty::Bytes);
+        self.emit(Inst::Call {
+            dest: Some(b),
+            func: "zap_bytearray_to_bytes".to_string(),
+            args: vec![v],
+        });
+        (b, Ty::Bytes)
+    }
+
+    /// The probe shape of a ZIR type (#2667, #2700), the lowering twin of
+    /// `cap::sema_probe_shape`.
+    fn probe_shape(&self, t: Ty) -> zapc_sema_types::cap::ProbeShape {
+        use zapc_sema_types::cap::ProbeShape as P;
+        match t {
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => P::Int,
+            Ty::I1 => P::Bool,
+            Ty::F32 | Ty::F64 => P::Float,
+            Ty::Bytes | Ty::ByteArray => P::BytesLike,
+            Ty::Struct(sid) if self.is_bytesview_sid(sid) => P::BytesLike,
+            Ty::Array(..) => P::Array,
+            Ty::Py => P::Dynamic,
+            _ => P::Other,
+        }
+    }
+
+    /// `x in <array>` (#2667): NumPy's `(a == x).any()`, one
+    /// `zap_array_contains(a, kind, iv, fv)` scan over every element. `kind`
+    /// is 0 for a signed integer or `bool` (in `iv`), 1 for a `uint64` (its
+    /// bits in `iv`), 2 for a float (in `fv`). It never raises.
+    fn contains_array(&mut self, l: Value, lt: Ty, r: Value) -> Result<(Value, Ty), LowerError> {
+        let (kind, iv, fv) = match lt {
+            Ty::F32 | Ty::F64 => {
+                let f = self.coerce(l, lt, Ty::F64);
+                (2, self.iconst(Ty::I64, 0), f)
+            }
+            Ty::U64 => (1, self.coerce(l, lt, Ty::I64), self.fconst(Ty::F64, 0.0)),
+            Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 => {
+                (0, self.coerce(l, lt, Ty::I64), self.fconst(Ty::F64, 0.0))
+            }
+            _ => {
+                return Err(err(
+                    "'in <array>' requires a real number or bool on the left",
+                ))
+            }
+        };
+        let kind = self.iconst(Ty::I64, kind);
+        let raw = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(raw),
+            func: "zap_array_contains".to_string(),
+            args: vec![r, kind, iv, fv],
+        });
+        Ok((self.nonzero(raw), Ty::I1))
     }
 
     /// List membership: `x in <list>` — a list has no hash index, so this is
@@ -2864,36 +2975,11 @@ impl<'a> FnLower<'a> {
         Ok((d, Ty::I1))
     }
 
-    /// Membership `x in <bytes>` (#1355): an integer byte value (a scan) or a
-    /// `bytes` subsequence (`zap_str_contains`).
-    fn contains_bytes(&mut self, l: Value, lt: Ty, r: Value) -> Result<(Value, Ty), LowerError> {
-        if lt == Ty::Bytes {
-            let raw = self.new_value(Ty::I64);
-            self.emit(Inst::Call {
-                dest: Some(raw),
-                func: "zap_str_contains".to_string(),
-                args: vec![r, l],
-            });
-            let zero = self.iconst(Ty::I64, 0);
-            let d = self.new_value(Ty::I1);
-            self.emit(Inst::ICmp {
-                dest: d,
-                pred: CmpPred::Ne,
-                lhs: raw,
-                rhs: zero,
-            });
-            return Ok((d, Ty::I1));
-        }
-        if !matches!(
-            lt,
-            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
-        ) {
-            return Err(err(
-                "'in' on bytes expects an int (a byte value) or bytes (a subsequence) \
-                 on the left",
-            ));
-        }
-        let needle = self.coerce(l, lt, Ty::I64);
+    /// Membership `x in <bytes>` for a byte value (#1355): a linear scan
+    /// reading each byte with `zap_bytes_index`, for the `needle` that
+    /// [`Self::byte_probe`] checked (so `85 in b"UTC"` is true, `0 in b"UTC"`
+    /// false). A subsequence probe is [`Self::bytes_like_contains`].
+    fn contains_bytes(&mut self, needle: Value, r: Value) -> Result<(Value, Ty), LowerError> {
         let result = self.alloca(Ty::I1);
         let f = self.new_value(Ty::I1);
         self.emit(Inst::BConst {

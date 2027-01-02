@@ -245,8 +245,10 @@ a `bytes` yields each byte as an `int64` in `0..=255`** in order (#1349) — a
 (byte-wise, not codepoint-wise). Because a `bytes` is a sequence of small
 integers, `sum(b)` reduces its byte values to an `int64` (optional start),
 `sorted(b)` returns a `list[int64]` of the byte values ascending, and `x in b`
-is membership — an `int` left operand tests byte-value membership, a `bytes`
-left operand tests subsequence membership (#1355). `==`/`!=`
+is membership — an `int` (or `bool`) left operand tests byte-value membership
+and raises a catchable `ValueError` outside `0..=255` (#2679), a `bytes`,
+`bytearray` or `bytesview` left operand tests subsequence membership (#1355,
+#2700); `bytearray` and `bytesview` follow the same rule. `==`/`!=`
 and ordering are byte-wise; `b1 + b2` concatenates. Construct it with the
 `b"..."` literal (its content is the UTF-8 encoding of the escaped text — there
 is no `\xNN` escape yet, so arbitrary non-UTF-8 bytes use `bytes([...])`),
@@ -521,6 +523,8 @@ Fixed-arity, heterogeneous, **immutable** by-value aggregates.
 auto t = (1, "two", 3.0)      # (int64, str, f64)
 auto one = (42,)              # 1-tuple needs the trailing comma; () is empty
 print(t[0])                   # access by COMPILE-TIME-CONSTANT index -> 1
+print(t[-1], t[len(t) - 1])   # a folded constant; negative counts from the end
+print(t[True:])               # slice bounds fold too -> ("two", 3.0)
                               # t[i] with a runtime i is a compile error
 auto (a, b, c) = t            # positional destructuring
 auto (first, *rest) = xs      # single *rest captures the remainder (a tuple)
@@ -2201,6 +2205,7 @@ longer-term N-D design in `design/0002-arrays.md`.
 | Slicing | Views that alias the parent: contiguous `a[lo:hi]`, stepped/reversed `a[::2]` / `a[::-1]`, N-D axis-0 windows `m[lo:hi]`, and a sliced axis in a multi-axis index `m[:, j]` (per-axis strides) |
 | Linear algebra | `a @ b` (matrix multiply, PEP 465) / `dot(a, b)` / in-place `a @= b` on 1-D & 2-D arrays: 1-D·1-D → scalar dot, 2-D·2-D → matrix, mixed → vector |
 | Shape ops | `a.reshape(d…)` and `a.transpose()` / `a.T` are views; `a.flatten()` is a 1-D copy; `concatenate([…], axis=)` / `stack([…], axis=)` build new arrays |
+| Membership | `x in a` is NumPy's `(a == x).any()` over every element, for a real scalar `x` (integer, float or `bool`); an array `x` is a compile error — write `any(a == b)` |
 | Masks | Element-wise comparisons `a > 3` / `a == b` give an `array[bool]`; combine with `&` `\|` `^` `~`. An array in a boolean context (`if a:`, `and`/`or`, `lo < a < hi`) raises — use `.any()`/`.all()` (follow-up) or a mask |
 | Advanced indexing | `a[mask]` (boolean) and `a[idx]` (integer array) gather a fresh **copy**; `a[mask]=`/`a[idx]=`/`m[idx, 0:1]=` write the selected elements with NumPy broadcasting (#2686). Multiple index arrays and mixed `a[1:3, idx]` broadcast and follow NumPy's transpose rule. Out-of-bounds → `IndexError` |
 | Selection | `where(cond, x, y)` picks element-wise with broadcasting (`x`/`y` may be scalars); `where(cond)` returns the index arrays of the true cells |

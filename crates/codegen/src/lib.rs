@@ -3200,6 +3200,16 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 &[p.into(), i.into(), i.into(), i.into()],
                 Some(i.into()),
             );
+            // The range check of an integer byte probe `x in <bytes-like>`
+            // (#2679): raises ValueError outside 0..=255, so it is invoked.
+            self.declare_rt("zap_byte_probe_check", &[i.into()], Some(i.into()));
+            // `x in <array>` (#2667): NumPy's `(a == x).any()`; never raises.
+            let probe_f64 = self.ctx.f64_type();
+            self.declare_rt(
+                "zap_array_contains",
+                &[p.into(), i.into(), i.into(), probe_f64.into()],
+                Some(i.into()),
+            );
             for f in ["zap_strview_slice", "zap_bytesview_slice"] {
                 self.declare_rt(
                     f,
