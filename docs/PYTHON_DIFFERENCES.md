@@ -494,6 +494,21 @@ few deliberate departures:
   per matrix and cannot form a rectangular stack), and a rank > 2 operand is a
   clear compile-time error.
 
+### Numeric-array region stores (#2671, #2682, #2685, compared against NumPy)
+
+`a[i:j:k] = v`, `m[:, 0] = v` and `m[0] = v` (and their `OP=` forms) write
+through the same view a read builds, with NumPy's rules: the region keeps its
+shape, a scalar fills it, an array broadcasts to it, a mismatch raises
+`ValueError` with NumPy's message, and values cast to the target dtype. Where
+Zap differs:
+
+- **The value must be a numeric scalar or an array.** NumPy also takes a list
+  (`a[0:2] = [1, 2]`); Zap reports a located `ZAP4001` and asks for
+  `array[T](xs)`, since a list is not an array type.
+- **An index array mixed with other axes** (`m[ix, 0:1] = v`) is a located
+  `ZAP4024` for now. A lone index array or mask scatters as in NumPy (#510).
+- **A complex value** is not accepted as the scalar of a region store.
+
 ### `bigint` ↔ fixed-width integer conversion (#2283, #552)
 
 CPython has a single arbitrary-precision `int` and no fixed-width unsigned types,

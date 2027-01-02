@@ -508,6 +508,9 @@ pub enum IndexDelStrategy {
     DequeElem,
     /// `zap_dict_del_<key>` (a missing key is a no-op today, #595).
     DictKey,
+    /// `zap_bytearray_del_at`: removes one byte and shifts the tail left; an
+    /// out-of-range index raises `IndexError` (#2669).
+    ByteArrayByte,
     /// `c.__delitem__(i)` (D-0047).
     Dunder,
 }
@@ -517,7 +520,7 @@ impl IndexDelStrategy {
     pub fn index_pos(self) -> IndexPos {
         use IndexDelStrategy::*;
         match self {
-            ListElem | DequeElem => IndexPos::Integer,
+            ListElem | DequeElem | ByteArrayByte => IndexPos::Integer,
             DictKey => IndexPos::Key,
             Dunder => IndexPos::Dunder,
         }
@@ -675,15 +678,15 @@ pub fn index_del_container_cap(shape: Shape, has_delitem: bool) -> Cap<IndexDelS
         Shape::List => Cap::Lower(ListElem),
         Shape::Deque => Cap::Lower(DequeElem),
         Shape::Dict => Cap::Lower(DictKey),
+        Shape::ByteArray => Cap::Lower(ByteArrayByte),
         Shape::Struct | Shape::Exception if has_delitem => Cap::Lower(Dunder),
         Shape::Struct | Shape::Exception => Cap::Reject(DEL_NO_DELITEM),
         Shape::Optional => Cap::Reject(INDEX_OPTIONAL),
         // Immutable sequences, and containers without element removal by
-        // position (`bytearray` and `array` element deletion is not
-        // implemented; `set` has `discard`).
+        // position (a numeric `array` has a fixed shape, as in NumPy; `set`
+        // has `discard`).
         Shape::Str
         | Shape::Bytes
-        | Shape::ByteArray
         | Shape::Tuple
         | Shape::VarTuple
         | Shape::Range
@@ -886,9 +889,37 @@ pub enum SliceSetStrategy {
     /// extended slice needs a same-length right-hand list (a catchable
     /// `ValueError` at run time).
     ListSplice,
+    /// `zap_bytearray_set_slice` (#2671): the same splice / extended-slice
+    /// rule by byte, from a `bytes`, `bytearray` or `list[int]` right-hand
+    /// side (a `list[int]` element outside 0..=255 is a `ValueError`).
+    ByteArraySplice,
+    /// A numeric array's region store (#2671, NumPy): the axis-0
+    /// `zap_array_slice_axis` view a read shares, written by
+    /// `zap_array_assign_scalar` (a scalar fills it) or
+    /// `zap_array_assign_array` (an array broadcasts to it; a shape that does
+    /// not broadcast is a `ValueError`). The shape never changes.
+    ArrayRegion,
 }
 
 impl SliceSetStrategy {
+    /// What this strategy does with its bounds.
+    pub fn bound_pos(self) -> SliceBoundPos {
+        SliceBoundPos::Integer
+    }
+}
+
+/// How lowering removes `del c[lo:hi:step]` (#2683). A unit slice removes a
+/// contiguous range and an extended slice every selected index; there is no
+/// length rule, and a zero step is a `ValueError` at run time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceDelStrategy {
+    /// `zap_list_del_slice`.
+    ListDel,
+    /// `zap_bytearray_del_slice`.
+    ByteArrayDel,
+}
+
+impl SliceDelStrategy {
     /// What this strategy does with its bounds.
     pub fn bound_pos(self) -> SliceBoundPos {
         SliceBoundPos::Integer
@@ -926,9 +957,15 @@ const SLICE_SET_IMMUTABLE: Reject = Reject {
                assignment (`x[a:b] = ys`)",
 };
 
-const SLICE_SET_NOT_YET: Reject = Reject {
+const SLICE_DEL_IMMUTABLE: Reject = Reject {
     code: ErrorCode::ZAP4024,
-    template: "slice assignment to a {ty} is not supported yet (`x[a:b] = ys`)",
+    template: "a value of type {ty} is immutable and does not support slice \
+               deletion (`del x[a:b]`)",
+};
+
+const SLICE_DEL_UNSUPPORTED: Reject = Reject {
+    code: ErrorCode::ZAP4024,
+    template: "a value of type {ty} does not support slice deletion (`del x[a:b]`)",
 };
 
 const SLICE_SET_UNSUPPORTED: Reject = Reject {
@@ -996,6 +1033,8 @@ pub fn slice_get_container_cap(shape: Shape, form: SliceForm) -> Cap<SliceGetStr
 pub fn slice_set_container_cap(shape: Shape, _form: SliceForm) -> Cap<SliceSetStrategy> {
     match shape {
         Shape::List => Cap::Lower(SliceSetStrategy::ListSplice),
+        Shape::ByteArray => Cap::Lower(SliceSetStrategy::ByteArraySplice),
+        Shape::Array => Cap::Lower(SliceSetStrategy::ArrayRegion),
         Shape::Optional => Cap::Reject(SLICE_OPTIONAL),
         Shape::Struct | Shape::Exception => Cap::Reject(SLICE_STRUCT),
         // Immutable sequences (D-0023/D-0025, #1461, #2059).
@@ -1006,8 +1045,6 @@ pub fn slice_set_container_cap(shape: Shape, _form: SliceForm) -> Cap<SliceSetSt
         | Shape::Range
         | Shape::StrView
         | Shape::BytesView => Cap::Reject(SLICE_SET_IMMUTABLE),
-        // Python supports these; Zap does not lower them yet.
-        Shape::ByteArray | Shape::Array => Cap::Reject(SLICE_SET_NOT_YET),
         Shape::Deque
         | Shape::Dict
         | Shape::Set
@@ -1018,6 +1055,38 @@ pub fn slice_set_container_cap(shape: Shape, _form: SliceForm) -> Cap<SliceSetSt
         | Shape::Chan
         | Shape::Handle
         | Shape::Other => Cap::Reject(SLICE_SET_UNSUPPORTED),
+        Shape::Iface | Shape::Dynamic => Cap::Defer,
+    }
+}
+
+/// The container half of the slice-`del` row `del c[lo:hi:step]` (#2683).
+pub fn slice_del_container_cap(shape: Shape, _form: SliceForm) -> Cap<SliceDelStrategy> {
+    match shape {
+        Shape::List => Cap::Lower(SliceDelStrategy::ListDel),
+        Shape::ByteArray => Cap::Lower(SliceDelStrategy::ByteArrayDel),
+        Shape::Optional => Cap::Reject(SLICE_OPTIONAL),
+        Shape::Struct | Shape::Exception => Cap::Reject(SLICE_STRUCT),
+        // Immutable sequences (D-0023/D-0025, #1461, #2059).
+        Shape::Str
+        | Shape::Bytes
+        | Shape::Tuple
+        | Shape::VarTuple
+        | Shape::Range
+        | Shape::StrView
+        | Shape::BytesView => Cap::Reject(SLICE_DEL_IMMUTABLE),
+        // A numeric array has a fixed shape (NumPy has no slice deletion);
+        // Python does not slice a deque, a dict or a set.
+        Shape::Array
+        | Shape::Deque
+        | Shape::Dict
+        | Shape::Set
+        | Shape::OSet
+        | Shape::Heap
+        | Shape::Scalar
+        | Shape::Fn
+        | Shape::Chan
+        | Shape::Handle
+        | Shape::Other => Cap::Reject(SLICE_DEL_UNSUPPORTED),
         Shape::Iface | Shape::Dynamic => Cap::Defer,
     }
 }
@@ -1062,6 +1131,19 @@ pub fn slice_set_cap(
         slice_set_container_cap(shape, form),
         bound,
         SliceSetStrategy::bound_pos,
+    )
+}
+
+/// The slice-`del` row, keyed like [`slice_get_cap`] (#2683).
+pub fn slice_del_cap(
+    shape: Shape,
+    form: SliceForm,
+    bound: IndexShape,
+) -> IndexCell<SliceDelStrategy> {
+    combine_slice(
+        slice_del_container_cap(shape, form),
+        bound,
+        SliceDelStrategy::bound_pos,
     )
 }
 

@@ -7072,6 +7072,34 @@ impl Checker {
         // numeric array element a numeric scalar (#2642): the representation
         // lowering converts, so a `str` / `bytes` / struct value is a located
         // error here rather than a late, unlocated one.
+        // What an array subscript store writes (#2682 / #2685), from the
+        // index syntax and the array's rank: `Some(true)` a region (a slice
+        // axis, or fewer integer axes than the rank), `Some(false)` one
+        // scalar slot, `None` a scatter (an index array or mask) or an
+        // unknown rank, which keep their own handling.
+        let array_region = match (target, &bt) {
+            (Expr::Slice { .. }, Ty::Array(..)) => Some(true),
+            (Expr::Index { index, .. }, Ty::Array(_, rank)) => {
+                let parts: Vec<&Expr> = match index.as_ref() {
+                    Expr::Tuple(parts, _) => parts.iter().collect(),
+                    other => vec![other],
+                };
+                if parts
+                    .iter()
+                    .any(|p| matches!(p, Expr::Slice { .. } | Expr::SliceSpec { .. }))
+                {
+                    Some(true)
+                } else if parts
+                    .iter()
+                    .any(|p| matches!(self.infer_silent(p), Ty::Array(..) | Ty::Unknown))
+                {
+                    None
+                } else {
+                    rank.map(|r| parts.len() < r as usize)
+                }
+            }
+            _ => None,
+        };
         if let Expr::Index { .. } = target {
             let int_like = |t: &Ty| {
                 matches!(t, Ty::Unknown | Ty::Py | Ty::Bool)
@@ -7080,19 +7108,20 @@ impl Checker {
             let float_like = |t: &Ty| matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat);
             let bad = match &bt {
                 Ty::ByteArray => !int_like(vt),
-                // Only a scalar element slot: a whole-row store, a mask or
-                // gather scatter, and a rank-unknown target keep their own
-                // handling.
-                Ty::Array(..) if !matches!(tt, Ty::Array(..) | Ty::Unknown) => {
-                    !int_like(vt) && !float_like(vt)
-                }
+                // Only a scalar element slot: a region store is checked
+                // below; a mask or gather scatter and a rank-unknown target
+                // keep their own handling.
+                Ty::Array(..) if array_region == Some(false) => !int_like(vt) && !float_like(vt),
                 _ => false,
             };
             if bad {
                 let want = if matches!(bt, Ty::ByteArray) {
                     "an int byte value".to_string()
                 } else {
-                    format!("a numeric scalar ({})", tt.display())
+                    match tt {
+                        Ty::Unknown => "a numeric scalar".to_string(),
+                        _ => format!("a numeric scalar ({})", tt.display()),
+                    }
                 };
                 self.error(
                     ErrorCode::ZAP4001,
@@ -7105,6 +7134,74 @@ impl Checker {
                 );
                 return;
             }
+        }
+        // A numeric array region (`a[i:j] = v`, `m[:, 0] = v`, `m[0] = v`;
+        // #2671 / #2682 / #2685) takes a numeric scalar, which fills it, or an
+        // array, which broadcasts to it at run time (NumPy). A list, a str or a
+        // struct value is a located error here.
+        // An index array mixed with other axes (`m[ix, 0:1] = v`) has no
+        // store lowering yet; a lone index array or mask scatters (#510).
+        if let (Expr::Index { index, .. }, Ty::Array(..)) = (target, &bt) {
+            if let Expr::Tuple(parts, _) = index.as_ref() {
+                for part in parts {
+                    if matches!(part, Expr::Slice { .. } | Expr::SliceSpec { .. }) {
+                        continue;
+                    }
+                    if let Ty::Array(..) = self.infer_silent(part) {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "assigning through an index array combined with other axes is \
+                             not supported yet; index with integers and slices, or with a \
+                             single index array or mask"
+                                .to_string(),
+                            expr_span(part),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        if array_region == Some(true) {
+            let ok = matches!(
+                vt,
+                Ty::Unknown
+                    | Ty::Py
+                    | Ty::Bool
+                    | Ty::Array(..)
+                    | Ty::Float64
+                    | Ty::Float32
+                    | Ty::UntypedFloat
+            ) || (vt.is_int() && !matches!(vt, Ty::Bigint));
+            if !ok {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!(
+                        "cannot assign value of type {} to a region of {}: it takes a \
+                         numeric scalar or an array (wrap a list as `array[T](xs)`)",
+                        vt.display(),
+                        bt.display(),
+                    ),
+                    expr_span(value),
+                );
+            }
+            return;
+        }
+        // A bytearray slice store takes a bytes-like value or a `list[int]`
+        // (#2671): CPython raises TypeError for anything else (an `int`, a
+        // `str`), and lowering picks the runtime conversion from this set.
+        if let (Expr::Slice { .. }, Ty::ByteArray) = (target, &bt) {
+            if !self.bytearray_extend_operand_ok(vt) {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!(
+                        "cannot assign value of type {} to a slice of bytearray: it takes \
+                         bytes, a bytearray, or a list[int]",
+                        vt.display(),
+                    ),
+                    expr_span(value),
+                );
+            }
+            return;
         }
         let builtin = match target {
             Expr::Index { .. } => matches!(bt, Ty::List(_) | Ty::Deque(_) | Ty::Dict(..)),
@@ -10480,11 +10577,11 @@ impl Checker {
                 }
             }
             Stmt::Del { target, .. } => {
-                // `del d[k]` / `del xs[i]` (#595). The parser guarantees the
-                // target is a subscript; inferring it type-checks the base and
-                // the key/index exactly as the corresponding read `d[k]` would,
-                // which is also what the removal lowering reuses. The `del` row
-                // of the capability table decides the container (#2642).
+                // `del d[k]` / `del xs[i]` (#595) / `del xs[a:b]` (#2683). The
+                // parser guarantees the target is a subscript or a slice;
+                // inferring it type-checks the base and the key/index/bounds.
+                // The `del` rows of the capability table decide the container
+                // (#2642, #2683).
                 self.infer_subscript_target(target, SubscriptOp::Del);
             }
             Stmt::AugAssign {
@@ -13936,11 +14033,12 @@ impl Checker {
     /// target is checked against the capability-table row(s) of `op`
     /// (#2642); any other target is inferred as before.
     fn infer_subscript_target(&mut self, target: &Expr, op: SubscriptOp) -> Ty {
-        // A slice target is a store (`xs[a:b] = ys`) or, for every other
-        // statement, the load row it always used (slice aug-assignment is
-        // #2628, `del xs[a:b]` is a parse error).
+        // A slice target is a store (`xs[a:b] = ys`), a deletion
+        // (`del xs[a:b]`, #2683) or, for an aug-assignment, the load row it
+        // always used (slice aug-assignment is #2628).
         if matches!(target, Expr::Index { .. })
-            || (matches!(target, Expr::Slice { .. }) && op == SubscriptOp::Store)
+            || (matches!(target, Expr::Slice { .. })
+                && matches!(op, SubscriptOp::Store | SubscriptOp::Del))
         {
             self.subscript_op = Some(op);
         }
@@ -14011,8 +14109,8 @@ impl Checker {
     /// type. `bounds` is `[lo, hi, step]`; an omitted bound and a literal
     /// `None` are "no bound" (Python's `s[None:2]` is `s[:2]`, #2661).
     ///
-    /// Only `Load` and `Store` reach here: a slice aug-assignment keeps the
-    /// load row (#2628) and `del xs[a:b]` does not parse.
+    /// `Load`, `Store` and `Del` (#2683) reach here: a slice aug-assignment
+    /// keeps the load row (#2628). A `Del` returns `Unit`.
     fn check_slice(
         &mut self,
         base: &Expr,
@@ -14021,8 +14119,8 @@ impl Checker {
         op: SubscriptOp,
     ) -> Ty {
         use zapc_sema_types::cap::{
-            slice_bound_cap, slice_get_container_cap, slice_set_container_cap,
-            static_slice_indices, Cap, SliceGetStrategy as G,
+            slice_bound_cap, slice_del_container_cap, slice_get_container_cap,
+            slice_set_container_cap, static_slice_indices, Cap, SliceGetStrategy as G,
         };
         let b = self.infer(base);
         // Every bound is inferred for its side effects and recorded type,
@@ -14038,6 +14136,15 @@ impl Checker {
         let form = slice_form(bounds[2]);
         let (pos, get) = if op == SubscriptOp::Store {
             match slice_set_container_cap(shape, form) {
+                Cap::Lower(s) => (Some(s.bound_pos()), None),
+                Cap::Reject(r) => {
+                    self.error(r.code, r.render(&b.display()), expr_span(base));
+                    return Ty::Unknown;
+                }
+                Cap::Defer => (None, None),
+            }
+        } else if op == SubscriptOp::Del {
+            match slice_del_container_cap(shape, form) {
                 Cap::Lower(s) => (Some(s.bound_pos()), None),
                 Cap::Reject(r) => {
                     self.error(r.code, r.render(&b.display()), expr_span(base));
@@ -14074,8 +14181,12 @@ impl Checker {
         }
         if op == SubscriptOp::Store {
             // A list splice: the right-hand side is checked as a list of the
-            // target's type (`check_element_store`).
+            // target's type; a bytearray splice takes bytes, a bytearray or a
+            // `list[int]` (`check_element_store`).
             return b;
+        }
+        if op == SubscriptOp::Del {
+            return Ty::Unit;
         }
         match (get, &b) {
             (Some(G::StrCodepoints), _) => Ty::Str,

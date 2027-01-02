@@ -4643,6 +4643,131 @@ void zap_array_scatter_array(void *ap, void *ip, void *vp) {
     }
 }
 
+/* --- region stores through a basic-index view (#2671, #2682, #2685) -------
+ * `a[i:j:k] = v`, `m[:, 0] = v`, `m[0] = v` and their `OP=` forms. The lowering
+ * builds the same view a read builds (`zap_array_slice` / `_slice_axis` /
+ * `_index_axis` / `_row`, all sharing the parent's buffer) and writes through it,
+ * mapping each logical element via `zap_array_phys_nd`. NumPy semantics: the
+ * region's shape never changes; a scalar fills it; an array broadcasts to it
+ * (trailing-axis alignment, a size-1 axis stretches, leading size-1 axes of the
+ * value are dropped) and any other shape raises a catchable ValueError. Values
+ * cast to the target dtype the way NumPy's setitem does (a float truncates into
+ * an integer dtype, a bool is `v != 0`, a real value into a complex dtype has a
+ * zero imaginary part, a complex value into a real dtype keeps its real part). */
+
+/* Store one element, already read as an int64 word or a double (`is_float`),
+ * at physical slot `phys` of `dst`, with NumPy's cast to `dst`'s dtype. */
+static void zap_region_put(ZapArray *dst, int64_t phys, int64_t iv, double fv,
+                           int64_t is_float) {
+    if (dst->dtype == DTYPE_COMPLEX) {
+        double *c = (double *)dst->data + 2 * phys;
+        c[0] = is_float ? fv : (double)iv;
+        c[1] = 0.0;
+    } else if (zap_dt_is_float(dst->dtype)) {
+        arr_store_f(dst, phys, is_float ? fv : (double)iv);
+    } else if (dst->dtype == DTYPE_BOOL) {
+        arr_store_i(dst, phys, is_float ? (fv != 0.0) : (iv != 0));
+    } else {
+        arr_store_i(dst, phys, is_float ? (int64_t)fv : iv);
+    }
+}
+
+/* `region = scalar`: fill every element of the view `dst`. */
+void zap_array_assign_scalar(void *dp, int64_t si, double sf, int64_t is_float) {
+    ZapArray *dst = (ZapArray *)dp;
+    int64_t n = zap_array_count_of(dst);
+    for (int64_t i = 0; i < n; i++) {
+        zap_region_put(dst, zap_array_phys_nd(dst, i), si, sf, is_float);
+    }
+}
+
+/* Append a shape as NumPy's broadcast error writes it, `(3,)` or `(2,3)`, to
+ * `buf` at `*len`. */
+static void zap_region_shape_str(char *buf, int *len, int cap, const int64_t *dims,
+                                 int64_t nd) {
+    *len += snprintf(buf + *len, (size_t)(cap - *len), "(");
+    for (int64_t k = 0; k < nd && *len < cap; k++) {
+        *len += snprintf(buf + *len, (size_t)(cap - *len), k ? ",%lld" : "%lld",
+                         (long long)dims[k]);
+    }
+    if (*len < cap) {
+        *len += snprintf(buf + *len, (size_t)(cap - *len), nd == 1 ? ",)" : ")");
+    }
+}
+
+/* `region = src`: broadcast the array `src` into the view `dst`. `src` is first
+ * snapshotted into a fresh contiguous copy, so a value that overlaps the target
+ * (`a[1:] = a[:-1]`, `a[:] = a[::-1]`) reads the values from before the store. */
+void zap_array_assign_array(void *dp, void *sp) {
+    ZapArray *dst = (ZapArray *)dp;
+    ZapArray *src = (ZapArray *)sp;
+    int64_t nd = dst->ndim;
+    /* Drop the value's leading size-1 axes while it has more axes than the
+     * target (NumPy accepts `a[0:2] = [[1, 2]]`). */
+    int64_t lead = 0;
+    while (src->ndim - lead > nd && src->dims[lead] == 1) {
+        lead++;
+    }
+    int64_t ns = src->ndim - lead;
+    int ok = ns <= nd;
+    for (int64_t k = 0; ok && k < ns; k++) {
+        int64_t sd = src->dims[lead + k];
+        ok = sd == 1 || sd == dst->dims[nd - ns + k];
+    }
+    if (!ok) {
+        char msg[256];
+        int len = snprintf(msg, sizeof(msg), "could not broadcast input array from shape ");
+        zap_region_shape_str(msg, &len, (int)sizeof(msg), src->dims, src->ndim);
+        if (len < (int)sizeof(msg)) {
+            len += snprintf(msg + len, sizeof(msg) - (size_t)len, " into shape ");
+        }
+        zap_region_shape_str(msg, &len, (int)sizeof(msg), dst->dims, nd);
+        if (len > (int)sizeof(msg) - 1) {
+            len = (int)sizeof(msg) - 1;
+        }
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, len));
+    }
+    int64_t scount = zap_array_count_of(src);
+    size_t esz = zap_array_elem_size(src->dtype);
+    /* The snapshot is a plain contiguous copy of `src`'s logical elements. */
+    ZapArray *snap = (ZapArray *)zap_array_new_nd(src->dtype, 1, scount);
+    const char *sd = (const char *)src->data;
+    char *cd = (char *)snap->data;
+    for (int64_t i = 0; i < scount; i++) {
+        memcpy(cd + (size_t)i * esz, sd + (size_t)zap_array_phys_nd(src, i) * esz, esz);
+    }
+    int64_t n = zap_array_count_of(dst);
+    int same = dst->dtype == src->dtype;
+    int sf = zap_dt_is_float(src->dtype);
+    int scx = src->dtype == DTYPE_COMPLEX;
+    char *dd = (char *)dst->data;
+    for (int64_t i = 0; i < n; i++) {
+        /* Decode `i` over the target's dims (row-major) and re-encode it over
+         * the value's aligned dims, a size-1 value axis contributing 0. */
+        int64_t rem = i, sidx = 0, smul = 1;
+        for (int64_t k = nd - 1; k >= 0; k--) {
+            int64_t c = rem % dst->dims[k];
+            rem /= dst->dims[k];
+            int64_t sk = k - (nd - ns);
+            if (sk >= 0) {
+                int64_t sdim = src->dims[lead + sk];
+                sidx += (sdim == 1 ? 0 : c) * smul;
+                smul *= sdim;
+            }
+        }
+        int64_t phys = zap_array_phys_nd(dst, i);
+        if (same) {
+            memcpy(dd + (size_t)phys * esz, cd + (size_t)sidx * esz, esz);
+        } else if (scx) {
+            zap_region_put(dst, phys, 0, ((const double *)snap->data)[2 * sidx], 1);
+        } else if (sf) {
+            zap_region_put(dst, phys, 0, mm_load_f(snap, sidx), 1);
+        } else {
+            zap_region_put(dst, phys, mm_load_i(snap, sidx), 0.0, 0);
+        }
+    }
+}
+
 /* --- general advanced indexing (#510, D-0175) ----------------------------
  * `a[p0, p1, ...]` where at least one part is an integer index array. Each
  * axis is FULL, a SLICE, an INT scalar, or ADV (an index array); a boolean

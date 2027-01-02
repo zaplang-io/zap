@@ -3011,6 +3011,38 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             self.declare_rt("zap_bytearray_extend_bytes", &[p.into(), p.into()], None);
             self.declare_rt("zap_bytearray_extend_ba", &[p.into(), p.into()], None);
             self.declare_rt("zap_bytearray_extend_list", &[p.into(), p.into()], None);
+            // `del b[i]` (#2669) and `del b[lo:hi:step]` (#2683); both may raise.
+            self.declare_rt("zap_bytearray_del_at", &[p.into(), i.into()], None);
+            self.declare_rt(
+                "zap_bytearray_del_slice",
+                &[
+                    p.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                ],
+                None,
+            );
+            // `b[lo:hi:step] = ys` (#2671): (bytearray, rhs, rhs kind, lo, hi,
+            // step, has_lo, has_hi, has_step) -> void. May raise ValueError.
+            self.declare_rt(
+                "zap_bytearray_set_slice",
+                &[
+                    p.into(),
+                    p.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                    i.into(),
+                ],
+                None,
+            );
             self.declare_rt(
                 "zap_bytearray_concat",
                 &[p.into(), p.into()],
@@ -3493,6 +3525,21 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             "zap_list_set_slice",
             &[
                 p.into(),
+                p.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+            ],
+            None,
+        );
+        // `del xs[lo:hi:step]` (#2683): (list, lo, hi, step, has_lo, has_hi,
+        // has_step) -> void. A zero step raises ValueError.
+        self.declare_rt(
+            "zap_list_del_slice",
+            &[
                 p.into(),
                 i.into(),
                 i.into(),
@@ -4628,6 +4675,15 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), p.into()],
             None,
         );
+        // Region stores through a basic-index view (#2671, #2682, #2685):
+        // `view = scalar` (value as i64 + f64 words and an is-float flag) and
+        // `view = array` (NumPy broadcast; a shape mismatch raises ValueError).
+        self.declare_rt(
+            "zap_array_assign_scalar",
+            &[p.into(), i.into(), f.into(), i.into()],
+            None,
+        );
+        self.declare_rt("zap_array_assign_array", &[p.into(), p.into()], None);
         // where(cond, x, y) + nonzero (#510, D-0175): 3-way broadcast select,
         // scalar->1-elem-array wrappers, and the per-axis nonzero gather that the
         // 1-arg where(cond) packs into a tuple.

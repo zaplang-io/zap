@@ -449,11 +449,6 @@ fn del_rejects_are_located() {
     for (decl, base, needle) in [
         ("str s = \"ab\"", "s", "does not support item deletion"),
         (
-            "auto ba = bytearray(b\"ab\")",
-            "ba",
-            "does not support item deletion",
-        ),
-        (
             "auto a = array[f64]([1.0])",
             "a",
             "does not support item deletion",

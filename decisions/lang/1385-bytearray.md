@@ -98,6 +98,17 @@ Per the RFC, deliberately out of v1 to keep the surface tight:
 - **Slice-assignment-with-resize** `a[i:j] = …` and **`del a[i]`** — both can change
   the length mid-buffer; a focused follow-up.
 
+  **Landed (amendment, #2669 / #2671 / #2683, epic #2645):** both are now rows of
+  the capability table (`decisions/lang/2637-capability-table.md`), with Python
+  semantics. `del a[i]` removes one byte (negatives count from the end, out of
+  range is `IndexError`). `a[lo:hi:step] = ys` takes `bytes`, a `bytearray`
+  (`a` itself included: the right-hand side is snapshotted first) or a
+  `list[int]`; a unit slice splices and may grow or shrink the buffer, an
+  extended slice needs a same-length right-hand side (`ValueError`), a
+  `list[int]` element outside `0..=255` is `ValueError`, and any other value is a
+  compile-time `ZAP4001` (CPython's `TypeError`). `del a[lo:hi:step]` removes the
+  selected bytes. The header identity is unchanged by every one of them.
+
 `memoryview` is **not** on this deferred list — it is not being built at all (see
 the Decision section above).
 

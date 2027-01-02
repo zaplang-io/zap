@@ -11627,20 +11627,21 @@ impl Parser {
         // followed by another identifier (`del d...`): that two-identifier start
         // is never a valid expression, assignment (`del = x`), call (`del(x)`),
         // index (`del[0]`) or attribute (`del.x`) on a binding named `del`, so
-        // those uses are left untouched. The target must be a subscript; a
-        // non-subscript target (binding deletion) is rejected below.
+        // those uses are left untouched. The target must be a subscript or a
+        // slice (`del xs[a:b]`, #2683); any other target (binding deletion) is
+        // rejected below.
         if matches!(self.peek(), TokenKind::Ident(n) if n == "del")
             && matches!(self.peek2(), TokenKind::Ident(_))
         {
             self.bump();
             let target = self.parse_expr();
-            if !matches!(target, Expr::Index { .. }) {
+            if !matches!(target, Expr::Index { .. } | Expr::Slice { .. }) {
                 self.error_at(
                     self.span_from(start),
                     ErrorCode::ZAP2013,
-                    "`del` removes a collection element and requires a subscript \
-                     target (`del d[k]` or `del xs[i]`); deleting a binding is not \
-                     supported",
+                    "`del` removes collection elements and requires a subscript or \
+                     slice target (`del d[k]`, `del xs[i]` or `del xs[a:b]`); deleting \
+                     a binding is not supported",
                 );
             }
             return Stmt::Del {
@@ -14842,6 +14843,51 @@ def main():
             perrs.iter().any(|e| e.code == ErrorCode::ZAP2013),
             "expected ZAP2013 for non-subscript del target, got {perrs:?}"
         );
+    }
+
+    #[test]
+    fn del_on_a_slice_target_parses(/* #2683 */) {
+        // `del xs[a:b]`, `del xs[::2]`, `del xs[:]` and a chained base all
+        // parse to a `Del` with an `Expr::Slice` target; the capability table
+        // decides the container in sema.
+        for tgt in [
+            "xs[0:2]",
+            "xs[::2]",
+            "xs[:]",
+            "xs[1:]",
+            "xs[:-1]",
+            "g.xs[0:1]",
+            "m[0][1:2]",
+        ] {
+            let src = format!("def main():\n    del {tgt}\n");
+            let (m, perrs, _lerrs) = parse_str(&src);
+            assert!(perrs.is_empty(), "{tgt}: {perrs:?}");
+            let Item::Function(f) = &m.items[0] else {
+                panic!("fn");
+            };
+            assert!(
+                matches!(
+                    &f.body.stmts[0],
+                    Stmt::Del {
+                        target: Expr::Slice { .. },
+                        ..
+                    }
+                ),
+                "{tgt}: {:?}",
+                f.body.stmts[0]
+            );
+        }
+        // A non-subscript target keeps ZAP2013, and its message names the
+        // slice form.
+        for tgt in ["x", "x.y", "f(x)"] {
+            let src = format!("def main():\n    del {tgt}\n");
+            let (_m, perrs, _lerrs) = parse_str(&src);
+            let e = perrs
+                .iter()
+                .find(|e| e.code == ErrorCode::ZAP2013)
+                .unwrap_or_else(|| panic!("{tgt}: {perrs:?}"));
+            assert!(e.message.contains("del xs[a:b]"), "{tgt}: {}", e.message);
+        }
     }
 
     #[test]

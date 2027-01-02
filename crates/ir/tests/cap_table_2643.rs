@@ -469,16 +469,6 @@ fn store_reject_cells_are_located_errors() {
             &["immutable"][..],
         ),
         (
-            "auto s = bytearray(b\"abc\")",
-            "s",
-            &["not supported yet", "bytearray"][..],
-        ),
-        (
-            "auto s = array[f64]([1.0])",
-            "s",
-            &["not supported yet"][..],
-        ),
-        (
             "deque[int64] s = deque[int64]([1])",
             "s",
             &["does not support slice assignment"][..],

@@ -197,13 +197,16 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             Stmt::Del { target, .. } => {
-                // `del d[k]` / `del xs[i]` (#595). The parser guarantees the
-                // target is a subscript; removal reuses the dict/list element
-                // operations (see `lower_index_del`).
-                let Expr::Index { base, index, .. } = target else {
-                    return Err(err("del requires a subscript target"));
-                };
-                self.lower_index_del(base, index)
+                // `del d[k]` / `del xs[i]` (#595), `del xs[a:b]` (#2683). The
+                // parser guarantees the target is a subscript or a slice; see
+                // `lower_index_del` / `lower_slice_del`.
+                match target {
+                    Expr::Index { base, index, .. } => self.lower_index_del(base, index),
+                    Expr::Slice {
+                        base, lo, hi, step, ..
+                    } => self.lower_slice_del(base, lo.as_deref(), hi.as_deref(), step.as_deref()),
+                    _ => Err(err("del requires a subscript or slice target")),
+                }
             }
             Stmt::AugAssign {
                 target, op, value, ..

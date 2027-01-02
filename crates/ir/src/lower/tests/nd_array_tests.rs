@@ -3,8 +3,8 @@
 //! shape/rank typing and the row-fold indexing lowering are a walled garden.
 //! Construction, full/partial indexing, `.shape`/`.ndim`/`.size`, assignment,
 //! element-wise ops, and reductions must lower cleanly; ragged literals, rank
-//! mismatches, over-indexing, N-D slices, and whole-row stores must be
-//! rejected with a lowering diagnostic.
+//! mismatches, over-indexing and N-D slices must be rejected with a lowering
+//! diagnostic; a whole-row store writes through its row view (#2685).
 use crate::lower::lower_module;
 use zapc_ir_core::Inst;
 
@@ -354,9 +354,15 @@ fn nd_axis0_slice_lowers_as_a_view() {
 }
 
 #[test]
-fn whole_row_store_is_rejected() {
-    lower_fails(
+fn whole_row_store_writes_through_the_row_view() {
+    // #2685: `m[0] = row` / `m[0] = 5` write through the `zap_array_row`
+    // view (NumPy broadcast), no longer a lowering error.
+    let fs = call_funcs(
         "def main():\n    auto m = array[i64]([[1, 2], [3, 4]])\n    \
              m[0] = array[i64]([9, 9])\n",
     );
+    assert!(fs.iter().any(|f| f == "zap_array_row"), "{fs:?}");
+    assert!(fs.iter().any(|f| f == "zap_array_assign_array"), "{fs:?}");
+    let fs = call_funcs("def main():\n    auto m = array[i64]([[1, 2], [3, 4]])\n    m[1] = 5\n");
+    assert!(fs.iter().any(|f| f == "zap_array_assign_scalar"), "{fs:?}");
 }
