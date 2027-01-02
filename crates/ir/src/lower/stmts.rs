@@ -1408,13 +1408,15 @@ impl<'a> FnLower<'a> {
                 let Some(name) = self.ctx.names.get(sid as usize) else {
                     return self.strconst("<value>");
                 };
-                for dunder in ["__str__", "__repr__"] {
-                    let mangled = format!("{name}__{dunder}");
-                    if self.sigs.contains_key(&mangled) {
-                        let d = self.new_value(Ty::Ptr);
-                        self.throwing_call(Some(d), &mangled, vec![v]);
-                        return d;
-                    }
+                // Keep the diagnostic placeholder for types without a dunder.
+                // Use the shared renderer to skip user code on None (#2572).
+                if ["__str__", "__repr__"]
+                    .iter()
+                    .any(|dunder| self.sigs.contains_key(&format!("{name}__{dunder}")))
+                {
+                    return self
+                        .render_str(v, t)
+                        .unwrap_or_else(|_| self.strconst(&format!("<{name}>")));
                 }
                 self.strconst(&format!("<{name}>"))
             }

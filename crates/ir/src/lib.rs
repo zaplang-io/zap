@@ -6872,6 +6872,218 @@ def main():
         );
     }
 
+    #[test]
+    fn none_reference_struct_skips_renderer_2572() {
+        let m = lower_ok(
+            r#"struct Measure:
+    int64 number
+
+def main():
+    Measure m = None
+    print(m)
+"#,
+        );
+        let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+        let entry = &main.blocks[0];
+        let (cond, receiver) = entry
+            .insts
+            .iter()
+            .find_map(|i| match i {
+                Inst::IsNull { dest, val } => Some((*dest, *val)),
+                _ => None,
+            })
+            .expect("check for None before calling the field-wise renderer");
+        let Term::BrIf {
+            cond: test,
+            then_bb,
+            else_bb,
+        } = entry.term
+        else {
+            panic!("expected a branch on the null check");
+        };
+        assert_eq!(test, cond);
+        assert!(entry
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::StrConst { bytes, .. } if bytes == b"None")));
+        let calls_renderer = |block: &Block| {
+            block.insts.iter().any(|i| {
+                matches!(i, Inst::Call { func, args, .. } | Inst::Invoke { func, args, .. }
+                    if func == "Measure$repr$default" && args.as_slice() == [receiver])
+            })
+        };
+        assert!(!calls_renderer(&main.blocks[then_bb as usize]));
+        assert!(calls_renderer(&main.blocks[else_bb as usize]));
+    }
+
+    /// Every block of `f` that calls `callee` is the `else` (non-`None`) arm of
+    /// a branch on an `IsNull` of that call's first argument (#2572).
+    fn calls_only_behind_null_check(f: &Func, callee: &str) -> bool {
+        let mut seen = false;
+        for (bi, block) in f.blocks.iter().enumerate() {
+            let Some(arg) = block.insts.iter().find_map(|i| match i {
+                Inst::Call { func, args, .. } | Inst::Invoke { func, args, .. }
+                    if func == callee =>
+                {
+                    args.first().copied()
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            seen = true;
+            let guarded = f.blocks.iter().any(|b| {
+                let Term::BrIf { cond, else_bb, .. } = b.term else {
+                    return false;
+                };
+                else_bb as usize == bi
+                    && b.insts.iter().any(
+                        |i| matches!(i, Inst::IsNull { dest, val } if *dest == cond && *val == arg),
+                    )
+            });
+            if !guarded {
+                return false;
+            }
+        }
+        seen
+    }
+
+    fn main_has_null_check(m: &Module) -> bool {
+        let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+        main.blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| matches!(i, Inst::IsNull { .. })))
+    }
+
+    #[test]
+    fn none_reference_struct_renderer_guarded_in_every_context_2572() {
+        // print / str / repr / f-string, a generic `T`, and a value returned
+        // from a call (not a constructor in the same block) all guard the call.
+        let m = lower_ok(
+            r#"struct Measure:
+    int64 number
+
+def make() -> Measure:
+    return None
+
+def show[T](T x) -> str:
+    return f"{x}"
+
+def main():
+    Measure m = make()
+    print(m)
+    print(str(m))
+    print(repr(m))
+    print(f"<{m}>")
+    print(show(m))
+"#,
+        );
+        let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+        assert!(calls_only_behind_null_check(main, "Measure$repr$default"));
+        let show = m.funcs.iter().find(|f| f.name == "show$Measure").unwrap();
+        assert!(calls_only_behind_null_check(show, "Measure$repr$default"));
+    }
+
+    #[test]
+    fn none_reference_struct_user_dunders_guarded_2572() {
+        let m = lower_ok(
+            r#"struct Custom:
+    int64 number
+
+    def __str__(self) -> str:
+        return "display"
+
+    def __repr__(self) -> str:
+        return "debug"
+
+def main():
+    Custom c = None
+    print(c)
+    print(repr(c))
+    try:
+        assert False, c
+    except AssertionError as e:
+        print(str(e))
+"#,
+        );
+        let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+        assert!(calls_only_behind_null_check(main, "Custom____str__"));
+        assert!(calls_only_behind_null_check(main, "Custom____repr__"));
+    }
+
+    #[test]
+    fn none_exception_value_renders_none_2572() {
+        // An exception variable holding `None` is a null reference too: its
+        // `str`/`repr` must not read the message or class through null.
+        let m = lower_ok(
+            r#"def main():
+    ValueError e = None
+    print(e)
+    print(str(e))
+    print(repr(e))
+    print(f"<{e}>")
+"#,
+        );
+        let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+        assert!(calls_only_behind_null_check(main, "zap_exception_message"));
+        assert!(calls_only_behind_null_check(
+            main,
+            "zap_exception_type_name"
+        ));
+    }
+
+    #[test]
+    fn caught_exception_render_keeps_message_path_2572() {
+        // A freshly raised-and-caught exception still renders its message.
+        let m = lower_ok(
+            r#"def main():
+    try:
+        raise ValueError("bad")
+    except ValueError as e:
+        print(e)
+        print(repr(e))
+"#,
+        );
+        let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+        assert!(main.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(
+            i,
+            Inst::Call { func, .. } | Inst::Invoke { func, .. } if func == "zap_exception_message"
+        ))));
+    }
+
+    #[test]
+    fn non_nullable_layouts_render_without_null_check_2572() {
+        // None of these values can be the `None` null reference: a value struct
+        // (never null), a tier-3 enum (a null niche pointer is its unit
+        // variant, #706), a tuple, and a struct constructed in
+        // the same block. Rendering them must not branch on null.
+        for (label, src) in [
+            (
+                "value struct",
+                "value struct P:\n    int64 x\n\ndef main():\n    P p = P(1)\n    print(p)\n    print(repr(p))\n",
+            ),
+            (
+                "niche enum unit variant",
+                "struct Box:\n    int64 v\n\nenum Maybe:\n    Has(Box b)\n    Nothing\n\ndef main():\n    Maybe m = Maybe.Nothing\n    print(m)\n    print(repr(m))\n",
+            ),
+            (
+                "tier-3 enum",
+                "enum Shape:\n    Dot\n    Circle(float64 r)\n\ndef main():\n    Shape s = Shape.Dot\n    print(s)\n",
+            ),
+            (
+                "tuple",
+                "def main():\n    tuple[int64, str] t = (1, \"a\")\n    print(t)\n",
+            ),
+            (
+                "fresh constructor",
+                "struct Measure:\n    int64 number\n\ndef main():\n    print(Measure(1))\n    print(repr(Measure(2)))\n",
+            ),
+        ] {
+            let m = lower_ok(src);
+            assert!(!main_has_null_check(&m), "{label}: unexpected null check");
+        }
+    }
+
     // ---- #707 / D-0124: interface-value rendering -------------------------
 
     /// True iff `f` emits a render dispatch over an interface value (either the
