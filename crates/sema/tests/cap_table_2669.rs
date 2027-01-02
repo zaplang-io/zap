@@ -403,15 +403,13 @@ fn array_scalar_slot_store_keeps_its_rule() {
 }
 
 #[test]
-fn array_mixed_index_array_store_is_zap4024_at_the_index_array() {
-    let src = prog(&format!("{M}\nauto ix = array[i64]([0])"), "m[ix, 0:1] = 5");
-    assert_one(
-        &src,
-        "ZAP4024",
-        "ix",
-        &["index array combined with other axes"],
-    );
-    // A lone index array or mask still scatters (#510).
+fn array_mixed_index_array_store_is_accepted() {
+    // A located ZAP4024 until #2686; an advanced selection store now
+    // (`crates/sema/tests/cap_table_2686.rs` pins the rest).
+    assert_ok(&prog(
+        &format!("{M}\nauto ix = array[i64]([0])"),
+        "m[ix, 0:1] = 5",
+    ));
     assert_ok(&prog(
         &format!("{M}\nauto ix = array[i64]([0])"),
         "m[ix] = 5",

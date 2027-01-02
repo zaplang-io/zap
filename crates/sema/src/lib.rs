@@ -7086,12 +7086,21 @@ impl Checker {
                 };
                 if parts
                     .iter()
-                    .any(|p| matches!(p, Expr::Slice { .. } | Expr::SliceSpec { .. }))
+                    // Only a `SliceSpec` is an axis slice: `m[ix[0:1], 0]`'s
+                    // part is a slice EXPRESSION, a value (#2696).
+                    .any(|p| matches!(p, Expr::SliceSpec { .. }))
                 {
                     Some(true)
                 } else if parts
                     .iter()
-                    .any(|p| matches!(self.infer_silent(p), Ty::Array(..) | Ty::Unknown))
+                    .any(|p| matches!(self.infer_silent(p), Ty::Array(..)))
+                {
+                    // An index array or a mask (#2686): a selection, which
+                    // takes a value the way a region does.
+                    Some(true)
+                } else if parts
+                    .iter()
+                    .any(|p| matches!(self.infer_silent(p), Ty::Unknown))
                 {
                     None
                 } else {
@@ -7139,28 +7148,9 @@ impl Checker {
         // #2671 / #2682 / #2685) takes a numeric scalar, which fills it, or an
         // array, which broadcasts to it at run time (NumPy). A list, a str or a
         // struct value is a located error here.
-        // An index array mixed with other axes (`m[ix, 0:1] = v`) has no
-        // store lowering yet; a lone index array or mask scatters (#510).
-        if let (Expr::Index { index, .. }, Ty::Array(..)) = (target, &bt) {
-            if let Expr::Tuple(parts, _) = index.as_ref() {
-                for part in parts {
-                    if matches!(part, Expr::Slice { .. } | Expr::SliceSpec { .. }) {
-                        continue;
-                    }
-                    if let Ty::Array(..) = self.infer_silent(part) {
-                        self.error(
-                            ErrorCode::ZAP4024,
-                            "assigning through an index array combined with other axes is \
-                             not supported yet; index with integers and slices, or with a \
-                             single index array or mask"
-                                .to_string(),
-                            expr_span(part),
-                        );
-                        return;
-                    }
-                }
-            }
-        }
+        // A selection through an index array or a mask, alone or mixed with
+        // other axes (`a[ix] = v`, `m[ix, 0:1] = v`, #510 / #2686), takes the
+        // same values: the selected elements broadcast like a region.
         if array_region == Some(true) {
             let ok = matches!(
                 vt,
@@ -11848,6 +11838,8 @@ impl Checker {
                 // A numeric array renders through the Display protocol, exactly
                 // as the pre-#2291 loose (`Unknown`) array did in an f-string.
                 | Ty::Array(..)
+                // `range(0, 10, 2)`, CPython's form (#2662).
+                | Ty::Range
         ) && !ty.is_numeric()
         {
             self.error(
@@ -14204,6 +14196,8 @@ impl Checker {
             // no stride, so the result type follows the slice's form.
             (Some(G::StrViewCopy), _) => Ty::Str,
             (Some(G::BytesViewCopy), _) => Ty::Bytes,
+            // A `range` slice is a new `range` (#2662), CPython's lazy form.
+            (Some(G::RangeSub), _) => Ty::Range,
             // A basic (single-axis) `array` slice `a[i:j]` / `a[::k]` is a
             // view of the parent that PRESERVES RANK (#2293): basic slicing
             // never adds or drops an axis. The dtype still decays (shape and
@@ -18407,6 +18401,8 @@ impl Checker {
                                 // (element list), exactly as the pre-#2291 loose
                                 // (`Unknown`) array did (#2291).
                                 | Ty::Array(..)
+                                // `range(0, 10, 2)`, CPython's form (#2662).
+                                | Ty::Range
                         ) && !at.is_numeric()
                         {
                             self.error(
@@ -18454,6 +18450,8 @@ impl Checker {
                                 // (element list), exactly as the pre-#2291 loose
                                 // (`Unknown`) array did (#2291).
                                 | Ty::Array(..)
+                                // `range(0, 10, 2)`, CPython's form (#2662).
+                                | Ty::Range
                         ) && !at.is_numeric()
                         {
                             self.error(

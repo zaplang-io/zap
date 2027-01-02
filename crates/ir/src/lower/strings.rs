@@ -254,6 +254,8 @@ impl<'a> FnLower<'a> {
             // is zero-extended to a 64-bit word first (#552). repr == str.
             Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => ("zap_u64_to_str", self.coerce(v, vt, Ty::U64)),
             Ty::F32 | Ty::F64 => ("zap_f64_to_str", self.as_f64(v, vt)),
+            // `range(0, 10, 2)` in every mode, CPython's repr (#2662).
+            Ty::Range => ("zap_range_repr", v),
             _ => return Err(err("cannot render this value as a string")),
         };
         let d = self.new_value(Ty::Ptr);

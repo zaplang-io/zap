@@ -91,7 +91,10 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   multiply `@`/`dot` (#509, `D-0172`, done; perf auto-dispatch own-vs-BLAS
   designed, #904/`D-0173`), shape ops reshape/transpose/flatten/concatenate/stack
   (#511, `D-0174`, done), and boolean-mask & fancy (integer-array) indexing +
-  `where` (#510, `D-0175`, done) — which completes the #499 feature set. `D-0011`.
+  `where` (#510, `D-0175`, done) — which completes the #499 feature set; region
+  stores (#2671, #2682, #2685, done) and advanced-index stores with NumPy
+  broadcasting (#2686, done) followed on the capability table (epic #2645).
+  `D-0011`.
 - **Concurrency track** — coroutines + channels (unbuffered/buffered, `close`,
   `select`), typed sync objects and cancellable waits, structured concurrency,
   blocking queues for Python migration, and the DRF-SC memory model.

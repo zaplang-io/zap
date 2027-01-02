@@ -870,6 +870,9 @@ pub enum SliceGetStrategy {
     /// `zap_bytesview_slice`: a stepped slice of a `bytesview`'s window, an
     /// owned `bytes` copy by byte (#2670).
     BytesViewCopy,
+    /// `zap_range_slice`: a new `range` (#2662), CPython's `compute_slice`:
+    /// `range(10)[2:8:2]` is `range(2, 8, 2)`. Lazy, like the source range.
+    RangeSub,
 }
 
 impl SliceGetStrategy {
@@ -945,12 +948,6 @@ const SLICE_NOT_SLICEABLE: Reject = Reject {
     template: "a value of type {ty} cannot be sliced",
 };
 
-const SLICE_RANGE: Reject = Reject {
-    code: ErrorCode::ZAP4024,
-    template: "slicing a {ty} is not supported yet: build a list first \
-               (`list(r)[a:b]`) (#2662)",
-};
-
 const SLICE_SET_IMMUTABLE: Reject = Reject {
     code: ErrorCode::ZAP4024,
     template: "a value of type {ty} is immutable and does not support slice \
@@ -1013,7 +1010,7 @@ pub fn slice_get_container_cap(shape: Shape, form: SliceForm) -> Cap<SliceGetStr
         Shape::BytesView => Cap::Lower(BytesViewCopy),
         Shape::Optional => Cap::Reject(SLICE_OPTIONAL),
         Shape::Struct | Shape::Exception => Cap::Reject(SLICE_STRUCT),
-        Shape::Range => Cap::Reject(SLICE_RANGE),
+        Shape::Range => Cap::Lower(RangeSub),
         // Python does not slice a deque, a dict or a set either.
         Shape::Deque
         | Shape::Dict

@@ -973,7 +973,7 @@ fn expected_slice_get(
         Shape::Heap => cont(SLICE_NOT_SLICEABLE),
         Shape::Deque => cont(SLICE_NOT_SLICEABLE),
         Shape::Array => ok(ArrayView),
-        Shape::Range => cont(SLICE_RANGE),
+        Shape::Range => ok(RangeSub),
         Shape::Optional => cont(SLICE_OPTIONAL),
         Shape::Struct => cont(SLICE_STRUCT),
         Shape::Exception => cont(SLICE_STRUCT),
@@ -1398,10 +1398,6 @@ fn slice_reject_messages_render() {
         SLICE_STRUCT.render("P"),
         "type 'P' does not support slicing: a slice cannot be passed to \
          '__getitem__' / '__setitem__' yet (no slice objects, #1391)"
-    );
-    assert_eq!(
-        SLICE_RANGE.render("range"),
-        "slicing a range is not supported yet: build a list first (`list(r)[a:b]`) (#2662)"
     );
     assert_eq!(
         SLICE_SET_IMMUTABLE.render("str"),

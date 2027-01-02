@@ -19,7 +19,10 @@ amended by decisions/lang/2668-view-index-slice-iter.md (#2668, #2670, #2676,
 #2677). The byte / list mutation cells were amended by #2669 (`del b[i]`),
 #2671 (bytearray and array slice store), #2682 / #2685 (array region stores
 through a slice axis or a partial integer index) and #2683 (the slice-`del`
-row).
+row). The range slice cell and the advanced-subscript stores were amended by
+#2662 (`r[a:b:k]` is a range), #2686 / #2689 / #2690 / #2691 (every store
+through an index array or a mask is one advanced selection) and #2696 (a
+slice-expression index part is a value).
 
 ## Decision
 
@@ -111,7 +114,7 @@ constant index and a dunder argument are left to assignability in code.
 | `Str` / `Bytes` | codepoint `char` / byte `int64` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
 | `ByteArray` | `zap_bytearray_get` | `zap_bytearray_set` | `zap_bytearray_del_at` (#2669) |
 | `Range` | `zap_range_get` | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
-| `Array` | scalar or rank-reduced view (int / mask / gather / axes) | element store, scatter, or a region store through the read's view (a slice axis or a partial integer index, #2682 / #2685) | **Reject** ZAP4024 |
+| `Array` | scalar or rank-reduced view (int / mask / gather / axes) | element store, a region store through the read's view (a slice axis or a partial integer index, #2682 / #2685), or an advanced-selection store (an index array or a mask among the parts, #2686) | **Reject** ZAP4024 |
 | `Tuple` | constant field (ZAP4050 / ZAP4051 in code) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 |
 | `Struct` / `Exception` | `__getitem__`, else **Reject** ZAP4071 | `__setitem__`, else **Reject** ZAP4071 | `__delitem__`, else **Reject** ZAP4071 |
 | `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 | **Reject** ZAP4102 |
@@ -155,13 +158,13 @@ table.
 | `Array` | a view: `zap_array_slice` (1-D unit) or `zap_array_slice_axis` | a region store through the `zap_array_slice_axis` view (#2671) | **Reject** ZAP4024 (fixed shape) |
 | `Tuple` | the kept fields, chosen at compile time (constant bounds, ZAP4051) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
 | `StrView` / `BytesView` | `Unit`: a sub-view (`v.view(lo, hi)`); `Stepped`: an owned `str` / `bytes` copy (#2670) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
-| `Range` | **Reject** ZAP4024 (not supported yet, #2662) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
+| `Range` | `zap_range_slice`: a new `range` (#2662) | **Reject** ZAP4024 (immutable) | **Reject** ZAP4024 (immutable) |
 | `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 | **Reject** ZAP4102 |
 | `Struct` / `Exception` | **Reject** ZAP4071 (no slice objects, #1391) | **Reject** ZAP4071 | **Reject** ZAP4071 |
 | `Deque` / `Dict` / `Set` / `OSet` / `Heap` / `Scalar` / `Fn` / `Chan` / `Handle` / `Other` | **Reject** ZAP4024 | **Reject** ZAP4024 | **Reject** ZAP4024 |
 | `Iface` / `Dynamic` | `Defer` | `Defer` | `Defer` |
 
-The `str`, `bytes`, `bytearray`, list and array strategies raise a catchable
+The `str`, `bytes`, `bytearray`, list, array and range strategies raise a catchable
 `ValueError` on a zero step at run time. A fixed tuple's slice needs constant
 bounds, because its result type depends on them. It is typed and lowered from
 one function, `cap::static_slice_indices`, which uses Python's
@@ -186,9 +189,41 @@ builds and writes through it. `zap_array_assign_scalar` fills it, and
 NumPy's message on a mismatch and snapshotting the value first, so an
 overlapping value reads the old elements. The region never changes shape.
 Sema decides region versus scalar slot from the index syntax and the array's
-rank, and takes a numeric scalar or an array value (ZAP4001 otherwise). An
-index array combined with other axes has no store lowering yet (ZAP4024 at the
-index array).
+rank, and takes a numeric scalar or an array value (ZAP4001 otherwise).
+
+A store through an advanced subscript, one with an index array or a mask
+among its parts (`a[ix] = v`, `a[mk] = v`, `m[ix, 0:1] = v`, `m[0, ix] = v`,
+`m[ix, jx] = v`, `m[:, mk] = v`, and the `OP=` and chained forms), is ONE
+advanced selection (#2686, #2689, #2690). Lowering resolves the subscript into
+the per-axis spec and index-array list that the `zap_array_fancy` read of the
+same subscript builds (`fancy_select`), so a store writes exactly the elements
+that read returns, in the same order. A mask part's shape is checked against
+the axes it consumes (IndexError, #2691) before `zap_array_nonzero_axis`
+expands it. `zap_array_fancy_assign_scalar` fills the selection, and
+`zap_array_fancy_assign_array` broadcasts a value array to the selection's
+shape (NumPy's `shape mismatch: value array of shape (3,) could not be
+broadcast to indexing result of shape (2,2)` ValueError). Both check every
+index before they write anything (NumPy's `index 5 is out of bounds for axis 0
+with size 3` IndexError), snapshot the value so that an overlapping value
+reads the old elements, write a duplicate index in order (the last write
+wins), and cast to the target dtype as a region store does. An `OP=` reads the
+selection once (a copy, so a duplicate index is combined once), combines, and
+writes back through the same spec. Each index is evaluated exactly once. The
+per-kind `zap_array_scatter_*` and `zap_array_mask_assign_*` kernels are gone.
+A lone index array or mask READ keeps its `zap_array_take` /
+`zap_array_mask_select` fast path. Sema takes the region store's values. A
+subscript part that is a slice EXPRESSION (`ix[0:1]`) is an ordinary value:
+only a `SliceSpec` is an axis slice (#2696).
+
+A range slice (#2662) is a new `range`, as in CPython (`range(10)[2:8:2]` is
+`range(2, 8, 2)`), not a list: the slice is resolved against `len(r)` like
+every sequence slice, and the result is `range(r.start + i0 * r.step,
+r.start + i1 * r.step, r.step * k)` (CPython's `compute_slice`). A zero step
+raises ValueError. The runtime `ZapRange` keeps the written `stop`, so a range
+renders as CPython's `range(start, stop[, step])` (#2692). It is int64-bounded:
+a range longer than int64 (as for `len`), or a result bound or step outside
+int64, raises OverflowError where CPython would return a range with big-int
+bounds.
 
 ### The iteration row (CAP-4)
 

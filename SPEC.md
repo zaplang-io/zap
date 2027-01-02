@@ -749,8 +749,14 @@ arithmetic sequence. For example, `auto evens = range(0, 10, 2)` supports
 `len(evens)`, `evens[-1]`, and `for x in evens` without materializing a list.
 Subscripts yield `int64`. An out-of-range subscript raises `IndexError`, a
 zero step raises `ValueError`, and a length exceeding `int64` raises
-`OverflowError` when an operation needs the length. See the
-[range value decision](decisions/lang/1872-range-values.md).
+`OverflowError` when an operation needs the length. A slice `r[a:b:k]` is a
+new `range`, as in CPython (`range(10)[2:8:2]` is `range(2, 8, 2)`, #2662):
+the slice resolves against `len(r)` like every sequence slice, a zero step
+raises `ValueError`, and a result bound or step outside `int64` raises
+`OverflowError`. A range renders as `range(start, stop[, step])` in `print`,
+`str`, `repr` and f-strings (#2692). See the
+[range value decision](decisions/lang/1872-range-values.md) and
+[the capability table](decisions/lang/2637-capability-table.md).
 
 **Iteration protocol (D-0048):** `for x in obj` desugars to `it = obj.__iter__();
 while (v, ok) = it.__next__(); ok: ...`. A user type is iterable by defining
@@ -2196,7 +2202,7 @@ longer-term N-D design in `design/0002-arrays.md`.
 | Linear algebra | `a @ b` (matrix multiply, PEP 465) / `dot(a, b)` / in-place `a @= b` on 1-D & 2-D arrays: 1-D·1-D → scalar dot, 2-D·2-D → matrix, mixed → vector |
 | Shape ops | `a.reshape(d…)` and `a.transpose()` / `a.T` are views; `a.flatten()` is a 1-D copy; `concatenate([…], axis=)` / `stack([…], axis=)` build new arrays |
 | Masks | Element-wise comparisons `a > 3` / `a == b` give an `array[bool]`; combine with `&` `\|` `^` `~`. An array in a boolean context (`if a:`, `and`/`or`, `lo < a < hi`) raises — use `.any()`/`.all()` (follow-up) or a mask |
-| Advanced indexing | `a[mask]` (boolean) and `a[idx]` (integer array) gather a fresh **copy**; `a[mask]=`/`a[idx]=` scatter. Multiple index arrays and mixed `a[1:3, idx]` broadcast and follow NumPy's transpose rule. Out-of-bounds → `IndexError` |
+| Advanced indexing | `a[mask]` (boolean) and `a[idx]` (integer array) gather a fresh **copy**; `a[mask]=`/`a[idx]=`/`m[idx, 0:1]=` write the selected elements with NumPy broadcasting (#2686). Multiple index arrays and mixed `a[1:3, idx]` broadcast and follow NumPy's transpose rule. Out-of-bounds → `IndexError` |
 | Selection | `where(cond, x, y)` picks element-wise with broadcasting (`x`/`y` may be scalars); `where(cond)` returns the index arrays of the true cells |
 
 Mixed array dtypes promote by NumPy NEP-50 (a float operand forces the widest
@@ -2470,10 +2476,10 @@ the truth value of a multi-element array is ambiguous, an array in a boolean
 context — `if a:`, `a and b`, `not a`, or a chained `lo < a < hi` — raises a
 catchable `ValueError`. A mask indexes: `a[mask]` applies to the leading axes and
 returns a fresh 1-D (or rank-reduced) **copy** of the selected elements, and
-`a[mask] = v` scatters a scalar or array of values in place. Integer-array
+`a[mask] = v` writes the selected elements in place. Integer-array
 indexing `a[idx]` gathers along axis 0 (result shape `idx.shape + a.shape[1:]`, a
 copy; negative indices wrap, out-of-bounds raises `IndexError`), and `a[idx] = v`
-scatters (duplicate indices resolve last-write-wins). A multi-axis subscript may
+writes the gathered elements (duplicate indices resolve last-write-wins). A multi-axis subscript may
 mix scalars, slices, and index arrays (`a[1:3, idx]`, `a[i, j]`): the index
 arrays broadcast together and the result follows NumPy's layout rule (the
 broadcast axes sit at the advanced block when its axes are contiguous, else at
@@ -2485,8 +2491,7 @@ A bare `array[T]` type annotation denotes a rank-1 array; N-D values arise
 through inference (`auto`). List-variable/iterable `array[T]` construction,
 a fully dynamic-rank (runtime-tuple) constructor shape, element-wise unary
 negation and integer-array (non-mask) bitwise operations, floor division
-`//`/modulo `%`, `keepdims` reductions, assigning through an index array
-combined with other axes (`m[ix, 0:1] = v`), and explicit N-D type annotations
+`//`/modulo `%`, `keepdims` reductions, and explicit N-D type annotations
 are unsupported. Semantic or lowering diagnostics reject these forms.
 
 A **region store** writes through the view a read of the same subscript builds
@@ -2498,6 +2503,19 @@ A shape that does not broadcast raises a catchable `ValueError`. Values cast to
 the target dtype: a float truncates into an integer dtype, and a bool is
 `v != 0`. The value is read in full before the store, so `a[1:] = a[:-1]`
 shifts correctly. A list value is a compile error: wrap it as `array[T](xs)`.
+
+An **advanced-index store** (#2686, #2689, #2690) writes through any subscript
+with an index array or a mask among its parts: `a[idx] = v`, `a[mask] = v`,
+`m[idx, 0:1] = v`, `m[0, idx] = v`, `m[idx, jdx] = v`, `m[:, mask] = v`, and
+their `OP=` forms. It writes exactly the elements a read of the same subscript
+selects, in the same order. A scalar fills them, and an array broadcasts to
+the selection's shape (a mismatch raises `ValueError`). Every index is checked
+before anything is written (`IndexError`), and a mask must match the axes it
+consumes (`IndexError`, #2691). The value is read in full first, a duplicate
+index is written in order (the last write wins), and values cast as for a
+region store. `a[idx] += v` reads the selection once, so a duplicate index is
+combined once, as in NumPy. A slice of an index array used as an index
+(`a[idx[0:2]]`) is that index array (#2696).
 
 ```python
 auto a = array[f64]([1, 2, 3])

@@ -4652,29 +4652,9 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into()],
             Some(p.into()),
         );
-        self.declare_rt(
-            "zap_array_mask_assign_scalar",
-            &[p.into(), p.into(), i.into(), f.into(), i.into()],
-            None,
-        );
-        self.declare_rt(
-            "zap_array_mask_assign_array",
-            &[p.into(), p.into(), p.into()],
-            None,
-        );
-        // Fancy integer-array indexing (#510, D-0175): gather along axis 0 and
-        // the matching scatter assignments.
+        // Fancy integer-array indexing (#510, D-0175): gather along axis 0.
+        // A store through an index array is an advanced selection (#2686).
         self.declare_rt("zap_array_take", &[p.into(), p.into()], Some(p.into()));
-        self.declare_rt(
-            "zap_array_scatter_scalar",
-            &[p.into(), p.into(), i.into(), f.into(), i.into()],
-            None,
-        );
-        self.declare_rt(
-            "zap_array_scatter_array",
-            &[p.into(), p.into(), p.into()],
-            None,
-        );
         // Region stores through a basic-index view (#2671, #2682, #2685):
         // `view = scalar` (value as i64 + f64 words and an is-float flag) and
         // `view = array` (NumPy broadcast; a shape mismatch raises ValueError).
@@ -4705,6 +4685,33 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             "zap_array_fancy",
             &[p.into(), p.into(), i.into(), p.into()],
             Some(p.into()),
+        );
+        // Stores through an advanced subscript (#2686): (array, spec, ndim,
+        // index arrays) plus a scalar (i64 + f64 words and an is-float flag)
+        // or a value array (NumPy broadcast). Both raise IndexError /
+        // ValueError. A mask part's shape check raises IndexError.
+        self.declare_rt(
+            "zap_array_fancy_assign_scalar",
+            &[
+                p.into(),
+                p.into(),
+                i.into(),
+                p.into(),
+                i.into(),
+                f.into(),
+                i.into(),
+            ],
+            None,
+        );
+        self.declare_rt(
+            "zap_array_fancy_assign_array",
+            &[p.into(), p.into(), i.into(), p.into(), p.into()],
+            None,
+        );
+        self.declare_rt(
+            "zap_array_mask_axes_check",
+            &[p.into(), p.into(), i.into()],
+            None,
         );
         // Constructors (#504, D-0167): zeros/ones/full fill a `new_nd` result via
         // `fill_i`/`fill_f` (value as an i64 or f64 ABI word); arange/linspace

@@ -13090,6 +13090,7 @@ impl<'a> FnLower<'a> {
                             | Ty::Heap(_)
                             | Ty::Deque(_)
                             | Ty::Bytes
+                            | Ty::Range
                     ) || vt == Ty::Complex
                         || vt == Ty::Bigint
                         || vt.is_float()
@@ -13117,6 +13118,8 @@ impl<'a> FnLower<'a> {
                         //   * `bytes` renders its CPython `b'…'` repr (#2178),
                         //     the same as `str(bytes)`/`repr(bytes)` — so
                         //     `print(b"ab")` is `b'ab'`, not the decoded text.
+                        //   * a `range` renders `range(0, 10, 2)` (#2662), not
+                        //     its pointer as an integer.
                         // `int`/`str` already print correctly natively (and a
                         // bare top-level string stays UNQUOTED), so they stay on
                         // the raw path below.
@@ -23203,6 +23206,12 @@ impl<'a> FnLower<'a> {
             (SliceGetStrategy::StrCodepoints, Ty::Ptr) => {
                 self.emit_seq_slice(bv, "zap_str_slice", Ty::Ptr, lo, hi, step)
             }
+            // A `range` slice -> a new `range` (#2662), CPython's
+            // `compute_slice`: a zero step raises a catchable `ValueError`, a
+            // result bound outside int64 an `OverflowError`.
+            (SliceGetStrategy::RangeSub, Ty::Range) => {
+                self.emit_seq_slice(bv, "zap_range_slice", Ty::Range, lo, hi, step)
+            }
             (SliceGetStrategy::BytesBytes, Ty::Bytes) => {
                 self.emit_seq_slice(bv, "zap_bytes_slice", Ty::Bytes, lo, hi, step)
             }
@@ -23497,13 +23506,16 @@ impl<'a> FnLower<'a> {
                 // (#510, D-0175): a single array subscript scatters into the
                 // target's storage. Detected by lowering the lone subscript once;
                 // a scalar integer index keeps the existing single-slot store.
-                if !matches!(
-                    index,
-                    Expr::Tuple(..) | Expr::Slice { .. } | Expr::SliceSpec { .. }
-                ) {
+                // A slice expression index (`a[ix[0:1]] = v`) is a value
+                // (#2696); only a `SliceSpec` is a bare axis slice.
+                if !matches!(index, Expr::Tuple(..) | Expr::SliceSpec { .. }) {
                     let (iv, it) = self.expr(index)?;
+                    // A lone index array or mask is an advanced selection
+                    // (#2686), NumPy-broadcast like `m[ix, 0:1] = v`.
                     if let Ty::Array(idt, ind) = it {
-                        return self.lower_array_advanced_assign(bv, d, ndim, iv, idt, ind, value);
+                        let sel = self.fancy_select(bv, ndim, vec![IdxPart::Adv(iv, idt, ind)])?;
+                        let (v, vt) = self.expr(value)?;
+                        return self.fancy_assign(sel, v, vt);
                     }
                     self.cap_check_index(store, IndexPos::ArrayAxes, it, index)?;
                     if it.int_width().is_none() {
@@ -23536,6 +23548,11 @@ impl<'a> FnLower<'a> {
                     ArrayStoreTarget::Region(view, _) => {
                         let (v, vt) = self.expr(value)?;
                         return self.array_region_assign(view, v, vt);
+                    }
+                    // `m[ix, 0:1] = v`, `m[0, ix] = v` (#2686).
+                    ArrayStoreTarget::Fancy(sel) => {
+                        let (v, vt) = self.expr(value)?;
+                        return self.fancy_assign(sel, v, vt);
                     }
                 };
                 let (v, vt) = self.expr(value)?;
@@ -23772,6 +23789,16 @@ impl<'a> FnLower<'a> {
                         let (rhs, rt) = self.expr(value)?;
                         let (res, rty) = self.aug_combine(op, view, Ty::Array(d, rank), rhs, rt)?;
                         return self.array_region_assign(view, res, rty);
+                    }
+                    // `a[ix] += v`, `a[mk] += v`, `m[ix, 0:1] += v` (#2686):
+                    // NumPy's `a[sel] = a[sel] + v`. The selection is read
+                    // once (a copy, so a duplicate index is combined once),
+                    // combined, and written back through the same selection.
+                    ArrayStoreTarget::Fancy(sel) => {
+                        let (cur, cty) = self.fancy_read(sel, d);
+                        let (rhs, rt) = self.expr(value)?;
+                        let (res, rty) = self.aug_combine(op, cur, cty, rhs, rt)?;
+                        return self.fancy_assign(sel, res, rty);
                     }
                 };
                 let cur = self.new_value(d.ty());
@@ -24162,6 +24189,8 @@ impl<'a> FnLower<'a> {
                     ArrayStoreTarget::Region(view, _) => {
                         return self.array_region_assign(view, v, vt);
                     }
+                    // A chained advanced-selection store (#2686).
+                    ArrayStoreTarget::Fancy(sel) => return self.fancy_assign(sel, v, vt),
                 };
                 if vt.int_width().is_none() && !vt.is_float() {
                     return Err(err("array element assignment requires a numeric scalar"));

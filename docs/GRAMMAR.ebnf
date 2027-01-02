@@ -88,7 +88,10 @@
    overloads take a positional Generator handle. Existing productions apply.
 
    Range values (#1872) use the existing call, declaration and subscript
-   forms: auto evens = range(0, 10, 2) followed by evens[-1].
+   forms: auto evens = range(0, 10, 2) followed by evens[-1]. A range slice
+   (#2662, evens[1:3], evens[::-1]) is the existing slice form, and a store
+   through an advanced subscript (#2686, m[ix, 0:1] = v) is the existing
+   subscript assignment target; neither adds a production.
 
    Time parity (#1881) uses the existing qualified call and attribute forms.
    time.gmtime([secs]), time.strftime(fmt [, struct_time]), time.strptime(text

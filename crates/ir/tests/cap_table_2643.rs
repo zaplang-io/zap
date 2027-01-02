@@ -384,11 +384,6 @@ fn load_reject_cells_are_located_errors() {
             &["possibly-None", "Optional[str]"][..],
         ),
         (
-            "auto r = range(10)",
-            "r",
-            &["range", "not supported yet"][..],
-        ),
-        (
             "dict[str, int64] d = {\"a\": 1}",
             "d",
             &["cannot be sliced"][..],
