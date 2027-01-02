@@ -58,6 +58,45 @@ impl<'a> FnLower<'a> {
         Ok(self.load(slot, Ty::Ptr))
     }
 
+    /// An exception value (#2070): `str(e)` / `print(e)` / an f-string render
+    /// its message (Python's `str(exc)`); `repr(e)` renders
+    /// `Class('message')` with the *dynamic* class (#2463), so a `ValueError`
+    /// held as `Exception` renders `ValueError('bad')`, as in Python.
+    fn render_exception(&mut self, v: Value, mode: RenderMode) -> Result<Value, LowerError> {
+        let msg = self.exc_message(v);
+        if !matches!(mode, RenderMode::Repr) {
+            return Ok(msg);
+        }
+        let quoted = self.render_value(msg, Ty::Ptr, RenderMode::Repr)?;
+        let class = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(class),
+            func: "zap_exception_type_name".to_string(),
+            args: vec![v],
+        });
+        let lparen = self.strconst("(");
+        let open = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(open),
+            func: "zap_str_concat".to_string(),
+            args: vec![class, lparen],
+        });
+        let close = self.strconst(")");
+        let a = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(a),
+            func: "zap_str_concat".to_string(),
+            args: vec![open, quoted],
+        });
+        let b = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(b),
+            func: "zap_str_concat".to_string(),
+            args: vec![a, close],
+        });
+        Ok(b)
+    }
+
     /// The single value-rendering protocol (#274, D-0124). `mode` selects the
     /// Python `str`/`repr` distinction, which affects ONLY leaf string/char/bytes
     /// values: in `Str` mode a bare string renders unquoted (top-level
@@ -159,40 +198,13 @@ impl<'a> FnLower<'a> {
                 // render its message (Python's `str(exc)`); `repr(e)` renders
                 // `Class('message')`.
                 if self.exc_view_class(Ty::Struct(sid)).is_some() {
-                    let msg = self.exc_message(v);
-                    if !matches!(mode, RenderMode::Repr) {
-                        return Ok(msg);
+                    let render = |b: &mut Self| b.render_exception(v, mode);
+                    // An exception variable can hold `None` (D-0014); its
+                    // message and class must not be read through null (#2572).
+                    if self.is_fresh_heap_struct(v) {
+                        return render(self);
                     }
-                    let quoted = self.render_value(msg, Ty::Ptr, RenderMode::Repr)?;
-                    // The *dynamic* class (#2463): a `ValueError` held as
-                    // `Exception` renders `ValueError('bad')`, as in Python.
-                    let class = self.new_value(Ty::Ptr);
-                    self.emit(Inst::Call {
-                        dest: Some(class),
-                        func: "zap_exception_type_name".to_string(),
-                        args: vec![v],
-                    });
-                    let lparen = self.strconst("(");
-                    let open = self.new_value(Ty::Ptr);
-                    self.emit(Inst::Call {
-                        dest: Some(open),
-                        func: "zap_str_concat".to_string(),
-                        args: vec![class, lparen],
-                    });
-                    let close = self.strconst(")");
-                    let a = self.new_value(Ty::Ptr);
-                    self.emit(Inst::Call {
-                        dest: Some(a),
-                        func: "zap_str_concat".to_string(),
-                        args: vec![open, quoted],
-                    });
-                    let b = self.new_value(Ty::Ptr);
-                    self.emit(Inst::Call {
-                        dest: Some(b),
-                        func: "zap_str_concat".to_string(),
-                        args: vec![a, close],
-                    });
-                    return Ok(b);
+                    return self.render_nullable(v, render);
                 }
                 let iid = self.ctx.iid_of_fat_sid(sid);
                 let render = |b: &mut Self| match iid {

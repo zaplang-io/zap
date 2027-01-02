@@ -11,3 +11,9 @@ None None [None, debug]
 assertion failed: None
   assert False
 display debug
+None None Measure(number=3)
+None
+Measure(number=4)
+Point(x=5) MaybeMeasure.Nope MaybeMeasure.Has(m=Measure(number=6))
+None None <None>
+bad ValueError('bad')
