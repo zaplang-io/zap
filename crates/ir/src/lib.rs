@@ -6872,6 +6872,50 @@ def main():
         );
     }
 
+    #[test]
+    fn none_reference_struct_skips_renderer_2572() {
+        let m = lower_ok(
+            r#"struct Measure:
+    int64 number
+
+def main():
+    Measure m = None
+    print(m)
+"#,
+        );
+        let main = m.funcs.iter().find(|f| f.name == "main").unwrap();
+        let entry = &main.blocks[0];
+        let (cond, receiver) = entry
+            .insts
+            .iter()
+            .find_map(|i| match i {
+                Inst::IsNull { dest, val } => Some((*dest, *val)),
+                _ => None,
+            })
+            .expect("check for None before calling the field-wise renderer");
+        let Term::BrIf {
+            cond: test,
+            then_bb,
+            else_bb,
+        } = entry.term
+        else {
+            panic!("expected a branch on the null check");
+        };
+        assert_eq!(test, cond);
+        assert!(entry
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::StrConst { bytes, .. } if bytes == b"None")));
+        let calls_renderer = |block: &Block| {
+            block.insts.iter().any(|i| {
+                matches!(i, Inst::Call { func, args, .. } | Inst::Invoke { func, args, .. }
+                    if func == "Measure$repr$default" && args.as_slice() == [receiver])
+            })
+        };
+        assert!(!calls_renderer(&main.blocks[then_bb as usize]));
+        assert!(calls_renderer(&main.blocks[else_bb as usize]));
+    }
+
     // ---- #707 / D-0124: interface-value rendering -------------------------
 
     /// True iff `f` emits a render dispatch over an interface value (either the

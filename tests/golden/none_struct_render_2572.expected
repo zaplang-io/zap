@@ -1,0 +1,13 @@
+None
+None
+None
+<None>
+Outer(inner=None)
+[None, Measure(number=7), None]
+(None, 1)
+{'k': None}
+None Derived(number=8)
+None None [None, debug]
+assertion failed: None
+  assert False
+display debug

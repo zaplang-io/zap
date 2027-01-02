@@ -1264,6 +1264,9 @@ renders identically in both positions.
 
 **User types and containers:**
 
+- A **reference struct** whose value is `None` renders as `None` in both
+  `str` and `repr` contexts, including nested fields and elements. Rendering
+  skips field access and user-defined renderers for that value (#2572).
 - A **struct** with no renderer gets the **default field-wise form**
   `TypeName(field=value, …)` — no opt-in required; fields render recursively
   (nested structs, tuples, enums, containers, `Optional`, scalars), strings

@@ -28,6 +28,36 @@ impl<'a> FnLower<'a> {
         self.render_value(v, vt, RenderMode::Repr)
     }
 
+    /// A null interface (#2562) or reference struct (#2572) displays as
+    /// `None`. Skip dispatch entirely, including any user-defined dunder.
+    fn render_nullable(
+        &mut self,
+        v: Value,
+        render: impl FnOnce(&mut Self) -> Result<Value, LowerError>,
+    ) -> Result<Value, LowerError> {
+        let slot = self.alloca(Ty::Ptr);
+        let none_str = self.strconst("None");
+        self.store(slot, none_str);
+        let is_none = self.new_value(Ty::I1);
+        self.emit(Inst::IsNull {
+            dest: is_none,
+            val: v,
+        });
+        let some_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: is_none,
+            then_bb: join_bb,
+            else_bb: some_bb,
+        });
+        self.position(some_bb);
+        let rendered = render(self)?;
+        self.store(slot, rendered);
+        self.set_term(Term::Br(join_bb));
+        self.position(join_bb);
+        Ok(self.load(slot, Ty::Ptr))
+    }
+
     /// The single value-rendering protocol (#274, D-0124). `mode` selects the
     /// Python `str`/`repr` distinction, which affects ONLY leaf string/char/bytes
     /// values: in `Str` mode a bare string renders unquoted (top-level
@@ -164,33 +194,21 @@ impl<'a> FnLower<'a> {
                     });
                     return Ok(b);
                 }
-                if let Some(iid) = self.ctx.iid_of_fat_sid(sid) {
-                    // A `None` interface value (D-0014) renders as `None`, like
-                    // a `None` `Optional`, instead of loading the renderer slot
-                    // through a null pair (#2562).
-                    let slot = self.alloca(Ty::Ptr);
-                    let none_str = self.strconst("None");
-                    self.store(slot, none_str);
-                    let is_none = self.new_value(Ty::I1);
-                    self.emit(Inst::IsNull {
-                        dest: is_none,
-                        val: v,
-                    });
-                    let some_bb = self.new_block();
-                    let join_bb = self.new_block();
-                    self.set_term(Term::BrIf {
-                        cond: is_none,
-                        then_bb: join_bb,
-                        else_bb: some_bb,
-                    });
-                    self.position(some_bb);
-                    let rendered = self.render_iface_value(v, iid)?;
-                    self.store(slot, rendered);
-                    self.set_term(Term::Br(join_bb));
-                    self.position(join_bb);
-                    return Ok(self.load(slot, Ty::Ptr));
+                let iid = self.ctx.iid_of_fat_sid(sid);
+                let render = |b: &mut Self| match iid {
+                    Some(iid) => b.render_iface_value(v, iid),
+                    None => b.struct_to_str(sid, v, matches!(mode, RenderMode::Repr)),
+                };
+                // Tuple layouts are anonymous, outside the named struct table.
+                // A niche enum's null pointer denotes its unit variant (#706).
+                if iid.is_some()
+                    || (!self.ctx.tuples.borrow().is_tuple(sid)
+                        && self.is_nullable_ref_struct(sid)
+                        && !self.is_fresh_heap_struct(v))
+                {
+                    return self.render_nullable(v, render);
                 }
-                return self.struct_to_str(sid, v, matches!(mode, RenderMode::Repr));
+                return render(self);
             }
             // A tier-1 enum (D-0018): the qualified canonical variant name,
             // `EnumName.VARIANT`, reusing the `.name` discriminant→name chain. An
