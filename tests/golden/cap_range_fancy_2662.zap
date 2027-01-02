@@ -219,6 +219,14 @@ def c4_main():
     print(col.size, col[0])
     m[jx[1:], 1] = 0
     print(m[0, 0], m[0, 1], m[1, 0], m[1, 1])
+    # A strided index view mixed with other axes reads its own elements.
+    auto n = array[i64]([[1, 2], [3, 4], [5, 6]])
+    auto kx = array[i64]([0, 1, 2])
+    auto rows = n[kx[::-2], 0:1]
+    print(rows.shape[0], rows.shape[1], rows[0, 0], rows[1, 0])
+    n[kx[::-2], 1] += 10
+    n[kx[1::-1], 0:1] = array[i64]([[-1], [-2]])
+    print(n[0, 0], n[0, 1], n[1, 0], n[1, 1], n[2, 0], n[2, 1])
 
 
 # === case: range_render_2692 ===

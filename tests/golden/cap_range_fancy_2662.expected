@@ -70,6 +70,8 @@ IndexError boolean index did not match indexed array along axis 1; size of axis 
 1 20 30 2
 1 2
 1 0 3 4
+2 1 5 1
+-2 12 -1 4 5 16
 == case: range_render_2692 ==
 range(0, 20, 2)
 range(0, 5) range(-3, 4) range(5, 0) range(7, 8, -100)

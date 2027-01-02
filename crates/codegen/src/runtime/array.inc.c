@@ -4761,6 +4761,14 @@ static void fancy_plan_build(ZapFancyPlan *p, ZapArray *a, int64_t *spec, int64_
             klen[ax] = n;
         }
     }
+    /* An index array may be a strided view (`a[ix[::-1]]`, `m[jx[1:], 1]`); the
+     * walk below reads it with canonical row-major strides, so a strided one is
+     * compacted to a contiguous copy first. The list is the lowering's own
+     * temporary (rooted, and reused by the read and the write of an `OP=`), and
+     * the copy holds the same indices, so it replaces its entry in place. */
+    for (int64_t g = 0; g < G; g++) {
+        adv->data[g] = (int64_t)(intptr_t)zap_array_contig((void *)(uintptr_t)adv->data[g]);
+    }
     /* broadcast the advanced index arrays to shape B */
     int64_t b = 0;
     for (int64_t g = 0; g < G; g++) {
