@@ -66,14 +66,14 @@ exception or interface (a generic type variable) is `Dynamic`.
 |---|---|---|
 | `Str` | `zap_str_len_cp` (codepoints) | substring search |
 | `Bytes` | `zap_str_len` (bytes) | int byte value or `bytes` subsequence |
-| `ByteArray` | `zap_bytearray_len` | int byte value (new) |
+| `ByteArray` | `zap_bytearray_len` | int byte value (new); any bytes-like subsequence (#2700) |
 | `StrView` / `BytesView` | codepoint count / length field | substring over the borrowed bytes (new); a `bytesview` also takes an int byte value, like `bytes` (#2677) |
 | `List` | `zap_list_len` | `==` scan |
 | `VarTuple` | `zap_list_len` | `==` scan of the frozen buffer (new) |
 | `Tuple` | static arity | per-field `==` |
 | `Dict` / `Set` / `OSet` / `Heap` | runtime length | key / member probe |
 | `Deque` | runtime length | snapshot, then `==` scan |
-| `Array` | `zap_array_len` | **Reject** ZAP4072 (not supported yet, #2627) |
+| `Array` | `zap_array_len` | NumPy's `(a == x).any()` for a real scalar probe, `zap_array_contains` ([lang/2667](2667-array-in-tuple-constants.md)) |
 | `Range` | `zap_range_len` (`throws`) | O(1) `zap_range_contains` for an integer probe, `==` scan otherwise (new) |
 | `Optional` | **Reject** ZAP4102 (unwrap first) | **Reject** ZAP4102 |
 | `Struct` | `__len__`, else **Reject** ZAP4071 | `__contains__`, else iterate and `==`, else **Reject** ZAP4072 |
@@ -85,9 +85,13 @@ exception or interface (a generic type variable) is `Dynamic`.
 reported at the operand (for `in`, the right operand) with the source type name
 (`Ty::display()`), never a mangled ZIR name. A literal `None` operand is the
 `None` scalar. The `in` strategies keep their element-probe rules (a set probe
-must convert to the element type, a `str` / `strview` needs a text probe, `bytes`
-an int or `bytes`, `bytearray` an int, `range` a number), reported at the whole
-expression with ZAP4021.
+must convert to the element type, a `str` / `strview` needs a text probe,
+`range` a number), reported at the whole expression with ZAP4021. The
+byte-like and array probe rules are a table cell of their own since #2667 /
+#2700, `contains_probe_cap(strategy, ProbeShape)`: `bytes`, `bytearray` and
+`bytesview` take an int or `bool` byte value (outside 0..=255 raises
+`ValueError`, #2679) or any bytes-like subsequence, and `array` takes a real
+scalar ([lang/2667](2667-array-in-tuple-constants.md)).
 
 A tier-1 enum that declares `__len__` / `__contains__` / `__iter__` is left to
 lowering (`Defer` in sema), which reports a located error: whether such a dunder
@@ -166,7 +170,9 @@ table.
 
 The `str`, `bytes`, `bytearray`, list, array and range strategies raise a catchable
 `ValueError` on a zero step at run time. A fixed tuple's slice needs constant
-bounds, because its result type depends on them. It is typed and lowered from
+bounds, because its result type depends on them. A bound (and a fixed-tuple
+index) is any constant the shared folder `cap::const_tuple_int` folds, since
+#2672 / #2699 ([lang/2667](2667-array-in-tuple-constants.md)). It is typed and lowered from
 one function, `cap::static_slice_indices`, which uses Python's
 `PySlice_AdjustIndices` rules, so the two stages cannot pick different fields.
 A zero step there is a compile error (ZAP4024). A struct's `__getitem__` takes

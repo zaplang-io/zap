@@ -29,8 +29,8 @@ def c0_main():
 # === case: view_in_int_2677 ===
 # `int in bytesview` is a byte-value probe over the window only (like
 # `int in bytes`); a `bytes` / `bytesview` probe is still a subsequence search.
-# A probe outside 0..=255 is False, as for Zap `bytes` today (CPython raises
-# ValueError for both; tracked separately).
+# A probe outside 0..=255 raises ValueError, as for `bytes` (#2679; pinned by
+# the cap_membership_2667 golden).
 
 
 def c1_main():
@@ -38,7 +38,7 @@ def c1_main():
     bytesview w = raw.view(2, 9)
     print(108 in w, 104 in w, 100 in w, 32 in w)
     print(104 not in w, 108 not in w)
-    print(0 in w, 255 in w, 256 in w, -1 in w)
+    print(0 in w, 255 in w, 0 not in w)
     uint8 o = 111
     int32 r = 114
     int64 n = 119

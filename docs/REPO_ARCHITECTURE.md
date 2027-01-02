@@ -104,7 +104,10 @@ limits bound type growth in the worklists and the number of lowering rounds.
   (`slice_get_cap` / `slice_set_cap`, #2643, keyed by container `Shape`,
   `SliceForm` (unit window or stepped) and the `IndexShape` of each written
   bound: the container half, then `slice_bound_cap`; a fixed tuple's kept
-  fields come from `static_slice_indices`, shared by both stages);
+  fields come from `static_slice_indices`, and a fixed tuple's index or slice
+  bound is folded by `const_tuple_int` / `static_tuple_index` (#2672, #2699),
+  all shared by both stages; the byte-like and array `in` probe rule is
+  `contains_probe_cap`, keyed by strategy and `ProbeShape`, #2667 / #2700);
   iteration (`iter_cap`, #2644: one `IterStrategy` for statement `for`,
   comprehensions / generator expressions and every builtin that consumes an
   iterable, with `IterStrategy::elem` naming where the element type comes

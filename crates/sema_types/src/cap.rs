@@ -305,6 +305,9 @@ pub enum ContainsStrategy {
     IterateCompare,
     /// An exception container stands for its message (#2070).
     ExcMessage,
+    /// A numeric `array` of any rank (#2667): NumPy's `(a == x).any()`, one
+    /// `zap_array_contains` scan over every element for a real scalar probe.
+    ArrayScan,
 }
 
 const IN_OPTIONAL: Reject = Reject {
@@ -324,12 +327,6 @@ const IN_NOT_CONTAINER: Reject = Reject {
     template: "argument of type {ty} is not a container: 'in' needs a str, bytes, \
                bytearray, list, tuple, dict, set, oset, heap, deque, range, or a type \
                defining '__contains__' / '__iter__'",
-};
-
-const IN_ARRAY: Reject = Reject {
-    code: ErrorCode::ZAP4072,
-    template: "'in' on {ty} is not supported yet: compare element-wise and \
-               reduce (`any(x == v for v in a)`) (#2627)",
 };
 
 /// The `in` row. `has_contains_dunder` / `iterable` are the stage's answers for
@@ -361,12 +358,261 @@ pub fn contains_cap(
         Shape::Struct if iterable => Cap::Lower(IterateCompare),
         Shape::Struct => Cap::Reject(IN_STRUCT),
         Shape::Optional => Cap::Reject(IN_OPTIONAL),
-        Shape::Array => Cap::Reject(IN_ARRAY),
+        Shape::Array => Cap::Lower(ArrayScan),
         Shape::Scalar | Shape::Fn | Shape::Chan | Shape::Handle | Shape::Other => {
             Cap::Reject(IN_NOT_CONTAINER)
         }
         Shape::Iface | Shape::Dynamic => Cap::Defer,
     }
+}
+
+/// The shape of the probe `x` in `x in c`, for the strategies whose probe
+/// rule is part of the table ([`contains_probe_cap`]): the byte-like
+/// containers and `array`. Every other strategy checks its probe in code
+/// (assignability to an element or key type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProbeShape {
+    /// A fixed-width integer or an untyped integer literal (not `bigint`).
+    Int,
+    /// `bool`: the integer 0 or 1.
+    Bool,
+    /// A float (`float64`, `float32`, an untyped float literal).
+    Float,
+    /// `bytes`, `bytearray` or `bytesview`.
+    BytesLike,
+    /// A numeric `array` of any rank.
+    Array,
+    /// Anything else: `str`, `char`, `complex`, `bigint`, a collection, ...
+    Other,
+    /// Not decidable from the shape (`py`, `Any`, a type variable, an earlier
+    /// error). Never rejected here.
+    Dynamic,
+}
+
+impl ProbeShape {
+    /// Every probe shape, in declaration order. The generated grid iterates it.
+    pub const ALL: [ProbeShape; 7] = [
+        ProbeShape::Int,
+        ProbeShape::Bool,
+        ProbeShape::Float,
+        ProbeShape::BytesLike,
+        ProbeShape::Array,
+        ProbeShape::Other,
+        ProbeShape::Dynamic,
+    ];
+}
+
+/// What a byte-like or array `in` does with an accepted probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeUse {
+    /// A byte-value scan (#1355, #2641, #2677). An integer outside 0..=255
+    /// raises `ValueError: byte must be in range(0, 256)` before the scan,
+    /// as CPython does (#2679); a `bool` or `uint8` is always in range.
+    ByteValue,
+    /// A subsequence search over the probe's bytes (#2700); the empty probe
+    /// is always found.
+    Subsequence,
+    /// A real scalar compared with every array element by `==` after numeric
+    /// promotion (#2667).
+    ArrayScalar,
+    /// Decided after specialization.
+    Dynamic,
+}
+
+const PROBE_NOT_BYTE: &str = "requires an int or bool (a byte value) or bytes, bytearray \
+                              or a bytesview (a subsequence) on the left";
+
+/// Why the probe rule rejected, rendered by each stage with the container
+/// and the probe's type name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeReject {
+    /// A byte-like container probed with something that is neither a byte
+    /// value nor bytes-like.
+    NotByte,
+    /// An array probed with a non-real scalar.
+    NotReal,
+    /// An array probed with an array: NumPy's element-wise `(a == b).any()`
+    /// is not `in` here.
+    ArrayProbe,
+}
+
+impl ProbeReject {
+    /// The ZAP4021 message for container `kind` (`bytes`, `bytearray`,
+    /// `bytesview`, `array`) and probe type `found`.
+    pub fn render(self, kind: &str, found: &str) -> String {
+        match self {
+            ProbeReject::NotByte => format!("'in <{kind}>' {PROBE_NOT_BYTE}, found {found}"),
+            ProbeReject::NotReal => format!(
+                "'in <array>' requires a real number or bool on the left (`x in a` is \
+                 `(a == x).any()`), found {found}"
+            ),
+            ProbeReject::ArrayProbe => format!(
+                "'in <array>' does not take an array on the left (found {found}): compare \
+                 element-wise (`a == b`) and reduce with `any(...)`"
+            ),
+        }
+    }
+}
+
+/// The probe rule of the byte-like and array `in` strategies (#2667, #2679,
+/// #2700). `None` for every other strategy: its probe is checked in code.
+pub fn contains_probe_cap(
+    strategy: ContainsStrategy,
+    probe: ProbeShape,
+) -> Option<Result<ProbeUse, ProbeReject>> {
+    use ContainsStrategy as C;
+    use ProbeShape as P;
+    Some(match strategy {
+        C::BytesProbe | C::ByteArrayScan | C::BytesViewProbe => match probe {
+            P::Int | P::Bool => Ok(ProbeUse::ByteValue),
+            P::BytesLike => Ok(ProbeUse::Subsequence),
+            P::Dynamic => Ok(ProbeUse::Dynamic),
+            P::Float | P::Array | P::Other => Err(ProbeReject::NotByte),
+        },
+        C::ArrayScan => match probe {
+            P::Int | P::Bool | P::Float => Ok(ProbeUse::ArrayScalar),
+            P::Array => Err(ProbeReject::ArrayProbe),
+            P::Dynamic => Ok(ProbeUse::Dynamic),
+            P::BytesLike | P::Other => Err(ProbeReject::NotReal),
+        },
+        _ => return None,
+    })
+}
+
+/// The probe shape of a source type (#2667, #2700). `is_type_var` answers
+/// whether a `Named` type is a type variable (decided after specialization).
+pub fn sema_probe_shape(ty: &crate::Ty, is_type_var: impl Fn(&str) -> bool) -> ProbeShape {
+    use crate::Ty as T;
+    match ty {
+        T::Int64
+        | T::Int32
+        | T::Int16
+        | T::Int8
+        | T::Uint8
+        | T::Uint16
+        | T::Uint32
+        | T::Uint64
+        | T::Usize
+        | T::UntypedInt => ProbeShape::Int,
+        T::Bool => ProbeShape::Bool,
+        T::Float64 | T::Float32 | T::UntypedFloat => ProbeShape::Float,
+        T::Bytes | T::ByteArray | T::BytesView => ProbeShape::BytesLike,
+        T::Array(..) => ProbeShape::Array,
+        T::Unknown | T::Py | T::Any => ProbeShape::Dynamic,
+        T::Named(n, _) if is_type_var(n) => ProbeShape::Dynamic,
+        _ => ProbeShape::Other,
+    }
+}
+
+// --- fixed-tuple constants (#2672, #2699) ---------------------------------
+
+/// The compile-time value of a fixed tuple's index `t[k]` or slice bound
+/// `t[lo:hi:step]` (#2672, #2699). A tuple is heterogeneous, so the position
+/// decides the result type; both stages call this one folder so they cannot
+/// disagree. It folds, with Python's integer semantics:
+///
+/// - an integer literal (any radix, `_` separators) that fits `int64`;
+/// - `True` / `False` (1 / 0);
+/// - unary `-` / `+`;
+/// - `+ - * // % **` over folded operands (floor division and modulo round
+///   toward negative infinity; a zero divisor, a negative exponent or an
+///   `int64` overflow does not fold);
+/// - `len(name)` where `len_of(name)` is the arity of a fixed-tuple binding.
+///
+/// Everything else (a variable, a call, a shift, ...) is not a constant.
+/// The comptime evaluator (#1250) runs after sema, so it is not consulted.
+pub fn const_tuple_int(
+    e: &zapc_syntax::ast::Expr,
+    len_of: &dyn Fn(&str) -> Option<usize>,
+) -> Option<i64> {
+    use zapc_syntax::ast::{ArgSpread, BinOp, Expr, UnOp};
+    match e {
+        Expr::Int(s, _) => int_literal_value(s),
+        Expr::Bool(b, _) => Some(i64::from(*b)),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => const_tuple_int(expr, len_of)?.checked_neg(),
+        Expr::Unary {
+            op: UnOp::Pos,
+            expr,
+            ..
+        } => const_tuple_int(expr, len_of),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let a = const_tuple_int(lhs, len_of)?;
+            let b = const_tuple_int(rhs, len_of)?;
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::FloorDiv => {
+                    let q = a.checked_div(b)?;
+                    if a % b != 0 && ((a < 0) != (b < 0)) {
+                        q.checked_sub(1)
+                    } else {
+                        Some(q)
+                    }
+                }
+                BinOp::Mod => {
+                    let r = a.checked_rem(b)?;
+                    if r != 0 && ((r < 0) != (b < 0)) {
+                        r.checked_add(b)
+                    } else {
+                        Some(r)
+                    }
+                }
+                BinOp::Pow => a.checked_pow(u32::try_from(b).ok()?),
+                _ => None,
+            }
+        }
+        Expr::Call { callee, args, .. } => match (&**callee, args.as_slice()) {
+            (Expr::Name(f, _), [arg])
+                if f == "len" && arg.name.is_none() && matches!(arg.spread, ArgSpread::None) =>
+            {
+                match &arg.value {
+                    Expr::Name(n, _) => len_of(n).and_then(|n| i64::try_from(n).ok()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The value of an integer literal's text (`0x`, `0o`, `0b` prefixes and `_`
+/// separators), if it fits `int64`.
+fn int_literal_value(s: &str) -> Option<i64> {
+    let clean: String = s.chars().filter(|c| *c != '_').collect();
+    let (digits, radix) = if let Some(h) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        (h, 16)
+    } else if let Some(o) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
+        (o, 8)
+    } else if let Some(b) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        (b, 2)
+    } else {
+        (clean.as_str(), 10)
+    };
+    i64::from_str_radix(digits, radix).ok()
+}
+
+/// The field a fixed tuple of `len` fields reads for the folded index `k`
+/// (#2699): a negative index counts from the end, as in Python. `None` when
+/// it is out of range (ZAP4050).
+pub fn static_tuple_index(len: usize, k: i64) -> Option<usize> {
+    let n = i64::try_from(len).ok()?;
+    let i = if k < 0 { k.checked_add(n)? } else { k };
+    (0..n).contains(&i).then_some(i as usize)
 }
 
 // --- subscript: load, store, del (CAP-2, #2642) ---------------------------

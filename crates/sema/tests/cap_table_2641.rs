@@ -429,13 +429,15 @@ fn in_optional_of_every_container() {
 
 #[test]
 fn in_array_container() {
-    // Converted probe tests/sema_lower/2627_array_in.zap (#2627).
-    let src = prog("auto a = array[f64]([1.0, 2.0])", "print(1.0 in a)");
+    // Converted probe tests/sema_lower/2627_array_in.zap (#2627); `x in a` is
+    // NumPy's `(a == x).any()` since #2667 (see cap_table_2667).
+    assert_ok(&prog("auto a = array[f64]([1.0, 2.0])", "print(1.0 in a)"));
+    let src = prog("auto a = array[f64]([1.0, 2.0])", "print(\"x\" in a)");
     assert_one(
         &src,
-        "ZAP4072",
-        "a",
-        &["'in' on array[f64]", "not supported yet", "any("],
+        "ZAP4021",
+        "\"x\" in a",
+        &["'in <array>'", "found str"],
     );
 }
 
@@ -532,21 +534,27 @@ fn in_str_needs_a_text_probe() {
 
 #[test]
 fn in_bytes_needs_an_int_or_bytes_probe() {
-    for probe in ["1.5", "\"a\"", "True"] {
+    // A bool is a byte value and a bytearray a subsequence since #2700.
+    for probe in ["1.5", "\"a\""] {
         let src = prog("", &format!("print({probe} in b\"abc\")"));
         let at = format!("{probe} in b\"abc\"");
-        assert_one(&src, "ZAP4021", &at, &["'in <bytes>' requires an int"]);
+        assert_one(
+            &src,
+            "ZAP4021",
+            &at,
+            &["'in <bytes>' requires an int or bool"],
+        );
     }
 }
 
 #[test]
-fn in_bytearray_needs_an_int_probe() {
-    let src = prog("auto b = bytearray(b\"abc\")", "print(b\"a\" in b)");
+fn in_bytearray_needs_an_int_or_bytes_probe() {
+    let src = prog("auto b = bytearray(b\"abc\")", "print(1.5 in b)");
     assert_one(
         &src,
         "ZAP4021",
-        "b\"a\" in b",
-        &["'in <bytearray>' requires an int"],
+        "1.5 in b",
+        &["'in <bytearray>' requires an int or bool"],
     );
 }
 
@@ -583,7 +591,7 @@ fn in_bytesview_needs_a_bytes_probe() {
         "ZAP4021",
         "\"e\" in v",
         // An int probe is a byte value since #2677 (see cap_table_views_2668).
-        &["'in <bytesview>' requires an int (a byte value) or bytes"],
+        &["'in <bytesview>' requires an int or bool (a byte value) or bytes"],
     );
 }
 

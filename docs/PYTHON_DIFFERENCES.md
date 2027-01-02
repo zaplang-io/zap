@@ -577,9 +577,32 @@ no text view). Both read like the type they window: `v[i]` is a `char` for a
 `len`, `in` and `str(v)` / `bytes(v)` likewise. **Divergence:** a stepped slice
 `v[::2]` is an owned `str` / `bytes` copy, where `memoryview(b)[::2]` is a
 strided `memoryview`; Zap views have no stride
-(decisions/lang/2668-view-index-slice-iter.md). An integer probe outside
-0..=255 (`256 in v`) is `False`, where CPython raises `ValueError` (#2679, as
-for `bytes`).
+(decisions/lang/2668-view-index-slice-iter.md). **Divergence:** `in` on a
+`bytesview` follows `bytes`, not `memoryview`: an integer probe outside 0..=255
+(`256 in v`) raises `ValueError`, where `256 in memoryview(b)` is `False`; and
+any bytes-like probe is a subsequence search, where
+`bytearray(b"a") in memoryview(b)` is `False`
+(decisions/lang/2667-array-in-tuple-constants.md, #2679, #2700).
+
+### `x in a` on a numeric array (#2667, compared against NumPy)
+
+`x in a` is NumPy's `(a == x).any()` over every element of every axis, for a
+real scalar probe (an integer, a float or a `bool`): `2 in a`, `2.0 in a`,
+`True in a`; NaN is never found. **Divergence:** an array probe (`b in a`) is a
+compile error (ZAP4021); NumPy broadcasts it. Write `any(a == b)` instead. A
+`complex` or non-numeric probe is also ZAP4021
+(decisions/lang/2667-array-in-tuple-constants.md).
+
+### Fixed-tuple index and slice constants (#2672, #2699, D-0049)
+
+A fixed tuple is heterogeneous, so `t[k]` and `t[lo:hi:step]` need a position
+known at compile time. It may be any integer constant that folds: literals
+(`t[-1]` counts from the end), `True` / `False`, `+ - * // % **` over constants
+and `len(t)` of a fixed tuple. **Divergence:** a runtime value
+(`t[i]`, `t[i:]`) is a compile error (ZAP4051); in CPython it is an ordinary
+index. Use a variadic `tuple[T, ...]` or a `list` for a runtime position.
+`True + True` is not a constant in Zap because Zap has no `bool` arithmetic
+(decisions/lang/2667-array-in-tuple-constants.md).
 
 ### `str.translate` key form (#1034, D-0214; #1637)
 

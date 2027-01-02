@@ -8,7 +8,7 @@ b'llo wor' b'llo wor' b''
 == case: view_in_int_2677 ==
 True False False True
 True False
-False False False False
+False False True
 True True True
 True False True True
 False True True

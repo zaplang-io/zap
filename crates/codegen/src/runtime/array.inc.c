@@ -958,6 +958,76 @@ static uint64_t mm_load_u(const ZapArray *a, int64_t i) {
         return (uint64_t)mm_load_i(a, i);
     }
 }
+/* `x in a` for a numeric array (#2667): NumPy's `(a == x).any()` over every
+ * element of every axis, read in place through `zap_array_phys_nd` (so a
+ * strided view is scanned without a copy). `kind` says what the probe is:
+ * 0 a signed integer (or a bool) in `iv`, 1 a `uint64` carried in `iv`, 2 a
+ * float in `fv`. An integer element is compared exactly with an integer
+ * probe (a negative probe never equals a `uint64` element, and a `uint64`
+ * probe above INT64_MAX never equals a signed one); any float side compares
+ * as a double, so NaN is never found and -0.0 equals 0.0. A complex element
+ * equals a real probe when its imaginary part is 0. Never raises. */
+static int64_t zap_acontains_load_i(const ZapArray *a, int64_t p) {
+    switch (a->dtype) {
+    case DTYPE_BOOL:
+    case DTYPE_U8:
+        return ((const uint8_t *)a->data)[p];
+    case DTYPE_I8:
+        return ((const int8_t *)a->data)[p];
+    case DTYPE_I16:
+        return ((const int16_t *)a->data)[p];
+    case DTYPE_U16:
+        return ((const uint16_t *)a->data)[p];
+    case DTYPE_I32:
+        return ((const int32_t *)a->data)[p];
+    case DTYPE_U32:
+        return ((const uint32_t *)a->data)[p];
+    default: /* I64 */
+        return ((const int64_t *)a->data)[p];
+    }
+}
+int64_t zap_array_contains(void *ap, int64_t kind, int64_t iv, double fv) {
+    const ZapArray *a = (const ZapArray *)ap;
+    int64_t n = zap_array_count_of(a);
+    double xd = kind == 2 ? fv : (kind == 1 ? (double)(uint64_t)iv : (double)iv);
+    for (int64_t k = 0; k < n; k++) {
+        int64_t p = zap_array_phys_nd(a, k);
+        switch (a->dtype) {
+        case DTYPE_F64:
+            if (((const double *)a->data)[p] == xd) return 1;
+            break;
+        case DTYPE_F32:
+            if ((double)((const float *)a->data)[p] == xd) return 1;
+            break;
+        case DTYPE_COMPLEX: {
+            const double *c = (const double *)a->data + 2 * p;
+            if (c[0] == xd && c[1] == 0.0) return 1;
+            break;
+        }
+        case DTYPE_U64: {
+            uint64_t e = ((const uint64_t *)a->data)[p];
+            if (kind == 2) {
+                if ((double)e == xd) return 1;
+            } else if (kind == 1 || iv >= 0) {
+                if (e == (uint64_t)iv) return 1;
+            }
+            break;
+        }
+        default: {
+            int64_t e = zap_acontains_load_i(a, p);
+            if (kind == 2) {
+                if ((double)e == xd) return 1;
+            } else if (kind == 0 || iv >= 0) {
+                /* kind 1 with the sign bit set is a uint64 above INT64_MAX:
+                 * no signed element equals it. */
+                if (e == iv) return 1;
+            }
+            break;
+        }
+        }
+    }
+    return 0;
+}
 static void zap_array_matmul_mismatch(void) {
     zap_panic_typed(ZAP_EXC_VALUE_ERROR,
                     zap_str_new("matmul: shapes are not aligned", 30));
@@ -6826,7 +6896,8 @@ int64_t zap_bytesview_index(void *bp, int64_t off, int64_t len, int64_t idx) {
 }
 
 /* `x in v` for an integer `x` on a bytesview: does the byte value occur in the
- * window? A value outside 0..=255 never does (the `int in bytes` rule). */
+ * window? Lowering range-checks `x` first (`zap_byte_probe_check`, #2679), so
+ * the 0..=255 guard here only keeps a direct caller safe. */
 int64_t zap_bytesview_has_byte(void *bp, int64_t off, int64_t len, int64_t byte) {
     if (byte < 0 || byte > 255 || len <= 0) {
         return 0;

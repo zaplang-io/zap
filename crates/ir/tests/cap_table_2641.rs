@@ -504,12 +504,6 @@ fn in_reject_cells_are_located_at_the_container() {
             "a",
             "possibly-None",
         ),
-        (
-            "auto a = array[f64]([1.0])",
-            "1.0 in a",
-            "a",
-            "not supported yet",
-        ),
     ] {
         let src = main_of(decl, &format!("print({expr})"));
         let e = lower_err(&src);

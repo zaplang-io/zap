@@ -9144,6 +9144,22 @@ impl<'a> FnLower<'a> {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
 
+    /// The compile-time value of a fixed tuple's index or slice bound
+    /// (#2672, #2699): sema's folder `cap::const_tuple_int`, with `len(name)`
+    /// answered by the arity of a fixed-tuple local or module global.
+    fn tuple_const(&self, e: &Expr) -> Option<i64> {
+        zapc_sema_types::cap::const_tuple_int(e, &|n| {
+            let ty = self
+                .lookup(n)
+                .map(|(_, t)| t)
+                .or_else(|| self.ctx.global(n).map(|(_, t)| t))?;
+            match ty {
+                Ty::Struct(sid) => self.plain_tuple_fields(sid).map(|f| f.len()),
+                _ => None,
+            }
+        })
+    }
+
     /// Resolve a name to a storable lvalue slot (pointer + type): a local's
     /// `alloca` if one is in scope, else a module-level global's slot (D-0112).
     /// For a global it emits a `GlobalAddr`, mirroring the read path in `expr`'s
@@ -22874,22 +22890,32 @@ impl<'a> FnLower<'a> {
             let Ty::Struct(sid) = bty else {
                 unreachable!("a tuple is a struct layout")
             };
-            if let Some(field_tys) = self.ctx.tuples.borrow().fields(sid) {
-                let k = const_int_value(index)
-                    .ok_or_else(|| err("a tuple index must be a compile-time-constant integer"))?;
-                if k < 0 || k as usize >= field_tys.len() {
-                    return Err(err(format!(
-                        "tuple index {k} out of range for a {}-element tuple",
-                        field_tys.len()
-                    )));
-                }
-                let fty = field_tys[k as usize];
+            let field_tys = self.ctx.tuples.borrow().fields(sid);
+            if let Some(field_tys) = field_tys {
+                // Any constant the shared folder folds (#2699, the same call
+                // sema makes); a negative index counts from the end.
+                let k = self.tuple_const(index).ok_or_else(|| {
+                    err_at(
+                        "a tuple index must be a compile-time-constant integer",
+                        expr_span(index),
+                    )
+                })?;
+                let Some(i) = zapc_sema_types::cap::static_tuple_index(field_tys.len(), k) else {
+                    return Err(err_at(
+                        format!(
+                            "tuple index {k} out of range for a {}-element tuple",
+                            field_tys.len()
+                        ),
+                        expr_span(index),
+                    ));
+                };
+                let fty = field_tys[i];
                 let d = self.new_value(fty);
                 self.emit(Inst::FieldGet {
                     dest: d,
                     base: bv,
                     sid,
-                    idx: k as u32,
+                    idx: i as u32,
                 });
                 return Ok((d, fty));
             }
@@ -23270,7 +23296,7 @@ impl<'a> FnLower<'a> {
                     let Some(e) = e.filter(|e| !capability::is_none_bound(e)) else {
                         continue;
                     };
-                    vals[k] = Some(const_int_value(e).ok_or_else(|| {
+                    vals[k] = Some(self.tuple_const(e).ok_or_else(|| {
                         err_at(
                             "a tuple slice's bounds must be compile-time-constant integers",
                             expr_span(e),

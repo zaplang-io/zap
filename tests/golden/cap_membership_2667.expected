@@ -1,0 +1,58 @@
+== case: array_in_2667 ==
+True False False False False True
+True False True False
+True False True True True
+True True True True True False
+False True True
+True True True False
+False True False
+True True False True
+False True True False
+True False True True
+True False False True True
+True False False
+True True False False
+True False True False True
+True True
+both
+== case: byte_probe_range_2679 ==
+-1 ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256)
+0 True False False
+97 True False True
+255 True False True
+256 ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256)
+1000 ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256)
+-9223372036854775807 ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256)
+ValueError: byte must be in range(0, 256) ValueError: byte must be in range(0, 256)
+ValueError: byte must be in range(0, 256) False
+uint64 256 ValueError
+int16 -1 ValueError
+True False False
+== case: bytes_like_in_2700 ==
+True True True True True
+True True True False False
+True True True
+False False False
+False True False
+True True True True True
+True True False
+False True False
+== case: tuple_index_2699 ==
+True 2.5 a 1
+a 1 2.5 2.5 True
+True 1 2.5 2.5
+True a 2.5
+3.5 a!
+9.5
+42 42 42
+== case: tuple_slice_const_2672 ==
+3 a 2.5 True
+2 2.5 True
+2 True a
+3 1 2.5
+0
+1 1
+2 1 2.5
+3 a True
+aa 5.0
+0 0

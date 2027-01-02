@@ -157,7 +157,8 @@ fn expected_contains(shape: Shape, dunder: bool, iterable: bool) -> Cap<Contains
         Shape::OSet => Cap::Lower(OSetMember),
         Shape::Heap => Cap::Lower(HeapProbe),
         Shape::Deque => Cap::Lower(DequeSnapshot),
-        Shape::Array => Cap::Reject(IN_ARRAY),
+        // NumPy's `(a == x).any()` (#2667).
+        Shape::Array => Cap::Lower(ArrayScan),
         Shape::Range => Cap::Lower(RangeProbe),
         Shape::Optional => Cap::Reject(IN_OPTIONAL),
         // `__contains__` wins over the iteration fallback.
@@ -1561,6 +1562,238 @@ fn static_slice_indices_matches_python_on_every_small_case() {
                     );
                 }
             }
+        }
+    }
+}
+
+// --- the in probe rule (#2667, #2679, #2700) ------------------------------
+
+fn expected_probe(s: ContainsStrategy, p: ProbeShape) -> Option<Result<ProbeUse, ProbeReject>> {
+    use ContainsStrategy as C;
+    use ProbeShape as P;
+    let byte_like = matches!(s, C::BytesProbe | C::ByteArrayScan | C::BytesViewProbe);
+    if byte_like {
+        return Some(match p {
+            P::Int | P::Bool => Ok(ProbeUse::ByteValue),
+            P::BytesLike => Ok(ProbeUse::Subsequence),
+            P::Dynamic => Ok(ProbeUse::Dynamic),
+            P::Float => Err(ProbeReject::NotByte),
+            P::Array => Err(ProbeReject::NotByte),
+            P::Other => Err(ProbeReject::NotByte),
+        });
+    }
+    if s == C::ArrayScan {
+        return Some(match p {
+            P::Int | P::Bool | P::Float => Ok(ProbeUse::ArrayScalar),
+            P::Array => Err(ProbeReject::ArrayProbe),
+            P::Dynamic => Ok(ProbeUse::Dynamic),
+            P::BytesLike => Err(ProbeReject::NotReal),
+            P::Other => Err(ProbeReject::NotReal),
+        });
+    }
+    None
+}
+
+#[test]
+fn every_in_strategy_has_exactly_one_probe_decision() {
+    for shape in Shape::ALL {
+        for dunder in [false, true] {
+            for iterable in [false, true] {
+                let Cap::Lower(s) = contains_cap(shape, dunder, iterable) else {
+                    continue;
+                };
+                for p in ProbeShape::ALL {
+                    assert_eq!(
+                        contains_probe_cap(s, p),
+                        expected_probe(s, p),
+                        "probe cell ({s:?}, {p:?})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_byte_like_container_takes_the_same_probes() {
+    use ContainsStrategy as C;
+    for p in ProbeShape::ALL {
+        let cells =
+            [C::BytesProbe, C::ByteArrayScan, C::BytesViewProbe].map(|s| contains_probe_cap(s, p));
+        assert!(cells.iter().all(|c| *c == cells[0]), "{p:?}: {cells:?}");
+    }
+}
+
+#[test]
+fn probe_rejects_render_the_container_and_the_probe() {
+    let m = ProbeReject::NotByte.render("bytearray", "str");
+    assert!(m.starts_with("'in <bytearray>'"), "{m}");
+    assert!(m.contains("bytes, bytearray or a bytesview"), "{m}");
+    assert!(m.ends_with("found str"), "{m}");
+    let m = ProbeReject::NotReal.render("array", "complex");
+    assert!(
+        m.contains("'in <array>'") && m.contains("(a == x).any()"),
+        "{m}"
+    );
+    assert!(m.ends_with("found complex"), "{m}");
+    let m = ProbeReject::ArrayProbe.render("array", "array[f64]");
+    assert!(
+        m.contains("found array[f64]") && m.contains("a == b"),
+        "{m}"
+    );
+    assert!(m.contains("any("), "{m}");
+}
+
+// --- fixed-tuple constants (#2672, #2699) ---------------------------------
+
+fn fold(src: &str) -> Option<i64> {
+    fold_with(src, &|n| match n {
+        "t" => Some(4),
+        "e" => Some(0),
+        _ => None,
+    })
+}
+
+fn fold_with(src: &str, len_of: &dyn Fn(&str) -> Option<usize>) -> Option<i64> {
+    let (e, perrs) = zapc_syntax::parser::parse_expr_fragment(src, 0);
+    assert!(perrs.is_empty(), "{src}: {perrs:?}");
+    const_tuple_int(&e, len_of)
+}
+
+#[test]
+fn const_tuple_int_folds_python_integer_arithmetic() {
+    for (src, want) in [
+        ("0", 0),
+        ("7", 7),
+        ("1_000", 1000),
+        ("0x1f", 31),
+        ("0X1F", 31),
+        ("0o17", 15),
+        ("0b101", 5),
+        ("9223372036854775807", i64::MAX),
+        ("True", 1),
+        ("False", 0),
+        ("-1", -1),
+        ("+2", 2),
+        ("-(3)", -3),
+        ("--3", 3),
+        ("-+3", -3),
+        ("1 + 2", 3),
+        ("1 - 5", -4),
+        ("3 * -2", -6),
+        ("7 // 2", 3),
+        ("-7 // 2", -4),
+        ("7 // -2", -4),
+        ("-7 // -2", 3),
+        ("6 // 3", 2),
+        ("-6 // 3", -2),
+        ("7 % 3", 1),
+        ("-7 % 3", 2),
+        ("7 % -3", -2),
+        ("-7 % -3", -1),
+        ("6 % -3", 0),
+        ("2 ** 10", 1024),
+        ("(-2) ** 3", -8),
+        ("5 ** 0", 1),
+        ("True + True", 2),
+        ("True * 5", 5),
+        ("len(t)", 4),
+        ("len(t) - 1", 3),
+        ("-len(t)", -4),
+        ("len(e)", 0),
+        ("len(t) // 2 + len(e)", 2),
+        ("(1 + 2) * (3 - 1)", 6),
+        ("-9223372036854775807 - 1", i64::MIN),
+    ] {
+        assert_eq!(fold(src), Some(want), "{src}");
+    }
+}
+
+#[test]
+fn const_tuple_int_does_not_fold_the_rest() {
+    for src in [
+        "k",
+        "k + 1",
+        "-k",
+        "len(xs)",
+        "len(t, e)",
+        "len(*t)",
+        "len()",
+        "len(\"ab\")",
+        "f()",
+        "f(t)",
+        "1 // 0",
+        "1 % 0",
+        "2 ** -1",
+        "2 ** 64",
+        "9223372036854775808",
+        "9223372036854775807 + 1",
+        "-9223372036854775807 - 2",
+        "3037000500 * 3037000500",
+        "1 << 1",
+        "1 | 2",
+        "1 & 1",
+        "~1",
+        "not True",
+        "1 / 1",
+        "1.0",
+        "None",
+        "\"1\"",
+        "t[0]",
+        "1 if True else 2",
+    ] {
+        assert_eq!(fold(src), None, "{src}");
+    }
+    // `i64::MIN // -1` overflows.
+    assert_eq!(fold("(-9223372036854775807 - 1) // -1"), None);
+    assert_eq!(fold("(-9223372036854775807 - 1) % -1"), None);
+}
+
+#[test]
+fn const_tuple_int_floor_ops_match_python_on_a_grid() {
+    for a in -9i64..=9 {
+        for b in -4i64..=4 {
+            if b == 0 {
+                continue;
+            }
+            let q = (a as f64 / b as f64).floor() as i64;
+            let r = a - b * q;
+            assert_eq!(fold(&format!("({a}) // ({b})")), Some(q), "{a} // {b}");
+            assert_eq!(fold(&format!("({a}) % ({b})")), Some(r), "{a} % {b}");
+        }
+    }
+}
+
+#[test]
+fn const_tuple_int_len_reads_only_a_fixed_tuple_binding() {
+    let none = |_: &str| None;
+    assert_eq!(fold_with("len(t)", &none), None);
+    assert_eq!(fold_with("len(t)", &|_| Some(usize::MAX)), None);
+    assert_eq!(fold_with("len(u)", &|n| (n == "u").then_some(2)), Some(2));
+}
+
+#[test]
+fn static_tuple_index_counts_negative_from_the_end() {
+    let s = static_tuple_index;
+    assert_eq!(s(4, 0), Some(0));
+    assert_eq!(s(4, 3), Some(3));
+    assert_eq!(s(4, 4), None);
+    assert_eq!(s(4, -1), Some(3));
+    assert_eq!(s(4, -4), Some(0));
+    assert_eq!(s(4, -5), None);
+    assert_eq!(s(0, 0), None);
+    assert_eq!(s(0, -1), None);
+    assert_eq!(s(1, -1), Some(0));
+    assert_eq!(s(4, i64::MAX), None);
+    assert_eq!(s(4, i64::MIN), None);
+    // Python: every in-range k, positive or negative, picks k mod len.
+    for len in 0usize..6 {
+        for k in -8i64..8 {
+            let n = len as i64;
+            let want = (-n..n)
+                .contains(&k)
+                .then(|| k.rem_euclid(n.max(1)) as usize);
+            assert_eq!(s(len, k), want, "len {len}, k {k}");
         }
     }
 }
