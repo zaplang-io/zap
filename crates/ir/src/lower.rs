@@ -8,7 +8,7 @@
 //! constructs produce a [`LowerError`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use zapc_syntax::ast::{
     self, BinOp as AstBin, BindTarget, CompClause, DictItem, Expr, PatArg, Pattern, Stmt,
@@ -660,7 +660,12 @@ struct StructCtx {
     /// field `i`, the checks run at construction time. An all-empty inner vec (or
     /// an absent sid) means the struct has no generated validator. Sema has
     /// already checked argument shapes and field-type suitability.
-    field_checks: HashMap<u32, Vec<Vec<FieldCheck>>>,
+    ///
+    /// A `BTreeMap` on purpose (#2673): the generated `{Struct}____validate__`
+    /// methods are emitted by iterating this map, and struct ids are assigned in
+    /// declaration order, so key order is source order. A `HashMap` here made
+    /// `zap ir` output differ between runs.
+    field_checks: BTreeMap<u32, Vec<Vec<FieldCheck>>>,
     /// Module-level global slots (D-0112, #658 Phase 1), in declaration /
     /// init order. Populated by the init pre-pass (`lower_init_globals`) before
     /// any user function is lowered, so a reference to a module `const` resolves
@@ -1831,7 +1836,7 @@ fn lower_concrete_module(
     let mut json_field_opts: HashMap<u32, Vec<JsonFieldOpts>> = HashMap::new();
     // Per-field `@validate(...)` / `@range(...)` constraints (D-0101), keyed by
     // struct id and parallel to `fields[sid]`.
-    let mut field_checks: HashMap<u32, Vec<Vec<FieldCheck>>> = HashMap::new();
+    let mut field_checks: BTreeMap<u32, Vec<Vec<FieldCheck>>> = BTreeMap::new();
     {
         let tyenv = TyEnv {
             ids: &ids,
